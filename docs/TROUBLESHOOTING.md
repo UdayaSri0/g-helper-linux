@@ -67,6 +67,9 @@ Missing `supergfxd` affects GPU switching only.
 
 For a consolidated issue attachment, choose **Save redacted report…** on the Diagnostics page, or use:
 
+The Diagnostics export creates a new file and will not replace an existing report; choose another
+filename if the destination already exists.
+
 ```bash
 rog-helper issue-report > issue-report.md
 # From the source tree:
