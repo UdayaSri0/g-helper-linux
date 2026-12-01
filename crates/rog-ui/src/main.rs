@@ -133,7 +133,6 @@ struct AppMetadata {
     maintainer_name: String,
     maintainer_url: Option<String>,
     issues_url: Option<String>,
-    releases_url: Option<String>,
 }
 
 impl AppMetadata {
@@ -149,11 +148,6 @@ impl AppMetadata {
             .as_deref()
             .and_then(github_repo_from_url)
             .map(|(owner, repo)| format!("https://github.com/{owner}/{repo}/issues"));
-        let releases_url = repository_url
-            .as_deref()
-            .and_then(github_repo_from_url)
-            .map(|(owner, repo)| format!("https://github.com/{owner}/{repo}/releases/latest"));
-
         Self {
             binary_name: APP_BINARY_NAME.to_string(),
             version: package_value(env!("CARGO_PKG_VERSION"), "unknown"),
@@ -163,7 +157,6 @@ impl AppMetadata {
             maintainer_name,
             maintainer_url,
             issues_url,
-            releases_url,
         }
     }
 }
@@ -4553,7 +4546,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     }
     {
         let shared = shared.clone();
-        let fallback_releases_url = app_metadata.releases_url.clone();
+        let repository_url = app_metadata.repository_url.clone();
         update_action_button.connect_clicked(move |_| {
             let release_page_url = {
                 let mut st = match shared.lock() {
@@ -4566,16 +4559,16 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 st.update_state.last_result_text =
                     format!("{UPDATE_SIGNATURE_REQUIRED_MESSAGE} Opening the latest release page for manual download.");
                 st.mark_render_dirty();
-                st.update_state
-                    .release_page_url
-                    .clone()
-                    .or_else(|| fallback_releases_url.clone())
+                st.update_state.release_page_url.clone()
             };
 
-            if let Some(url) = release_page_url {
+            if let Some(url) = release_page_url_for_update(
+                repository_url.as_deref(),
+                release_page_url.as_deref(),
+            ) {
                 open_uri_with_feedback(
                     &shared,
-                    &url,
+                    url.as_str(),
                     "Unable to open the latest release page right now.",
                 );
             } else if let Ok(mut st) = shared.lock() {
@@ -9617,14 +9610,8 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                             }
                         }
                         Err(error) => {
-                            let previous_state = shared
-                                .lock()
-                                .ok()
-                                .map(|st| st.update_state.clone())
-                                .unwrap_or_default();
                             if let Ok(mut st) = shared.lock() {
-                                st.update_state =
-                                    update_check_failed_state(&app_metadata, &error, &previous_state);
+                                st.update_state = update_check_failed_state(&app_metadata, &error);
                                 st.update_check_in_progress = false;
                                 st.pending_toast =
                                     Some(("Unable to check for updates right now.".to_string(), true));
@@ -10517,32 +10504,22 @@ async fn check_for_updates(app_metadata: &AppMetadata) -> Result<UpdateState, St
         .repository_url
         .as_deref()
         .ok_or_else(|| "Repository URL is not configured.".to_string())?;
-    let (owner, repo) = github_repo_from_url(repository_url)
+    let (owner, repo) = trusted_github_repository(repository_url)
         .ok_or_else(|| "Repository URL is not a supported GitHub repository.".to_string())?;
 
     let client = build_github_client(app_metadata)?;
-    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
-    let response = client
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|_| "Unable to reach GitHub right now.".to_string())?;
-
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err("No published GitHub releases were found for this project yet.".to_string());
+    let url = reqwest::Url::parse(&format!(
+        "https://api.github.com/repos/{owner}/{repo}/releases/latest"
+    ))
+    .map_err(|_| "The update checker could not build its GitHub request.".to_string())?;
+    let release = fetch_github_release(&client, url).await?;
+    let release_page_url =
+        release_page_url_for_update(Some(repository_url), Some(&release.html_url)).ok_or_else(
+            || "The repository URL is not a supported GitHub repository.".to_string(),
+        )?;
+    if release_page_url.as_str() != release.html_url {
+        warn!("GitHub returned an untrusted release URL; using the trusted releases page.");
     }
-    if !response.status().is_success() {
-        return Err(format!(
-            "GitHub returned {} while checking the latest release.",
-            response.status()
-        ));
-    }
-
-    let release = response
-        .json::<GithubReleaseResponse>()
-        .await
-        .map_err(|_| "GitHub returned an unexpected release response.".to_string())?;
 
     let last_checked_unix = now_unix_timestamp();
     let latest_version = release.tag_name.trim().to_string();
@@ -10597,7 +10574,7 @@ async fn check_for_updates(app_metadata: &AppMetadata) -> Result<UpdateState, St
         last_checked_unix: Some(last_checked_unix),
         release_notes_preview,
         release_notes_full,
-        release_page_url: Some(release.html_url),
+        release_page_url: Some(release_page_url.to_string()),
         update_action_label,
         update_action_subtitle,
     })
@@ -10605,10 +10582,11 @@ async fn check_for_updates(app_metadata: &AppMetadata) -> Result<UpdateState, St
 
 fn initial_update_state(app_metadata: &AppMetadata) -> UpdateState {
     let mut state = UpdateState {
-        release_page_url: app_metadata.releases_url.clone(),
+        release_page_url: fallback_release_page_url(app_metadata.repository_url.as_deref())
+            .map(|url| url.to_string()),
         ..UpdateState::default()
     };
-    if app_metadata.releases_url.is_none() {
+    if state.release_page_url.is_none() {
         state.status_text = "Repository URL is not configured.".to_string();
         state.last_result_text =
             "Manual update checks are unavailable because the repository URL is missing."
@@ -10618,19 +10596,13 @@ fn initial_update_state(app_metadata: &AppMetadata) -> UpdateState {
     state
 }
 
-fn update_check_failed_state(
-    app_metadata: &AppMetadata,
-    error: &str,
-    previous_state: &UpdateState,
-) -> UpdateState {
+fn update_check_failed_state(app_metadata: &AppMetadata, error: &str) -> UpdateState {
     UpdateState {
         status_text: "Could not check for updates".to_string(),
         last_result_text: friendly_update_error(error),
         last_checked_unix: Some(now_unix_timestamp()),
-        release_page_url: app_metadata
-            .releases_url
-            .clone()
-            .or_else(|| previous_state.release_page_url.clone()),
+        release_page_url: fallback_release_page_url(app_metadata.repository_url.as_deref())
+            .map(|url| url.to_string()),
         update_action_label: update_action_label().to_string(),
         update_action_subtitle: update_action_subtitle(),
         ..UpdateState::default()
@@ -10638,6 +10610,9 @@ fn update_check_failed_state(
 }
 
 const UPDATE_SIGNATURE_REQUIRED_MESSAGE: &str = "Automatic binary replacement is disabled until a signed release manifest can be verified with a pinned public key.";
+const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPDATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const UPDATE_METADATA_MAX_BYTES: usize = 1024 * 1024;
 
 fn update_action_label() -> &'static str {
     "Open Releases"
@@ -10650,10 +10625,137 @@ fn update_action_subtitle() -> String {
 }
 
 fn build_github_client(app_metadata: &AppMetadata) -> Result<reqwest::Client, String> {
+    build_github_client_with_timeouts(
+        &format!("rog-helper-ui/{}", app_metadata.version),
+        UPDATE_CONNECT_TIMEOUT,
+        UPDATE_REQUEST_TIMEOUT,
+    )
+}
+
+fn build_github_client_with_timeouts(
+    user_agent: &str,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent(format!("rog-helper-ui/{}", app_metadata.version))
+        .user_agent(user_agent)
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "The update checker could not initialize its GitHub client.".to_string())
+}
+
+async fn fetch_github_release(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+) -> Result<GithubReleaseResponse, String> {
+    let mut response = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|_| "Unable to reach GitHub right now.".to_string())?;
+
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err("No published GitHub releases were found for this project yet.".to_string());
+    }
+    if response.status().is_redirection() {
+        return Err("GitHub redirected the release check; redirects are not followed.".to_string());
+    }
+    if !response.status().is_success() {
+        return Err(format!(
+            "GitHub returned {} while checking the latest release.",
+            response.status()
+        ));
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "GitHub returned an unexpected release response.".to_string())?
+    {
+        if body.len().saturating_add(chunk.len()) > UPDATE_METADATA_MAX_BYTES {
+            return Err("GitHub returned release metadata that is too large.".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    serde_json::from_slice(&body)
+        .map_err(|_| "GitHub returned an unexpected release response.".to_string())
+}
+
+fn trusted_github_repository(repository_url: &str) -> Option<(String, String)> {
+    let (owner, repo) = github_repo_from_url(repository_url)?;
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    };
+    (valid_segment(&owner) && valid_segment(&repo)).then_some((owner, repo))
+}
+
+fn validated_release_page_url(repository_url: &str, candidate: &str) -> Option<reqwest::Url> {
+    let (owner, repo) = trusted_github_repository(repository_url)?;
+    let authority = candidate.split_once("://")?.1.split('/').next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let url = reqwest::Url::parse(candidate).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("github.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+
+    let segments: Vec<_> = url.path_segments()?.collect();
+    if segments.len() < 4
+        || segments[0] != owner
+        || segments[1] != repo
+        || segments[2] != "releases"
+    {
+        return None;
+    }
+    match segments.as_slice() {
+        [_, _, _, "latest"] => Some(url),
+        [_, _, _, "tag", tag]
+            if !tag.is_empty()
+                && *tag != "."
+                && *tag != ".."
+                && tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-+~".contains(&byte)) =>
+        {
+            Some(url)
+        }
+        _ => None,
+    }
+}
+
+fn fallback_release_page_url(repository_url: Option<&str>) -> Option<reqwest::Url> {
+    let (owner, repo) = trusted_github_repository(repository_url?)?;
+    reqwest::Url::parse(&format!(
+        "https://github.com/{owner}/{repo}/releases/latest"
+    ))
+    .ok()
+}
+
+fn release_page_url_for_update(
+    repository_url: Option<&str>,
+    candidate: Option<&str>,
+) -> Option<reqwest::Url> {
+    candidate
+        .and_then(|candidate| validated_release_page_url(repository_url?, candidate))
+        .or_else(|| fallback_release_page_url(repository_url))
 }
 
 fn package_value(value: &str, fallback: &str) -> String {
@@ -17886,9 +17988,195 @@ mod tests {
             maintainer_name: "test".to_string(),
             maintainer_url: None,
             issues_url: None,
-            releases_url: Some(
-                "https://github.com/UdayaSri0/g-helper-linux/releases/latest".to_string(),
+        }
+    }
+
+    fn local_update_response(
+        status: &'static str,
+        headers: Vec<(&'static str, &'static str)>,
+        body: Vec<u8>,
+        chunked: bool,
+        delay: Duration,
+    ) -> (reqwest::Url, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = reqwest::Url::parse(&format!(
+            "http://{}/repos/test/repo/releases/latest",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+
+            let mut response = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+            for (name, value) in headers {
+                response.push_str(&format!("{name}: {value}\r\n"));
+            }
+            if chunked {
+                response.push_str("Transfer-Encoding: chunked\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes());
+                for chunk in body.chunks(8192) {
+                    if write!(stream, "{:X}\r\n", chunk.len()).is_err()
+                        || stream.write_all(chunk).is_err()
+                        || stream.write_all(b"\r\n").is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+            } else {
+                response.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        (url, worker)
+    }
+
+    fn update_test_client(timeout: Duration) -> reqwest::Client {
+        build_github_client_with_timeouts("test", Duration::from_secs(1), timeout).unwrap()
+    }
+
+    #[test]
+    fn update_request_limits_are_explicit_and_bounded() {
+        assert_eq!(UPDATE_CONNECT_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(UPDATE_REQUEST_TIMEOUT, Duration::from_secs(20));
+        assert_eq!(UPDATE_METADATA_MAX_BYTES, 1024 * 1024);
+    }
+
+    #[test]
+    fn update_release_url_accepts_only_expected_github_release_pages() {
+        let repository = "https://github.com/UdayaSri0/g-helper-linux";
+        let valid = "https://github.com/UdayaSri0/g-helper-linux/releases/tag/v0.5.0";
+        assert_eq!(
+            validated_release_page_url(repository, valid)
+                .unwrap()
+                .as_str(),
+            valid
+        );
+
+        for invalid in [
+            "https://evil.example/UdayaSri0/g-helper-linux/releases/tag/v0.5.0",
+            "https://github.com.evil.example/UdayaSri0/g-helper-linux/releases/latest",
+            "javascript:alert(1)",
+            "http://github.com/UdayaSri0/g-helper-linux/releases/latest",
+            "https://github.com/other/repo/releases/latest",
+            "https://@github.com/UdayaSri0/g-helper-linux/releases/latest",
+            "https://user@github.com/UdayaSri0/g-helper-linux/releases/latest",
+            "https://user:pass@github.com/UdayaSri0/g-helper-linux/releases/latest",
+            "https://github.com:444/UdayaSri0/g-helper-linux/releases/latest",
+            "https://github.com/UdayaSri0/g-helper-linux/releases/tag/a%2Fb",
+            "https://github.com/UdayaSri0/g-helper-linux/releases/latest/extra",
+            "https://github.com/UdayaSri0/g-helper-linux/releases/latest?download=1",
+            "https://github.com/UdayaSri0/g-helper-linux/releases/latest#notes",
+        ] {
+            assert!(
+                validated_release_page_url(repository, invalid).is_none(),
+                "unexpectedly accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_release_url_uses_validated_repository_fallback_for_untrusted_metadata() {
+        let repository = "https://github.com/UdayaSri0/g-helper-linux";
+        let fallback = "https://github.com/UdayaSri0/g-helper-linux/releases/latest";
+        assert_eq!(
+            release_page_url_for_update(Some(repository), Some("https://evil.example/release"))
+                .unwrap()
+                .as_str(),
+            fallback
+        );
+        assert_eq!(
+            release_page_url_for_update(Some(repository), None)
+                .unwrap()
+                .as_str(),
+            fallback
+        );
+        assert!(release_page_url_for_update(Some("https://github.com/../repo"), None).is_none());
+    }
+
+    #[tokio::test]
+    async fn update_fetch_parses_valid_release_metadata_from_local_fixture() {
+        let body = br#"{"tag_name":"v0.5.0","html_url":"https://github.com/UdayaSri0/g-helper-linux/releases/tag/v0.5.0","body":"Release notes"}"#.to_vec();
+        let (url, worker) = local_update_response("200 OK", vec![], body, false, Duration::ZERO);
+        let release = fetch_github_release(&update_test_client(Duration::from_secs(1)), url)
+            .await
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(release.tag_name, "v0.5.0");
+        assert_eq!(
+            release.html_url,
+            "https://github.com/UdayaSri0/g-helper-linux/releases/tag/v0.5.0"
+        );
+        assert_eq!(release.body.as_deref(), Some("Release notes"));
+    }
+
+    #[tokio::test]
+    async fn update_fetch_rejects_oversized_fixed_and_chunked_responses() {
+        for chunked in [false, true] {
+            let body = vec![b'x'; UPDATE_METADATA_MAX_BYTES + 1];
+            let (url, worker) =
+                local_update_response("200 OK", vec![], body, chunked, Duration::ZERO);
+            let result =
+                fetch_github_release(&update_test_client(Duration::from_secs(2)), url).await;
+            worker.join().unwrap();
+            assert!(result.unwrap_err().contains("too large"));
+        }
+    }
+
+    #[tokio::test]
+    async fn update_fetch_times_out_without_following_redirects() {
+        let (url, worker) = local_update_response(
+            "200 OK",
+            vec![],
+            br#"{"tag_name":"v0.5.0","html_url":"https://github.com/UdayaSri0/g-helper-linux/releases/latest"}"#.to_vec(),
+            false,
+            Duration::from_millis(100),
+        );
+        let result =
+            fetch_github_release(&update_test_client(Duration::from_millis(20)), url).await;
+        worker.join().unwrap();
+        assert!(result.unwrap_err().contains("reach GitHub"));
+
+        let (url, worker) = local_update_response(
+            "302 Found",
+            vec![("Location", "http://127.0.0.1:9/release")],
+            vec![],
+            false,
+            Duration::ZERO,
+        );
+        let result = fetch_github_release(&update_test_client(Duration::from_secs(1)), url).await;
+        worker.join().unwrap();
+        assert!(result.unwrap_err().contains("redirect"));
+    }
+
+    #[tokio::test]
+    async fn update_fetch_rejects_malformed_json_and_http_failures() {
+        for (status, body, expected) in [
+            (
+                "200 OK",
+                b"not json".to_vec(),
+                "unexpected release response",
             ),
+            (
+                "500 Internal Server Error",
+                b"{}".to_vec(),
+                "GitHub returned 500",
+            ),
+        ] {
+            let (url, worker) = local_update_response(status, vec![], body, false, Duration::ZERO);
+            let result =
+                fetch_github_release(&update_test_client(Duration::from_secs(1)), url).await;
+            worker.join().unwrap();
+            assert!(result.unwrap_err().contains(expected));
         }
     }
 
@@ -17905,14 +18193,18 @@ mod tests {
             ..UpdateState::default()
         };
 
-        let failed =
-            update_check_failed_state(&metadata, "Unable to reach GitHub right now.", &previous);
+        let failed = update_check_failed_state(&metadata, "Unable to reach GitHub right now.");
 
         assert_eq!(failed.status_text, "Could not check for updates");
         assert_eq!(failed.update_action_label, update_action_label());
         assert!(failed.latest_version.is_none());
         assert!(failed.release_notes_full.is_none());
-        assert_eq!(failed.release_page_url, metadata.releases_url);
+        assert_eq!(
+            failed.release_page_url,
+            fallback_release_page_url(metadata.repository_url.as_deref())
+                .map(|url| url.to_string())
+        );
+        assert_ne!(failed.release_page_url, previous.release_page_url);
     }
 
     #[test]
@@ -17926,12 +18218,13 @@ mod tests {
         let metadata = update_test_metadata();
         let startup = initial_update_state(&metadata);
         assert_eq!(startup.update_action_label, update_action_label());
-        assert_eq!(startup.release_page_url, metadata.releases_url);
+        let fallback = fallback_release_page_url(metadata.repository_url.as_deref())
+            .map(|url| url.to_string());
+        assert_eq!(startup.release_page_url, fallback);
 
-        let offline =
-            update_check_failed_state(&metadata, "Unable to reach GitHub right now.", &startup);
+        let offline = update_check_failed_state(&metadata, "Unable to reach GitHub right now.");
         assert_eq!(offline.update_action_label, update_action_label());
-        assert_eq!(offline.release_page_url, metadata.releases_url);
+        assert_eq!(offline.release_page_url, fallback);
     }
 
     #[test]
