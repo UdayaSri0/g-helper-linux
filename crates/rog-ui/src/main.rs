@@ -1307,8 +1307,113 @@ async fn complete_display_apply<F>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IssueReportSaveError {
+    Cancelled,
+    Collector,
+    CollectorTimeout,
+    Create,
+    Write,
+}
+
+#[derive(Clone, Default)]
+struct IssueReportExportGate(Rc<std::cell::Cell<bool>>);
+
+impl IssueReportExportGate {
+    fn start(&self) -> Option<IssueReportExportLease> {
+        (!self.0.replace(true)).then(|| IssueReportExportLease(self.0.clone()))
+    }
+}
+
+struct IssueReportExportLease(Rc<std::cell::Cell<bool>>);
+
+impl Drop for IssueReportExportLease {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+struct RestoreIssueReportButton(gtk::Button);
+
+impl Drop for RestoreIssueReportButton {
+    fn drop(&mut self) {
+        self.0.set_sensitive(true);
+    }
+}
+
+async fn hold_issue_report_export_lease<T>(
+    lease: IssueReportExportLease,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    let _lease = lease;
+    operation.await
+}
+
+async fn collect_issue_report(
+    command: &gio::Subprocess,
+    timeout: Duration,
+) -> Result<String, IssueReportSaveError> {
+    let result = glib::future_with_timeout(timeout, command.communicate_utf8_future(None)).await;
+    let report = match result {
+        Ok(Ok((Some(report), _)))
+            if command.is_successful() && report.starts_with("# ROG Helper Issue Report") =>
+        {
+            report
+        }
+        Err(_) => {
+            command.force_exit();
+            let _ = command.wait_future().await;
+            return Err(IssueReportSaveError::CollectorTimeout);
+        }
+        _ => return Err(IssueReportSaveError::Collector),
+    };
+    Ok(report.to_string())
+}
+
+type IssueReportWriteAllResult =
+    Result<(Vec<u8>, usize, Option<glib::Error>), (Vec<u8>, glib::Error)>;
+
+fn classify_issue_report_write(
+    result: IssueReportWriteAllResult,
+) -> Result<(), IssueReportSaveError> {
+    match result {
+        Ok((_, _, None)) => Ok(()),
+        Ok((_, _, Some(_))) | Err(_) => Err(IssueReportSaveError::Write),
+    }
+}
+
+async fn save_collected_issue_report(
+    destination: Option<&gio::File>,
+    report: impl std::future::Future<Output = Result<String, ()>>,
+) -> Result<(), IssueReportSaveError> {
+    let Some(destination) = destination else {
+        return Err(IssueReportSaveError::Cancelled);
+    };
+    let report = report.await.map_err(|()| IssueReportSaveError::Collector)?;
+    let stream = destination
+        .create_future(gio::FileCreateFlags::PRIVATE, glib::Priority::DEFAULT)
+        .await
+        .map_err(|_| IssueReportSaveError::Create)?;
+    write_issue_report_stream(stream.upcast_ref(), &report).await
+}
+
+async fn write_issue_report_stream(
+    stream: &gio::OutputStream,
+    report: &str,
+) -> Result<(), IssueReportSaveError> {
+    classify_issue_report_write(
+        stream
+            .write_all_future(report.as_bytes().to_vec(), glib::Priority::DEFAULT)
+            .await,
+    )?;
+    stream
+        .close_future(glib::Priority::DEFAULT)
+        .await
+        .map_err(|_| IssueReportSaveError::Write)
+}
+
 async fn save_issue_report(parent: Option<gtk::Window>, status: gtk::Label) {
-    status.set_text("");
+    status.set_text("Choose a new filename for the redacted report.");
     let Some(parent) = parent else {
         status.set_text("Could not open the save dialog.");
         return;
@@ -1327,23 +1432,9 @@ async fn save_issue_report(parent: Option<gtk::Window>, status: gtk::Label) {
         .flatten();
     dialog.destroy();
     let Some(destination) = destination else {
+        status.set_text("Report export cancelled.");
         return;
     };
-
-    if destination.query_exists(None::<&gio::Cancellable>) {
-        let confirm = gtk::MessageDialog::builder()
-            .transient_for(&parent)
-            .modal(true)
-            .message_type(gtk::MessageType::Warning)
-            .buttons(gtk::ButtonsType::YesNo)
-            .text("Replace the existing report?")
-            .build();
-        let accepted = confirm.run_future().await == gtk::ResponseType::Yes;
-        confirm.destroy();
-        if !accepted {
-            return;
-        }
-    }
 
     let report_command = std::env::current_exe()
         .ok()
@@ -1365,28 +1456,33 @@ async fn save_issue_report(parent: Option<gtk::Window>, status: gtk::Label) {
             return;
         }
     };
-    let report = match command.communicate_utf8_future(None).await {
-        Ok((Some(report), _))
-            if command.is_successful() && report.starts_with("# ROG Helper Issue Report") =>
-        {
-            report
+    status.set_text("Collecting redacted report…");
+    let report = match collect_issue_report(&command, Duration::from_secs(20)).await {
+        Ok(report) => report,
+        Err(IssueReportSaveError::CollectorTimeout) => {
+            status.set_text("Diagnostics collection timed out; the collector was stopped.");
+            return;
         }
-        _ => {
+        Err(_) => {
             status.set_text("Could not collect the redacted report.");
             return;
         }
     };
-    match destination
-        .replace_contents_future(
-            report.as_bytes().to_vec(),
-            None,
-            false,
-            gio::FileCreateFlags::REPLACE_DESTINATION,
-        )
-        .await
-    {
-        Ok(_) => status.set_text("Redacted report saved."),
-        Err(_) => status.set_text("Could not save the redacted report."),
+    status.set_text("Saving redacted report…");
+    match save_collected_issue_report(Some(&destination), std::future::ready(Ok(report))).await {
+        Ok(()) => status.set_text("Redacted report saved."),
+        Err(IssueReportSaveError::Collector) => {
+            status.set_text("Could not collect the redacted report.")
+        }
+        Err(IssueReportSaveError::CollectorTimeout) => {
+            status.set_text("Diagnostics collection timed out; the collector was stopped.")
+        }
+        Err(IssueReportSaveError::Create) => status.set_text(
+            "Could not create a new report file; choose another filename if it already exists.",
+        ),
+        Err(IssueReportSaveError::Write) => status
+            .set_text("The report could not be fully written; an incomplete new file may remain."),
+        Err(IssueReportSaveError::Cancelled) => {}
     }
 }
 
@@ -3226,13 +3322,28 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let save_diag_status = gtk::Label::new(None);
     save_diag_status.set_xalign(1.0);
     {
+        let gate = IssueReportExportGate::default();
+        let button = save_diag_button.downgrade();
         let app = app.clone();
         let status = save_diag_status.clone();
         save_diag_button.connect_clicked(move |_| {
+            let Some(button) = button.upgrade() else {
+                return;
+            };
+            let Some(lease) = gate.start() else {
+                return;
+            };
+            button.set_sensitive(false);
             let app = app.clone();
             let status = status.clone();
+            let button_restore = RestoreIssueReportButton(button);
             glib::MainContext::default().spawn_local(async move {
-                save_issue_report(app.active_window(), status).await;
+                let _button_restore = button_restore;
+                hold_issue_report_export_lease(
+                    lease,
+                    save_issue_report(app.active_window(), status),
+                )
+                .await;
             });
         });
     }
@@ -16221,6 +16332,271 @@ fn text_or_unknown(value: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestDirectory(std::path::PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "rog-helper-issue-report-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).expect("temporary test directory");
+            Self(path)
+        }
+
+        fn file(&self, name: &str) -> gio::File {
+            gio::File::for_path(self.0.join(name))
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn issue_report_export_uses_exclusive_create_and_preserves_markdown() {
+        glib::MainContext::new().block_on(async {
+            let directory = TestDirectory::new();
+            let report = "# ROG Helper Issue Report\n\nredacted\n";
+            let new_file = directory.file("new.md");
+            save_collected_issue_report(Some(&new_file), std::future::ready(Ok(report.into())))
+                .await
+                .expect("new report file");
+            assert_eq!(
+                std::fs::read(new_file.path().expect("local file path")).unwrap(),
+                report.as_bytes()
+            );
+            #[cfg(unix)]
+            assert_eq!(
+                std::os::unix::fs::PermissionsExt::mode(
+                    &std::fs::metadata(new_file.path().unwrap())
+                        .unwrap()
+                        .permissions()
+                ) & 0o777,
+                0o600
+            );
+
+            let existing_file = directory.file("existing.md");
+            std::fs::write(
+                existing_file.path().expect("local file path"),
+                b"keep this file",
+            )
+            .unwrap();
+            assert_eq!(
+                save_collected_issue_report(
+                    Some(&existing_file),
+                    std::future::ready(Ok(report.into()))
+                )
+                .await,
+                Err(IssueReportSaveError::Create)
+            );
+            assert_eq!(
+                std::fs::read(existing_file.path().unwrap()).unwrap(),
+                b"keep this file"
+            );
+
+            let appeared_during_collection = directory.file("appeared.md");
+            let appearing_path = appeared_during_collection.path().unwrap();
+            assert_eq!(
+                save_collected_issue_report(Some(&appeared_during_collection), async move {
+                    std::fs::write(&appearing_path, b"created during collection").unwrap();
+                    Ok(report.into())
+                })
+                .await,
+                Err(IssueReportSaveError::Create)
+            );
+            assert_eq!(
+                std::fs::read(appeared_during_collection.path().unwrap()).unwrap(),
+                b"created during collection"
+            );
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+
+                let link_target = directory.0.join("symlink-target.md");
+                std::fs::write(&link_target, b"preserve symlink target").unwrap();
+                let existing_symlink_path = directory.0.join("existing-symlink.md");
+                symlink(&link_target, &existing_symlink_path).unwrap();
+                let existing_symlink = gio::File::for_path(&existing_symlink_path);
+                assert_eq!(
+                    save_collected_issue_report(
+                        Some(&existing_symlink),
+                        std::future::ready(Ok(report.into()))
+                    )
+                    .await,
+                    Err(IssueReportSaveError::Create)
+                );
+                assert!(std::fs::symlink_metadata(&existing_symlink_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert_eq!(
+                    std::fs::read(&link_target).unwrap(),
+                    b"preserve symlink target"
+                );
+
+                let dangling_target = directory.0.join("dangling-target.md");
+                let dangling_symlink_path = directory.0.join("dangling-symlink.md");
+                symlink(&dangling_target, &dangling_symlink_path).unwrap();
+                let dangling_symlink = gio::File::for_path(&dangling_symlink_path);
+                assert_eq!(
+                    save_collected_issue_report(
+                        Some(&dangling_symlink),
+                        std::future::ready(Ok(report.into()))
+                    )
+                    .await,
+                    Err(IssueReportSaveError::Create)
+                );
+                assert!(std::fs::symlink_metadata(&dangling_symlink_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert!(!dangling_target.exists());
+            }
+
+            let cancelled_file = directory.file("cancelled.md");
+            assert_eq!(
+                save_collected_issue_report(None, std::future::pending::<Result<String, ()>>())
+                    .await,
+                Err(IssueReportSaveError::Cancelled)
+            );
+            assert!(!cancelled_file.query_exists(None::<&gio::Cancellable>));
+
+            let failed_collection_file = directory.file("collector-failed.md");
+            assert_eq!(
+                save_collected_issue_report(
+                    Some(&failed_collection_file),
+                    std::future::ready(Err(()))
+                )
+                .await,
+                Err(IssueReportSaveError::Collector)
+            );
+            assert!(!failed_collection_file.query_exists(None::<&gio::Cancellable>));
+
+            let failed_write_file = directory.file("write-failed.md");
+            let stream = failed_write_file
+                .create_future(gio::FileCreateFlags::PRIVATE, glib::Priority::DEFAULT)
+                .await
+                .expect("create test stream");
+            stream
+                .close_future(glib::Priority::DEFAULT)
+                .await
+                .expect("close test stream");
+            assert_eq!(
+                write_issue_report_stream(stream.upcast_ref(), report).await,
+                Err(IssueReportSaveError::Write)
+            );
+            assert_eq!(
+                std::fs::read(failed_write_file.path().unwrap()).unwrap(),
+                b""
+            );
+
+            let concurrent_file = directory.file("concurrent.md");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let first_file = concurrent_file.clone();
+            let first_barrier = barrier.clone();
+            let first = std::thread::spawn(move || {
+                first_barrier.wait();
+                glib::MainContext::new().block_on(save_collected_issue_report(
+                    Some(&first_file),
+                    std::future::ready(Ok("# ROG Helper Issue Report\n\nfirst\n".into())),
+                ))
+            });
+            let second_file = concurrent_file.clone();
+            let second_barrier = barrier.clone();
+            let second = std::thread::spawn(move || {
+                second_barrier.wait();
+                glib::MainContext::new().block_on(save_collected_issue_report(
+                    Some(&second_file),
+                    std::future::ready(Ok("# ROG Helper Issue Report\n\nsecond\n".into())),
+                ))
+            });
+            barrier.wait();
+            let results = [first.join().unwrap(), second.join().unwrap()];
+            assert_eq!(
+                results.iter().filter(|result| **result == Ok(())).count(),
+                1
+            );
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|result| **result == Err(IssueReportSaveError::Create))
+                    .count(),
+                1
+            );
+            let saved = std::fs::read(concurrent_file.path().unwrap()).unwrap();
+            assert!(saved.ends_with(b"first\n") || saved.ends_with(b"second\n"));
+        });
+    }
+
+    #[test]
+    fn issue_report_export_gate_rejects_reentry_and_recovers_after_errors_and_cancellation() {
+        let gate = IssueReportExportGate::default();
+        let first = gate.start().expect("first export starts");
+        assert!(gate.start().is_none());
+        drop(first);
+        assert!(gate.start().is_some());
+
+        let context = glib::MainContext::new();
+        let outcomes: [Result<(), IssueReportSaveError>; 2] = [
+            Err(IssueReportSaveError::Collector),
+            Err(IssueReportSaveError::Cancelled),
+        ];
+        for outcome in outcomes {
+            let lease = gate.start().expect("export starts after prior lease drops");
+            let result = context.block_on(hold_issue_report_export_lease(
+                lease,
+                std::future::ready(outcome),
+            ));
+            assert_eq!(result, outcome);
+            let lease = gate
+                .start()
+                .expect("lease recovers after operation returns");
+            drop(lease);
+        }
+
+        let lease = gate
+            .start()
+            .expect("export starts before task cancellation");
+        let pending = hold_issue_report_export_lease(lease, std::future::pending::<()>());
+        drop(pending);
+        assert!(gate.start().is_some());
+    }
+
+    #[test]
+    fn issue_report_partial_write_error_is_reported() {
+        let error = glib::Error::new(gio::IOErrorEnum::Failed, "injected partial write");
+        assert_eq!(
+            classify_issue_report_write(Ok((b"partial".to_vec(), 7, Some(error)))),
+            Err(IssueReportSaveError::Write)
+        );
+    }
+
+    #[test]
+    fn issue_report_collector_timeout_stops_and_reaps_subprocess() {
+        glib::MainContext::new().block_on(async {
+            let sleep = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|path| path.join("sleep"))
+                .find(|path| path.is_file())
+                .expect("POSIX sleep is available in the test environment");
+            let command = gio::Subprocess::newv(
+                &[sleep.as_os_str(), std::ffi::OsStr::new("30")],
+                gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
+            )
+            .expect("start timeout fixture");
+            assert_eq!(
+                collect_issue_report(&command, Duration::from_millis(50)).await,
+                Err(IssueReportSaveError::CollectorTimeout)
+            );
+            assert!(command.has_exited() || command.has_signaled());
+        });
+    }
 
     #[test]
     fn cooling_layout_breakpoints_keep_controls_readable() {
