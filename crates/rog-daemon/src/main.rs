@@ -861,6 +861,7 @@ fn apply_upower_status(telemetry: &mut TelemetrySnapshot, status: Option<UPowerS
     telemetry.battery_health_percent = status
         .battery_health_percent
         .or(telemetry.battery_health_percent);
+    telemetry.battery_capacity = status.battery_capacity.or(telemetry.battery_capacity);
     telemetry.battery_cycle_count = status.battery_cycle_count.or(telemetry.battery_cycle_count);
     telemetry.battery_charge_power_w = status
         .battery_charge_power_w
@@ -4580,6 +4581,8 @@ async fn main() -> anyhow::Result<()> {
                     Ok(st) => {
                         telemetry.battery_health_percent =
                             telemetry.battery_health_percent.or(st.battery_health_percent);
+                        telemetry.battery_capacity =
+                            telemetry.battery_capacity.or(st.battery_capacity);
                         telemetry.battery_cycle_count =
                             telemetry.battery_cycle_count.or(st.battery_cycle_count);
                         telemetry.battery_charge_power_w =
@@ -6753,6 +6756,22 @@ fn telemetry_to_dbus(t: &TelemetrySnapshot) -> HashMap<String, OwnedValue> {
         m.insert(
             "battery_health_percent".to_string(),
             OwnedValue::from(v as f64),
+        );
+    }
+    if let Some(capacity) = t.battery_capacity.and_then(|capacity| {
+        rog_core::BatteryCapacity::new(capacity.design, capacity.full_charge, capacity.unit)
+    }) {
+        m.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN.to_string(),
+            OwnedValue::from(capacity.design as f64),
+        );
+        m.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL.to_string(),
+            OwnedValue::from(capacity.full_charge as f64),
+        );
+        m.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT.to_string(),
+            ov(capacity.unit.label()),
         );
     }
     if let Some(v) = t.battery_cycle_count {
@@ -9902,6 +9921,46 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_to_dbus_encodes_battery_capacity_as_a_valid_unit_pair() {
+        let mut telemetry = TelemetrySnapshot::empty_now(42);
+        telemetry.battery_capacity =
+            rog_core::BatteryCapacity::new(90.0, 84.2, rog_core::BatteryCapacityUnit::WattHours);
+
+        let map = telemetry_to_dbus(&telemetry);
+        assert_eq!(
+            map.get(dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN)
+                .and_then(|value| f64::try_from(value).ok()),
+            Some(90.0)
+        );
+        assert!(
+            (map.get(dbus_keys::telemetry::BATTERY_CAPACITY_FULL)
+                .and_then(|value| f64::try_from(value).ok())
+                .unwrap()
+                - 84.2)
+                .abs()
+                < 0.0001
+        );
+        assert_eq!(
+            value_as_str(&map, dbus_keys::telemetry::BATTERY_CAPACITY_UNIT),
+            "Wh"
+        );
+
+        telemetry.battery_capacity = Some(rog_core::BatteryCapacity {
+            design: 0.0,
+            full_charge: 84.2,
+            unit: rog_core::BatteryCapacityUnit::WattHours,
+        });
+        let invalid = telemetry_to_dbus(&telemetry);
+        for key in [
+            dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN,
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL,
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT,
+        ] {
+            assert!(!invalid.contains_key(key));
+        }
+    }
+
+    #[test]
     fn missing_fan_source_is_retained_briefly_as_stale_unknown() {
         let fan = |stable_id: &str, sampled_at_ms: u64| FanTelemetry {
             stable_id: stable_id.to_string(),
@@ -9948,6 +10007,9 @@ mod tests {
             dbus_keys::telemetry::GPU_VRAM_TOTAL_BYTES,
             dbus_keys::telemetry::GPU_POWER_W,
             dbus_keys::telemetry::POWER_SOURCE,
+            dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN,
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL,
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT,
         ] {
             assert!(
                 !map.contains_key(key),
@@ -10608,6 +10670,7 @@ mod tests {
                     ac_online: Some(true),
                     battery_state: None,
                     battery_health_percent: None,
+                    battery_capacity: None,
                     battery_cycle_count: None,
                     battery_charge_power_w: None,
                     battery_discharge_power_w: None,
@@ -10626,6 +10689,30 @@ mod tests {
         assert_eq!(telemetry.battery_percent, Some(80.0));
         assert_eq!(telemetry.cpu_temp_c, Some(58.0));
         assert_eq!(telemetry.fans_rpm.get("fan1"), Some(&2300));
+    }
+
+    #[test]
+    fn battery_capacity_provider_fallback_is_atomic_and_dimension_safe() {
+        let sysfs = rog_core::BatteryCapacity::new(
+            5_800.0,
+            5_400.0,
+            rog_core::BatteryCapacityUnit::MilliampHours,
+        )
+        .unwrap();
+        let upower =
+            rog_core::BatteryCapacity::new(90.0, 84.2, rog_core::BatteryCapacityUnit::WattHours)
+                .unwrap();
+        let mut telemetry = TelemetrySnapshot::empty_now(10);
+        telemetry.battery_capacity = Some(sysfs);
+        let mut status = fake_upower_status();
+        status.battery_capacity = Some(upower);
+        apply_upower_status(&mut telemetry, Some(status));
+        assert_eq!(telemetry.battery_capacity, Some(upower));
+
+        telemetry.battery_capacity = Some(sysfs);
+        status.battery_capacity = None;
+        apply_upower_status(&mut telemetry, Some(status));
+        assert_eq!(telemetry.battery_capacity, Some(sysfs));
     }
 
     #[test]
@@ -10674,6 +10761,7 @@ mod tests {
             ac_online: Some(true),
             battery_state: None,
             battery_health_percent: None,
+            battery_capacity: None,
             battery_cycle_count: None,
             battery_charge_power_w: None,
             battery_discharge_power_w: None,

@@ -18,15 +18,16 @@ use ksni::{ToolTip, Tray, TrayMethods};
 use rog_core::{
     config_path, config_to_toml, dbus_keys, legacy_ui_config_path, load_config, parse_config,
     parse_legacy_ui_config, profile_settings_to_toml, profile_to_toml, validate_config, AppConfig,
-    AuthorizationState, BatteryState, CloseBehavior, ContractStatus, CpuAccessState,
-    CpuAuthorization, CpuCaps, CpuControlAccess, CpuControlKind, CpuCoreTelemetry, CpuPathAccess,
-    CpuTelemetry, DependencyKind, DependencyState, DependencyStatus, DeviceCaps, ErrorCategory,
-    FanCaps, FanControlMode, FanCurve, FanCurvePolicy, FanCurvePreset, FanCurveReadback, FanDomain,
-    FanInfo, FanMappingConfidence, FanPoint, FanState, FanTelemetry, FanWritePolicyDecision,
-    FanWriteSupportState, FeatureAccessState, FeatureAvailability, GpuSwitchState, NamedProfile,
-    PerformanceProfile, PermissionKind, PermissionState, PermissionStatus, PowerSource,
-    PrivilegedCategory, PrivilegedStatus, ProfileSettings, RgbColor, SetupIssue, SetupSeverity,
-    SetupStatus, TelemetrySnapshot, TopProcessMem,
+    AuthorizationState, BatteryCapacity, BatteryCapacityUnit, BatteryState, CloseBehavior,
+    ContractStatus, CpuAccessState, CpuAuthorization, CpuCaps, CpuControlAccess, CpuControlKind,
+    CpuCoreTelemetry, CpuPathAccess, CpuTelemetry, DependencyKind, DependencyState,
+    DependencyStatus, DeviceCaps, ErrorCategory, FanCaps, FanControlMode, FanCurve, FanCurvePolicy,
+    FanCurvePreset, FanCurveReadback, FanDomain, FanInfo, FanMappingConfidence, FanPoint, FanState,
+    FanTelemetry, FanWritePolicyDecision, FanWriteSupportState, FeatureAccessState,
+    FeatureAvailability, GpuSwitchState, NamedProfile, PerformanceProfile, PermissionKind,
+    PermissionState, PermissionStatus, PowerSource, PrivilegedCategory, PrivilegedStatus,
+    ProfileSettings, RgbColor, SetupIssue, SetupSeverity, SetupStatus, TelemetrySnapshot,
+    TopProcessMem,
 };
 use serde::Deserialize;
 use tracing::{debug, info, warn};
@@ -2661,12 +2662,16 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let battery_power_card = MetricCard::new("Power");
     let battery_time_card = MetricCard::new("Time");
     let battery_source_card = MetricCard::new("Source");
+    let battery_design_capacity_card = MetricCard::new("Design Capacity");
+    let battery_full_capacity_card = MetricCard::new("Full-Charge Capacity");
     for card in [
         &battery_health_card,
         &battery_cycles_card,
         &battery_power_card,
         &battery_time_card,
         &battery_source_card,
+        &battery_design_capacity_card,
+        &battery_full_capacity_card,
     ] {
         card.add_css_class("metric-card-compact");
         battery_metrics.insert(card.widget(), -1);
@@ -7889,6 +7894,23 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                     .unwrap_or_else(|| "—".to_string()),
             );
             battery_health_card.set_unit(t.battery_health_percent.map(|_| "%"));
+            if let Some((design, full_charge, unit)) =
+                battery_capacity_display(t.battery_capacity, daemon_error.is_none())
+            {
+                battery_design_capacity_card.set_value(design);
+                battery_design_capacity_card.set_unit(Some(unit));
+                battery_design_capacity_card.set_status_chip(Some("Reporting"));
+                battery_full_capacity_card.set_value(full_charge);
+                battery_full_capacity_card.set_unit(Some(unit));
+                battery_full_capacity_card.set_status_chip(Some("Reporting"));
+            } else {
+                battery_design_capacity_card.set_value("—");
+                battery_design_capacity_card.set_unit(None);
+                battery_design_capacity_card.set_status_chip(Some("Unavailable"));
+                battery_full_capacity_card.set_value("—");
+                battery_full_capacity_card.set_unit(None);
+                battery_full_capacity_card.set_status_chip(Some("Unavailable"));
+            }
             battery_cycles_card.set_value(
                 t.battery_cycle_count
                     .map(|v| v.to_string())
@@ -8044,6 +8066,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             batt_card.set_value("—");
             batt_card.set_unit(None);
             batt_card.set_subtitle(Some("Waiting for telemetry"));
+            battery_design_capacity_card.set_value("—");
+            battery_design_capacity_card.set_unit(None);
+            battery_design_capacity_card.set_status_chip(Some("Unavailable"));
+            battery_full_capacity_card.set_value("—");
+            battery_full_capacity_card.set_unit(None);
+            battery_full_capacity_card.set_status_chip(Some("Unavailable"));
             power_card.set_value("—");
             power_card.set_subtitle(Some("Waiting for telemetry"));
             fans_card.set_value("—");
@@ -11692,6 +11720,7 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
     {
         t.battery_health_percent = Some(v as f32);
     }
+    t.battery_capacity = battery_capacity_from_dbus(&map);
 
     if let Some(v) = map
         .get("battery_cycle_count")
@@ -11851,6 +11880,20 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
     }
 
     t
+}
+
+fn battery_capacity_from_dbus(map: &HashMap<String, OwnedValue>) -> Option<BatteryCapacity> {
+    let unit = match dbus_decode::string(map, dbus_keys::telemetry::BATTERY_CAPACITY_UNIT)?.as_str()
+    {
+        "Wh" => BatteryCapacityUnit::WattHours,
+        "mAh" => BatteryCapacityUnit::MilliampHours,
+        _ => return None,
+    };
+    BatteryCapacity::new(
+        dbus_decode::float(map, dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN)? as f32,
+        dbus_decode::float(map, dbus_keys::telemetry::BATTERY_CAPACITY_FULL)? as f32,
+        unit,
+    )
 }
 
 fn cpu_telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> CpuTelemetry {
@@ -14216,6 +14259,22 @@ fn style_combo_control(combo: &gtk::ComboBoxText) {
 fn format_cpu_freq_value(mhz: Option<u32>) -> String {
     mhz.map(|value| format!("{value} MHz"))
         .unwrap_or_else(|| "unavailable".to_string())
+}
+
+fn battery_capacity_display(
+    capacity: Option<BatteryCapacity>,
+    daemon_connected: bool,
+) -> Option<(String, String, &'static str)> {
+    if !daemon_connected {
+        return None;
+    }
+    let capacity = capacity?;
+    let capacity = BatteryCapacity::new(capacity.design, capacity.full_charge, capacity.unit)?;
+    Some((
+        format!("{:.1}", capacity.design),
+        format!("{:.1}", capacity.full_charge),
+        capacity.unit.label(),
+    ))
 }
 
 fn cpu_dashboard_summary(cpu: &CpuTelemetry) -> String {
@@ -17927,7 +17986,80 @@ mod tests {
         assert_eq!(telemetry.gpu_usage_percent, None);
         assert_eq!(telemetry.gpu_vram_total_bytes, None);
         assert_eq!(telemetry.power_source, None);
+        assert_eq!(telemetry.battery_capacity, None);
         assert!(telemetry.fan_rows.is_empty());
+    }
+
+    #[test]
+    fn battery_capacity_dbus_and_ui_preserve_units_and_reject_unavailable_pairs() {
+        let mut map = HashMap::new();
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN.to_string(),
+            OwnedValue::from(90.0_f64),
+        );
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL.to_string(),
+            OwnedValue::from(84.2_f64),
+        );
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT.to_string(),
+            ov("Wh".to_string()),
+        );
+
+        let telemetry = telemetry_from_dbus(map.clone());
+        assert_eq!(
+            telemetry.battery_capacity,
+            BatteryCapacity::new(90.0, 84.2, BatteryCapacityUnit::WattHours)
+        );
+        assert_eq!(
+            battery_capacity_display(telemetry.battery_capacity, true),
+            Some(("90.0".into(), "84.2".into(), "Wh"))
+        );
+        assert_eq!(
+            battery_capacity_display(telemetry.battery_capacity, false),
+            None
+        );
+
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN.to_string(),
+            OwnedValue::from(5_800.0_f64),
+        );
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL.to_string(),
+            OwnedValue::from(5_400.0_f64),
+        );
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT.to_string(),
+            ov("mAh".to_string()),
+        );
+        let telemetry = telemetry_from_dbus(map.clone());
+        assert_eq!(
+            battery_capacity_display(telemetry.battery_capacity, true),
+            Some(("5800.0".into(), "5400.0".into(), "mAh"))
+        );
+
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT.to_string(),
+            ov("unsupported".to_string()),
+        );
+        assert_eq!(telemetry_from_dbus(map.clone()).battery_capacity, None);
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT.to_string(),
+            ov("Wh".to_string()),
+        );
+        map.remove(dbus_keys::telemetry::BATTERY_CAPACITY_FULL);
+        assert_eq!(telemetry_from_dbus(map.clone()).battery_capacity, None);
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL.to_string(),
+            OwnedValue::from(0.0_f64),
+        );
+        assert_eq!(telemetry_from_dbus(map.clone()).battery_capacity, None);
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL.to_string(),
+            OwnedValue::from(f64::INFINITY),
+        );
+        assert_eq!(telemetry_from_dbus(map).battery_capacity, None);
+        assert_eq!(telemetry_from_dbus(HashMap::new()).battery_capacity, None);
     }
 
     #[test]

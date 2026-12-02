@@ -263,6 +263,9 @@ pub mod telemetry {
     pub const AC_ONLINE: &str = "ac_online";
     pub const BATTERY_STATE: &str = "battery_state";
     pub const BATTERY_HEALTH_PERCENT: &str = "battery_health_percent";
+    pub const BATTERY_CAPACITY_DESIGN: &str = "battery_capacity_design";
+    pub const BATTERY_CAPACITY_FULL: &str = "battery_capacity_full";
+    pub const BATTERY_CAPACITY_UNIT: &str = "battery_capacity_unit";
     pub const BATTERY_CYCLE_COUNT: &str = "battery_cycle_count";
     pub const BATTERY_CHARGE_POWER_W: &str = "battery_charge_power_w";
     pub const BATTERY_DISCHARGE_POWER_W: &str = "battery_discharge_power_w";
@@ -414,6 +417,12 @@ mod tests {
         assert_eq!(state::TELEMETRY, "telemetry");
         assert_eq!(caps::HAS_PROFILES, "has_profiles");
         assert_eq!(telemetry::GPU_USAGE_PERCENT, "gpu_usage_percent");
+        assert_eq!(
+            telemetry::BATTERY_CAPACITY_DESIGN,
+            "battery_capacity_design"
+        );
+        assert_eq!(telemetry::BATTERY_CAPACITY_FULL, "battery_capacity_full");
+        assert_eq!(telemetry::BATTERY_CAPACITY_UNIT, "battery_capacity_unit");
         assert_eq!(telemetry::MEM_TOP_PROCESS_ROWS, "mem_top_processes_rows");
         assert_eq!(cpu_caps::CONTROL_ACCESS, CPU_CONTROL_ACCESS_KEY);
         assert_eq!(lighting::RGB_HEX, "rgb_hex");

@@ -2,7 +2,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use rog_core::{BatteryLimitPercent, BatteryState, RogError, RogResult};
+use rog_core::{
+    BatteryCapacity, BatteryCapacityUnit, BatteryLimitPercent, BatteryState, RogError, RogResult,
+};
 
 #[derive(Debug, Clone)]
 pub struct PowerSupplySysfsProvider {
@@ -22,6 +24,7 @@ pub struct BatteryChargeLimitControl {
 pub struct PowerSupplyBatteryStatus {
     pub battery_state: Option<BatteryState>,
     pub battery_health_percent: Option<f32>,
+    pub battery_capacity: Option<BatteryCapacity>,
     pub battery_cycle_count: Option<u32>,
     pub battery_charge_power_w: Option<f32>,
     pub battery_discharge_power_w: Option<f32>,
@@ -50,6 +53,7 @@ impl PowerSupplySysfsProvider {
             battery_state: read_string_trimmed(bat.join("status")).and_then(parse_battery_state),
             battery_cycle_count: read_u32(bat.join("cycle_count")),
             battery_health_percent: read_battery_health_percent(&bat),
+            battery_capacity: read_battery_capacity(&bat),
             ..Default::default()
         };
 
@@ -323,6 +327,33 @@ fn read_battery_health_percent(bat: &Path) -> Option<f32> {
     }
 }
 
+fn read_battery_capacity(bat: &Path) -> Option<BatteryCapacity> {
+    let energy = match (
+        read_u64(bat.join("energy_full_design")),
+        read_u64(bat.join("energy_full")),
+    ) {
+        (Some(design), Some(full)) => BatteryCapacity::new(
+            (design as f64 / 1_000_000.0) as f32,
+            (full as f64 / 1_000_000.0) as f32,
+            BatteryCapacityUnit::WattHours,
+        ),
+        _ => None,
+    };
+    energy.or_else(|| {
+        match (
+            read_u64(bat.join("charge_full_design")),
+            read_u64(bat.join("charge_full")),
+        ) {
+            (Some(design), Some(full)) => BatteryCapacity::new(
+                (design as f64 / 1_000.0) as f32,
+                (full as f64 / 1_000.0) as f32,
+                BatteryCapacityUnit::MilliampHours,
+            ),
+            _ => None,
+        }
+    })
+}
+
 fn read_power_w(bat: &Path) -> Option<f32> {
     // power_now is typically microwatts.
     if let Some(microw) = read_i64(bat.join("power_now"))
@@ -465,6 +496,103 @@ mod tests {
             .charge_limit_control()
             .expect("probe")
             .is_none());
+    }
+
+    #[test]
+    fn battery_capacity_uses_matching_energy_pair_and_converts_to_wh() {
+        let fixture = Fixture::new();
+        let battery = fixture.supply("BAT0", "Battery", None);
+        fs::write(battery.join("energy_full_design"), "90000000\n").unwrap();
+        fs::write(battery.join("energy_full"), "84200000\n").unwrap();
+
+        let status = PowerSupplySysfsProvider::new(&fixture.0)
+            .read_battery_status()
+            .expect("battery status");
+        assert_eq!(
+            status.battery_capacity,
+            Some(rog_core::BatteryCapacity {
+                design: 90.0,
+                full_charge: 84.2,
+                unit: rog_core::BatteryCapacityUnit::WattHours,
+            })
+        );
+    }
+
+    #[test]
+    fn battery_capacity_uses_matching_charge_pair_and_converts_to_mah() {
+        let fixture = Fixture::new();
+        let battery = fixture.supply("BAT0", "Battery", None);
+        fs::write(battery.join("charge_full_design"), "5800000\n").unwrap();
+        fs::write(battery.join("charge_full"), "5400000\n").unwrap();
+
+        let status = PowerSupplySysfsProvider::new(&fixture.0)
+            .read_battery_status()
+            .expect("battery status");
+        assert_eq!(
+            status.battery_capacity,
+            Some(rog_core::BatteryCapacity {
+                design: 5800.0,
+                full_charge: 5400.0,
+                unit: rog_core::BatteryCapacityUnit::MilliampHours,
+            })
+        );
+    }
+
+    #[test]
+    fn battery_capacity_never_mixes_incomplete_energy_and_charge_pairs() {
+        let fixture = Fixture::new();
+        let battery = fixture.supply("BAT0", "Battery", None);
+        fs::write(battery.join("energy_full_design"), "90000000\n").unwrap();
+        fs::write(battery.join("charge_full"), "5400000\n").unwrap();
+
+        let provider = PowerSupplySysfsProvider::new(&fixture.0);
+        assert_eq!(
+            provider
+                .read_battery_status()
+                .expect("battery status")
+                .battery_capacity,
+            None
+        );
+
+        fs::write(battery.join("charge_full_design"), "5800000\n").unwrap();
+        fs::write(battery.join("energy_full"), "0\n").unwrap();
+        assert_eq!(
+            provider
+                .read_battery_status()
+                .expect("battery status")
+                .battery_capacity,
+            Some(rog_core::BatteryCapacity {
+                design: 5800.0,
+                full_charge: 5400.0,
+                unit: rog_core::BatteryCapacityUnit::MilliampHours,
+            })
+        );
+    }
+
+    #[test]
+    fn battery_capacity_rejects_missing_malformed_zero_and_negative_values() {
+        let fixture = Fixture::new();
+        let battery = fixture.supply("BAT0", "Battery", None);
+        let provider = PowerSupplySysfsProvider::new(&fixture.0);
+        let read_capacity = || {
+            provider
+                .read_battery_status()
+                .expect("battery status")
+                .battery_capacity
+        };
+
+        assert_eq!(read_capacity(), None);
+        fs::write(battery.join("energy_full"), "84000000\n").unwrap();
+        assert_eq!(read_capacity(), None);
+        fs::write(battery.join("energy_full_design"), "not-a-number\n").unwrap();
+        assert_eq!(read_capacity(), None);
+        fs::write(battery.join("energy_full_design"), "90000000\n").unwrap();
+        fs::remove_file(battery.join("energy_full")).unwrap();
+        assert_eq!(read_capacity(), None);
+        fs::write(battery.join("energy_full"), "0\n").unwrap();
+        assert_eq!(read_capacity(), None);
+        fs::write(battery.join("energy_full"), "-1\n").unwrap();
+        assert_eq!(read_capacity(), None);
     }
 
     #[cfg(unix)]

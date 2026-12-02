@@ -22,6 +22,39 @@ pub enum BatteryState {
     NotCharging,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BatteryCapacityUnit {
+    WattHours,
+    MilliampHours,
+}
+
+impl BatteryCapacityUnit {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WattHours => "Wh",
+            Self::MilliampHours => "mAh",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BatteryCapacity {
+    pub design: f32,
+    pub full_charge: f32,
+    pub unit: BatteryCapacityUnit,
+}
+
+impl BatteryCapacity {
+    pub fn new(design: f32, full_charge: f32, unit: BatteryCapacityUnit) -> Option<Self> {
+        (design.is_finite() && design > 0.0 && full_charge.is_finite() && full_charge > 0.0)
+            .then_some(Self {
+                design,
+                full_charge,
+                unit,
+            })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopProcessMem {
     pub user: String,
@@ -2782,6 +2815,7 @@ pub struct TelemetrySnapshot {
 
     pub battery_state: Option<BatteryState>,
     pub battery_health_percent: Option<f32>,
+    pub battery_capacity: Option<BatteryCapacity>,
     pub battery_cycle_count: Option<u32>,
     pub battery_charge_power_w: Option<f32>,
     pub battery_discharge_power_w: Option<f32>,
@@ -2857,6 +2891,7 @@ impl TelemetrySnapshot {
             ac_online: None,
             battery_state: None,
             battery_health_percent: None,
+            battery_capacity: None,
             battery_cycle_count: None,
             battery_charge_power_w: None,
             battery_discharge_power_w: None,
