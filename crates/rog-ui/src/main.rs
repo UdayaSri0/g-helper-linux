@@ -1694,6 +1694,67 @@ async fn save_issue_report(parent: Option<gtk::Window>, status: gtk::Label) {
     }
 }
 
+struct FanActionRows {
+    rows: [adw::ActionRow; 5],
+}
+
+const GPU_STATE_GROUP_TITLE: &str = "Dependencies &amp; Telemetry";
+const LIFECYCLE_GROUP_TITLE: &str = "Startup &amp; Tray";
+
+fn build_fan_action_rows(
+    panel: &gtk::Box,
+    fan_mode_combo: &gtk::ComboBoxText,
+    fan_sync_switch: &gtk::Switch,
+    fan_manual_box: &gtk::Box,
+    fans_boost_box: &gtk::Box,
+    fans_action_box: &gtk::Box,
+) -> FanActionRows {
+    let fan_mode_row = adw::ActionRow::builder()
+        .title("Mode")
+        .subtitle("Auto / BIOS Default is active.")
+        .build();
+    fan_mode_row.add_suffix(fan_mode_combo);
+    fan_mode_row.set_activatable(false);
+    let fan_sync_row = adw::ActionRow::builder()
+        .title("Sync Fans")
+        .subtitle("Use one setting for every controllable fan.")
+        .build();
+    fan_sync_row.add_suffix(fan_sync_switch);
+    fan_sync_row.set_activatable(false);
+    let fan_manual_row = adw::ActionRow::builder()
+        .title("Manual Speed")
+        .subtitle("Manual percentage control is unavailable until a writable backend is detected.")
+        .build();
+    fan_manual_row.add_suffix(fan_manual_box);
+    fan_manual_row.set_activatable(false);
+    let fan_boost_row = adw::ActionRow::builder()
+        .title("Full Speed Boost")
+        .subtitle("Boost is time-limited and restores Auto when the timer ends.")
+        .build();
+    fan_boost_row.add_suffix(fans_boost_box);
+    fan_boost_row.set_activatable(false);
+    let fan_auto_row = adw::ActionRow::builder()
+        .title("BIOS Default")
+        .subtitle("Return controllable fans to firmware/backend automatic mode.")
+        .build();
+    fan_auto_row.add_suffix(fans_action_box);
+    fan_auto_row.set_activatable(false);
+
+    let group = adw::PreferencesGroup::new();
+    let rows = [
+        fan_mode_row,
+        fan_sync_row,
+        fan_manual_row,
+        fan_boost_row,
+        fan_auto_row,
+    ];
+    for row in &rows {
+        group.add(row);
+    }
+    panel.append(&group);
+    FanActionRows { rows }
+}
+
 fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     register_app_icon_paths();
     warn_if_fan_icon_missing();
@@ -3129,7 +3190,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     gpu_page.append(&gpu_clocks_group);
 
     let gpu_state_group = adw::PreferencesGroup::builder()
-        .title("Dependencies & Telemetry")
+        .title(GPU_STATE_GROUP_TITLE)
         .description(
             "Telemetry remains independent when optional ASUS control services are absent.",
         )
@@ -3718,7 +3779,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     about_page.append(&about_app_group);
 
     let lifecycle_group = adw::PreferencesGroup::builder()
-        .title("Startup & Tray")
+        .title(LIFECYCLE_GROUP_TITLE)
         .description("Window, tray, and login startup behavior.")
         .build();
 
@@ -5530,27 +5591,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     fan_mode_combo.set_tooltip_text(Some(
         "Mode selection is unavailable because no writable fan-control endpoint was confirmed.",
     ));
-    let fan_mode_row = adw::ActionRow::builder()
-        .title("Mode")
-        .subtitle("Auto / BIOS Default is active.")
-        .build();
-    fan_mode_row.add_suffix(&fan_mode_combo);
-    fan_mode_row.set_activatable(false);
-    fans_controls.append(&fan_mode_row);
-
     let fan_sync_switch = gtk::Switch::new();
     fan_sync_switch.set_valign(gtk::Align::Center);
     fan_sync_switch.set_active(app_settings.controls.fan_sync_enabled);
     fan_sync_switch.set_tooltip_text(Some(
         "Sync fans is unavailable until more than one controllable fan is detected.",
     ));
-    let fan_sync_row = adw::ActionRow::builder()
-        .title("Sync Fans")
-        .subtitle("Use one setting for every controllable fan.")
-        .build();
-    fan_sync_row.add_suffix(&fan_sync_switch);
-    fan_sync_row.set_activatable(false);
-    fans_controls.append(&fan_sync_row);
     {
         let shared = shared.clone();
         fan_sync_switch.connect_state_set(move |_, enabled| {
@@ -5585,13 +5631,6 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     style_inline_control_box(&fan_manual_box);
     fan_manual_box.append(&fan_manual_scale);
     fan_manual_box.append(&fan_manual_apply);
-    let fan_manual_row = adw::ActionRow::builder()
-        .title("Manual Speed")
-        .subtitle("Manual percentage control is unavailable until a writable backend is detected.")
-        .build();
-    fan_manual_row.add_suffix(&fan_manual_box);
-    fan_manual_row.set_activatable(false);
-    fans_controls.append(&fan_manual_row);
     {
         let shared = shared.clone();
         let fan_manual_scale = fan_manual_scale.clone();
@@ -5653,13 +5692,6 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         ));
         fans_boost_box.append(button);
     }
-    let fan_boost_row = adw::ActionRow::builder()
-        .title("Full Speed Boost")
-        .subtitle("Boost is time-limited and restores Auto when the timer ends.")
-        .build();
-    fan_boost_row.add_suffix(&fans_boost_box);
-    fan_boost_row.set_activatable(false);
-    fans_controls.append(&fan_boost_row);
     for (button, duration_seconds) in [
         (fan_boost_5.clone(), 300_u64),
         (fan_boost_10.clone(), 600_u64),
@@ -5699,13 +5731,15 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     style_inline_control_box(&fans_action_box);
     fans_action_box.append(&fan_auto_button);
     fans_action_box.append(&fan_copy_diag_button);
-    let fan_auto_row = adw::ActionRow::builder()
-        .title("BIOS Default")
-        .subtitle("Return controllable fans to firmware/backend automatic mode.")
-        .build();
-    fan_auto_row.add_suffix(&fans_action_box);
-    fan_auto_row.set_activatable(false);
-    fans_controls.append(&fan_auto_row);
+    let fan_rows = build_fan_action_rows(
+        &fans_controls,
+        &fan_mode_combo,
+        &fan_sync_switch,
+        &fan_manual_box,
+        &fans_boost_box,
+        &fans_action_box,
+    );
+    let [fan_mode_row, fan_sync_row, fan_manual_row, fan_boost_row, _] = fan_rows.rows;
     {
         let shared = shared.clone();
         fan_auto_button.connect_clicked(move |_| {
@@ -16879,6 +16913,90 @@ mod tests {
         }
         assert_eq!(TrayNavigationTarget::from_id("setup"), None);
         assert_eq!(TrayNavigationTarget::from_id("unknown"), None);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run explicitly under Xvfb or an active desktop session"]
+    fn fan_action_rows_are_nested_in_preferences_group() {
+        adw::init().expect("GTK display available");
+
+        let _gpu_state_group = adw::PreferencesGroup::builder()
+            .title(GPU_STATE_GROUP_TITLE)
+            .build();
+        let _lifecycle_group = adw::PreferencesGroup::builder()
+            .title(LIFECYCLE_GROUP_TITLE)
+            .build();
+
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        panel.add_css_class("fan-control-panel");
+        let title = gtk::Label::new(Some("Safe Controls"));
+        panel.append(&title);
+        let mode = gtk::ComboBoxText::new();
+        mode.set_sensitive(false);
+        let sync = gtk::Switch::new();
+        let manual_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 5.0);
+        manual_scale.set_sensitive(false);
+        let manual_apply = gtk::Button::with_label("Apply");
+        manual_apply.set_sensitive(false);
+        let manual_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        manual_box.append(&manual_scale);
+        manual_box.append(&manual_apply);
+        let boost_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        for label in ["5 min", "10 min", "15 min", "Stop"] {
+            let button = gtk::Button::with_label(label);
+            button.set_sensitive(false);
+            boost_box.append(&button);
+        }
+        let return_auto = gtk::Button::with_label("Return to Auto");
+        let copy_diagnostics = gtk::Button::with_label("Copy fan diagnostics");
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        actions.append(&return_auto);
+        actions.append(&copy_diagnostics);
+        let fan_rows =
+            build_fan_action_rows(&panel, &mode, &sync, &manual_box, &boost_box, &actions);
+        let titles = [
+            "Mode",
+            "Sync Fans",
+            "Manual Speed",
+            "Full Speed Boost",
+            "BIOS Default",
+        ];
+
+        assert!(panel.is_visible());
+        assert!(title.is_visible());
+        let mut group = fan_rows.rows[0].parent().expect("row should have a parent");
+        while !group.is::<adw::PreferencesGroup>() {
+            group = group.parent().expect("row should be inside its group");
+        }
+        assert!(group.parent().is_some_and(|parent| parent.is::<gtk::Box>()));
+        for (row, expected_title) in fan_rows.rows.iter().zip(titles) {
+            assert!(row.is_visible());
+            assert!(!row.is_activatable());
+            assert_eq!(row.title().as_str(), expected_title);
+            let mut parent = row.parent();
+            let mut ancestors = Vec::new();
+            while let Some(widget) = parent {
+                ancestors.push(widget.type_().name().to_string());
+                parent = widget.parent();
+            }
+            assert!(
+                ancestors.iter().any(|name| name == "AdwPreferencesGroup"),
+                "{ancestors:?}"
+            );
+        }
+
+        assert!(!manual_apply.is_sensitive());
+        assert!(!mode.is_sensitive());
+        assert!(!manual_scale.is_sensitive());
+        assert!(manual_apply.is_visible());
+        assert!(mode.is_visible());
+        assert!(return_auto.is_visible());
+        assert!(copy_diagnostics.is_visible());
+        assert_eq!(return_auto.label().as_deref(), Some("Return to Auto"));
+        assert_eq!(
+            copy_diagnostics.label().as_deref(),
+            Some("Copy fan diagnostics")
+        );
     }
 
     #[test]
