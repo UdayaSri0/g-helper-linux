@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use rog_core::{
     LightingApplyRequest, LightingBackendKind, LightingCaps, LightingDiagnostics,
     LightingDirection, LightingHidDeviceDiagnostics, LightingMode, LightingSpeed, RgbColor,
-    RogError, RogResult,
+    RogError, RogResult, NATIVE_AURA_RGB_WRITES_ENABLED,
 };
 use sha2::{Digest, Sha256};
 
@@ -135,12 +135,12 @@ impl AuraHidReports {
     }
 }
 
-/// Exact capabilities verified for the G615JM entry in upstream ASUS Linux data.
+/// Protocol capabilities verified for the G615JM entry in upstream ASUS data.
 ///
 /// The device has single-target RGB built-in effects. The upstream entry has no
 /// basic zones and explicitly disables its advanced/per-key type, so ARGB,
 /// zones, and per-key RGB must remain hidden.
-pub fn g615jm_lighting_caps() -> LightingCaps {
+fn g615jm_protocol_caps() -> LightingCaps {
     LightingCaps {
         backend: LightingBackendKind::NativeAuraHid,
         supports_brightness: false,
@@ -185,6 +185,18 @@ pub fn g615jm_lighting_caps() -> LightingCaps {
         modes_supporting_direction: vec![LightingMode::RainbowWave],
         writable: true,
     }
+}
+
+/// Effective writable capabilities, restricted by the native Aura safety policy.
+pub fn g615jm_lighting_caps() -> LightingCaps {
+    let mut caps = g615jm_protocol_caps();
+    caps.supports_rgb = NATIVE_AURA_RGB_WRITES_ENABLED;
+    caps.writable = NATIVE_AURA_RGB_WRITES_ENABLED;
+    caps
+}
+
+pub fn validate_g615jm_effect_request(request: &LightingApplyRequest) -> RogResult<()> {
+    request.validate_against(&g615jm_protocol_caps())
 }
 
 /// Match only the verified target; similar-looking devices stay diagnostic-only.
@@ -353,7 +365,7 @@ fn read_unsigned_le(bytes: &[u8]) -> u32 {
 
 /// Encode the sole fixed report sequence accepted by the verified protocol.
 pub fn encode_g615jm_effect(request: &LightingApplyRequest) -> RogResult<AuraHidReports> {
-    request.validate_against(&g615jm_lighting_caps())?;
+    validate_g615jm_effect_request(request)?;
 
     let mode = match request.mode {
         LightingMode::Static => 0x00,
@@ -732,7 +744,8 @@ mod tests {
     #[test]
     fn capabilities_do_not_claim_argb_zones_or_per_key() {
         let caps = g615jm_lighting_caps();
-        assert!(caps.supports_rgb);
+        assert!(!caps.supports_rgb);
+        assert!(!caps.writable);
         assert!(!caps.supports_argb);
         assert!(!caps.supports_zones);
         assert!(!caps.supports_per_key);

@@ -82,9 +82,10 @@ GTK UI -> session DBus -> rog-helperd -> system DBus -> rog-helper-privileged
 Its system identity is `io.github.roghelper.Privileged`, object
 `/io/github/roghelper/Privileged`, interface `io.github.roghelper.Privileged1`. It exposes discovery,
 a non-interactive allow-listed `CanPerform` diagnostic probe, and explicit CPU, policy-authorized fan,
-keyboard-brightness, native Aura-effect, and standard battery-threshold operations. Privileged API
-v3 is current; v2 introduced the high-level `SetAuraEffect` operation for the exact G615JMR target
-contract, and v3 adds marker-gated fan Auto recovery. `RecoverFansIfArmed` performs the dedicated
+keyboard-brightness, and standard battery-threshold operations. Privileged API v3 is current; it retains
+the high-level `SetAuraEffect` method for D-Bus compatibility, but the helper
+rejects native Aura requests with `physical_validation_required` before PolicyKit authorization or HID access.
+Native device discovery and diagnostics do not authorize writes; #63 remains open for supervised physical validation. v3 adds marker-gated fan Auto recovery. `RecoverFansIfArmed` performs the dedicated
 `fans.recover` PolicyKit check without user interaction; the packaged policy permits it only for
 an active local session. It can only restore exact semantic IDs recorded in the root-owned marker.
 Battery privilege is limited to one unambiguous
@@ -116,11 +117,10 @@ The complete root method/resource inventory, filesystem checks, hardening decisi
 risks are recorded in [PRIVILEGED_SECURITY_REVIEW.md](PRIVILEGED_SECURITY_REVIEW.md).
 
 The developer-only `rog-helper lighting-test --safe-sequence` flow creates no new privilege route.
-It is a read-only preflight unless the exact G615JMR confirmation flag is supplied, and then sends a
-fixed list of semantic requests to the existing session-daemon `SetLighting` method. Only the daemon
-may call the typed helper, and the existing `io.github.roghelper.lighting.control` PolicyKit action,
-identity/ownership checks, root-only alias, duplicate suppression, rate limit, and fixed report encoder
-remain authoritative.
+It is a read-only preflight. The legacy exact-target confirmation flag cannot override the native
+safety gate: native requests are rejected before PolicyKit authorization or HID access while physical
+validation is absent. The `SetAuraEffect` method remains for D-Bus compatibility. Discovery and
+diagnostics remain available; this flow does not provide a production write bypass.
 
 ## Current Permission Boundaries
 
@@ -241,9 +241,10 @@ Current effect of failure:
 Priority and permission behavior:
 
 - the exact asusd 6.3.8-6.4.0 Aura contract is preferred and follows asusd's system-service policy
-- otherwise, the exact G615JMR target HID contract may use the lighting PolicyKit action
-- the UI and session daemon remain unprivileged; authorization is requested only when Apply invokes
-  the native write
+- native G615JMR identity/protocol discovery remains diagnostic-only while physical validation is absent
+- native requests are rejected with `physical_validation_required` before the lighting PolicyKit action
+  or HID access; the helper method remains for API compatibility
+- compatible asusd Aura RGB remains independent, and keyboard brightness is a separate capability
 - the packaged udev rule creates root-only `/dev/rog-helper-aura`; it does not add `MODE`, `GROUP`,
   `TAG+=uaccess`, or an ACL
 - the helper revalidates the alias and opened device against DMI, `0b05:19b6`, interface `00`, the
@@ -284,7 +285,7 @@ direct-user-write state, fallback suitability, risk, and implementation decision
 | Battery telemetry | `UPower` + power-supply sysfs | No | UPower for part of telemetry | Read-only | No | Low | Always unprivileged |
 | Battery charge limit | `asusd`, then standard power-supply threshold | Sometimes | Prefer `asusd` | Yes when kernel attribute permits | Yes only for one validated standard threshold | Medium | Never replace working asusd; validate 20..=100 and return readback |
 | Keyboard brightness | verified asusd, LED sysfs, approved ASUS LED helper | Sometimes | Prefer `asusd` | Preferred | Yes for canonical approved LED only | Low | No caller path and no generic lighting write |
-| Aura/RGB/modes | verified asusd, then allow-listed G615JMR target HID | External service policy or PolicyKit | Prefer `asusd` | No direct user hidraw access | Yes, only the path-free high-level Aura effect operation | High | Suppress HID when asusd owns Aura; revalidate a root-only alias; never accept paths or bytes |
+| Aura/RGB/modes | verified asusd RGB; native G615JMR discovery only | asusd policy; native rejected before authorization | Prefer `asusd` | No direct user hidraw access | Native helper method retained but rejects pending validation | High | Preserve read-only discovery; reject native before PolicyKit/HID; preserve asusd and independent brightness |
 | Fan RPM | hwmon | No | No | Read-only | No | Low | Telemetry remains unprivileged |
 | Fan curve/Auto | recognized ASUS WMI hwmon ABI plus exact support policy | Sometimes | No | Preferred when permitted | Only custom Apply on a reviewed `verified_write` record; Auto remains separately constrained | High | Reject generic PWM/RPM-target guesses; preserve Auto restore safety |
 | Fan manual percent/RPM target/boost | generic hwmon candidates only | Not authorized | No | Deliberately unused | No | High | Compatibility methods return unsupported; no privileged method exists |
@@ -387,9 +388,9 @@ On supervised ASUS hardware, verify the detected `max_brightness` and test the e
 at `0`, the minimum visible level (`1` on the canonical three-level ASUS WMI LED), a middle level,
 and the reported maximum. After every write, confirm the daemon reports the same readback and the UI
 continues normal operation. Repeat with direct sysfs access, with the helper installed, with PolicyKit
-denied/cancelled, and with the helper unavailable. RGB must remain disabled unless a verified asusd
-or exact native Aura backend reports it. Native RGB needs separate supervised physical validation;
-an `accepted_no_readback` result is not confirmation by itself.
+denied/cancelled, and with the helper unavailable. RGB from a compatible asusd backend remains independently available where supported. Native Aura RGB
+remains disabled pending supervised physical validation, even when the target is discovered and identified.
+Native keyboard brightness is a separate control. An `accepted_no_readback` result is not confirmation.
 
 When documenting a new feature, always note:
 

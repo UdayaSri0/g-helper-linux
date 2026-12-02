@@ -856,6 +856,32 @@ struct LightingDraft {
     zone: Option<String>,
 }
 
+fn native_rgb_write_blocked(lighting: &LightingInfo) -> bool {
+    lighting.backend_kind == "native-aura-hid"
+        && (!lighting.supports_rgb || lighting.status == "physical_validation_required")
+}
+
+fn lighting_effect_controls_writable(lighting: &LightingInfo) -> bool {
+    lighting.can_set && !native_rgb_write_blocked(lighting)
+}
+
+fn lighting_apply_allowed(
+    can_set: bool,
+    has_visible_controls: bool,
+    dirty: bool,
+    valid_hex: bool,
+    applying: bool,
+    effect_controls_writable: bool,
+    brightness_dirty: bool,
+) -> bool {
+    can_set
+        && has_visible_controls
+        && dirty
+        && valid_hex
+        && !applying
+        && (effect_controls_writable || brightness_dirty)
+}
+
 impl LightingDraft {
     fn from_info(info: &LightingInfo) -> Self {
         Self {
@@ -885,21 +911,29 @@ impl LightingDraft {
     }
 
     fn to_pending(&self, info: &LightingInfo) -> PendingLighting {
+        let effect_controls_writable = !native_rgb_write_blocked(info);
         PendingLighting {
             brightness: info.supports_brightness.then_some(self.brightness),
-            mode: info.supports_modes.then_some(self.mode.clone()),
-            rgb_hex: (info.supports_rgb && lighting_mode_supports_primary_colour(&self.mode))
-                .then_some(self.rgb_hex.clone()),
-            secondary_rgb_hex: (info.supports_rgb
+            mode: (effect_controls_writable && info.supports_modes).then_some(self.mode.clone()),
+            rgb_hex: (effect_controls_writable
+                && info.supports_rgb
+                && lighting_mode_supports_primary_colour(&self.mode))
+            .then_some(self.rgb_hex.clone()),
+            secondary_rgb_hex: (effect_controls_writable
+                && info.supports_rgb
                 && lighting_mode_supports_secondary_colour(&self.mode))
             .then_some(self.secondary_rgb_hex.clone()),
-            speed: (info.supports_speed && lighting_mode_supports_speed(&self.mode))
-                .then(|| self.speed.clone())
-                .flatten(),
-            direction: lighting_mode_supports_direction(&self.mode)
+            speed: (effect_controls_writable
+                && info.supports_speed
+                && lighting_mode_supports_speed(&self.mode))
+            .then(|| self.speed.clone())
+            .flatten(),
+            direction: (effect_controls_writable && lighting_mode_supports_direction(&self.mode))
                 .then(|| self.direction.clone())
                 .flatten(),
-            zone: info.supports_zones.then(|| self.zone.clone()).flatten(),
+            zone: (effect_controls_writable && info.supports_zones)
+                .then(|| self.zone.clone())
+                .flatten(),
         }
     }
 }
@@ -9235,7 +9269,9 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             lighting_current.set_text(&lighting_current_label(l));
             lighting_mode.set_text(&lighting_mode_label(l));
             lighting_rgb_current.set_text(&lighting_rgb_current_label(l));
-            lighting_rgb_capability.set_text(if l.supports_rgb {
+            lighting_rgb_capability.set_text(if native_rgb_write_blocked(l) {
+                "Detected · writes disabled"
+            } else if l.supports_rgb {
                 "Available"
             } else {
                 "Not available"
@@ -9244,7 +9280,9 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             lighting_per_key_capability.set_text(&lighting_topology_capability_text(l, false));
             lighting_device_group.set_title(&lighting_device_title(l));
             lighting_device_backend.set_text(&lighting_backend_label(l));
-            lighting_device_rgb.set_text(if l.supports_rgb {
+            lighting_device_rgb.set_text(if native_rgb_write_blocked(l) {
+                "Detected · writes disabled"
+            } else if l.supports_rgb {
                 "Supported"
             } else {
                 "Not supported"
@@ -9252,6 +9290,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             lighting_device_effects.set_text(&l.supported_modes.len().to_string());
             lighting_device_control.set_text(if l.authorization_required && l.can_set {
                 "Available · authentication on Apply"
+            } else if native_rgb_write_blocked(l) && l.can_set {
+                "Keyboard brightness only"
             } else if l.can_set {
                 "Available"
             } else {
@@ -9262,7 +9302,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
 
             brightness_scale.set_range(0.0, l.max_brightness as f64);
             let can_set = l.can_set;
-            let capability_title = if l.authorization_required {
+            let native_rgb_blocked = native_rgb_write_blocked(l);
+            let effect_controls_writable = lighting_effect_controls_writable(l);
+            let capability_title = if native_rgb_blocked {
+                lighting_readiness_message(l)
+            } else if l.authorization_required {
                 "Administrator authorization required when applying".to_string()
             } else if l.authorization == "denied" {
                 "Administrator authorization was denied".to_string()
@@ -9272,8 +9316,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 lighting_readiness_message(l)
             };
             lighting_capability_banner.set_title(&capability_title);
-            lighting_capability_banner
-                .set_revealed(!can_set || l.authorization_required || l.authorization == "denied");
+            lighting_capability_banner.set_revealed(
+                native_rgb_blocked
+                    || !can_set
+                    || l.authorization_required
+                    || l.authorization == "denied",
+            );
             brightness_row.set_visible(l.supports_brightness);
             brightness_scale.set_sensitive(can_set && l.supports_brightness);
             brightness_row.set_subtitle(&lighting_brightness_subtitle(
@@ -9293,7 +9341,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
 
             let modes = l.supported_modes.clone();
             mode_row.set_visible(l.supports_modes && !modes.is_empty());
-            mode_combo.set_sensitive(can_set && l.supports_modes && !modes.is_empty());
+            mode_combo
+                .set_sensitive(effect_controls_writable && l.supports_modes && !modes.is_empty());
             if !mode_combo.is_focus() {
                 let mut last = last_supported_modes.borrow_mut();
                 if *last != modes {
@@ -9313,22 +9362,23 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
 
             let show_primary_colour =
                 l.supports_rgb && lighting_mode_supports_primary_colour(&selected_mode);
-            rgb_button.set_sensitive(can_set && show_primary_colour);
-            rgb_hex_entry.set_sensitive(can_set && show_primary_colour);
+            rgb_button.set_sensitive(effect_controls_writable && show_primary_colour);
+            rgb_hex_entry.set_sensitive(effect_controls_writable && show_primary_colour);
             rgb_row.set_visible(show_primary_colour);
             quick_colour_row.set_visible(show_primary_colour);
+            quick_colour_row.set_sensitive(effect_controls_writable && show_primary_colour);
             secondary_rgb_row.set_visible(
                 l.supports_rgb && lighting_mode_supports_secondary_colour(&selected_mode),
             );
-            secondary_rgb_button.set_sensitive(can_set && l.supports_rgb);
-            secondary_rgb_hex_entry.set_sensitive(can_set && l.supports_rgb);
+            secondary_rgb_button.set_sensitive(effect_controls_writable && l.supports_rgb);
+            secondary_rgb_hex_entry.set_sensitive(effect_controls_writable && l.supports_rgb);
 
             let speeds = l.supported_speeds.clone();
             let show_speed = l.supports_speed
                 && !speeds.is_empty()
                 && lighting_mode_supports_speed(&selected_mode);
             speed_row.set_visible(show_speed);
-            speed_combo.set_sensitive(can_set && show_speed);
+            speed_combo.set_sensitive(effect_controls_writable && show_speed);
             if !speed_combo.is_focus() {
                 let mut last = last_supported_speeds.borrow_mut();
                 if *last != speeds {
@@ -9350,7 +9400,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             let show_direction =
                 !directions.is_empty() && lighting_mode_supports_direction(&selected_mode);
             direction_row.set_visible(show_direction);
-            direction_combo.set_sensitive(can_set && show_direction);
+            direction_combo.set_sensitive(effect_controls_writable && show_direction);
             if !direction_combo.is_focus() {
                 let mut last = last_supported_directions.borrow_mut();
                 if *last != directions {
@@ -9371,7 +9421,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             let zones = l.supported_zones.clone();
             let show_zones = l.supports_zones && !zones.is_empty();
             zone_row.set_visible(show_zones);
-            zone_combo.set_sensitive(can_set && show_zones);
+            zone_combo.set_sensitive(effect_controls_writable && show_zones);
             if !zone_combo.is_focus() {
                 let mut last = last_supported_zones.borrow_mut();
                 if *last != zones {
@@ -9421,17 +9471,26 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 lighting_preview.queue_draw();
             }
             let dirty = lighting_draft.borrow().as_ref() != lighting_baseline.borrow().as_ref();
-            let valid_hex = (!show_primary_colour
+            let valid_hex = (!effect_controls_writable
+                || !show_primary_colour
                 || rgb_hex_to_rgba(&rgb_hex_entry.text()).is_some())
-                && (!secondary_rgb_row.is_visible()
+                && (!effect_controls_writable
+                    || !secondary_rgb_row.is_visible()
                     || rgb_hex_to_rgba(&secondary_rgb_hex_entry.text()).is_some());
-            apply_lighting.set_sensitive(
-                can_set
-                    && has_visible_controls
-                    && dirty
-                    && valid_hex
-                    && !lighting_apply_in_progress,
-            );
+            let brightness_dirty = lighting_draft
+                .borrow()
+                .as_ref()
+                .zip(lighting_baseline.borrow().as_ref())
+                .is_some_and(|(draft, baseline)| draft.brightness != baseline.brightness);
+            apply_lighting.set_sensitive(lighting_apply_allowed(
+                can_set,
+                has_visible_controls,
+                dirty,
+                valid_hex,
+                lighting_apply_in_progress,
+                effect_controls_writable,
+                brightness_dirty,
+            ));
             reset_lighting.set_sensitive(dirty && !lighting_apply_in_progress);
             apply_lighting.set_label(if lighting_apply_in_progress {
                 "Applying…"
@@ -9452,7 +9511,15 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 "No pending changes".to_string()
             };
             lighting_pending_summary.set_text(&pending_summary);
-            lighting_rgb_note.set_visible(!l.supports_rgb);
+            if native_rgb_blocked {
+                lighting_rgb_note.set_text(
+                    "Native RGB control is unavailable pending physical hardware validation.",
+                );
+            } else if !l.supports_rgb {
+                lighting_rgb_note
+                    .set_text("RGB effects are not exposed by the current lighting backend.");
+            }
+            lighting_rgb_note.set_visible(!l.supports_rgb || native_rgb_blocked);
             rgb_row.set_subtitle(&lighting_rgb_subtitle(Some(l), &caps.kbd_backlight_access));
             let apply_subtitle = if lighting_apply_in_progress {
                 "Sending the staged command through the keyboard backend.".to_string()
@@ -9486,6 +9553,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             lighting_device_rgb.set_text("Unavailable");
             lighting_device_effects.set_text("0");
             lighting_device_control.set_text("Unavailable");
+            lighting_rgb_note
+                .set_text("RGB effects are not exposed by the current lighting backend.");
             brightness_scale.set_range(0.0, 3.0);
             if !brightness_scale.is_focus() {
                 brightness_scale.set_value(0.0);
@@ -12566,6 +12635,10 @@ fn lighting_device_label(lighting: &LightingInfo) -> String {
 }
 
 fn lighting_preview_caption(lighting: &LightingInfo) -> String {
+    if native_rgb_write_blocked(lighting) {
+        return "Local preview only. Native RGB writes are disabled pending physical hardware validation."
+            .to_string();
+    }
     if lighting.supports_per_key {
         "Per-key RGB is reported. The preview shows the staged target colour, not an editable key map."
             .to_string()
@@ -12728,6 +12801,10 @@ fn lighting_quick_colour_button(name: &str, hex: &str) -> gtk::Button {
 }
 
 fn lighting_readiness_message(lighting: &LightingInfo) -> String {
+    if native_rgb_write_blocked(lighting) {
+        return "Native RGB control is unavailable pending physical hardware validation."
+            .to_string();
+    }
     if lighting.direct_writable {
         return "Lighting controls are available".to_string();
     }
@@ -18503,6 +18580,88 @@ mod tests {
         assert_eq!(pending.secondary_rgb_hex, None);
         assert_eq!(pending.speed.as_deref(), Some("Fast"));
         assert_eq!(pending.direction.as_deref(), Some("Left"));
+    }
+
+    #[test]
+    fn native_physical_validation_gate_preserves_brightness_and_other_backends() {
+        let mut map = HashMap::new();
+        map.insert(
+            dbus_keys::lighting::BACKEND_KIND.to_string(),
+            ov("native-aura-hid".to_string()),
+        );
+        map.insert(
+            dbus_keys::lighting::STATUS.to_string(),
+            ov("physical_validation_required".to_string()),
+        );
+        map.insert(
+            dbus_keys::lighting::CAN_SET.to_string(),
+            OwnedValue::from(true),
+        );
+        map.insert(
+            dbus_keys::lighting::SUPPORTS_BRIGHTNESS.to_string(),
+            OwnedValue::from(true),
+        );
+        map.insert(
+            dbus_keys::lighting::SUPPORTS_MODES.to_string(),
+            OwnedValue::from(true),
+        );
+        map.insert(
+            dbus_keys::lighting::SUPPORTS_RGB.to_string(),
+            OwnedValue::from(true),
+        );
+        let native = lighting_from_dbus(map).expect("native lighting state should decode");
+        let draft = LightingDraft {
+            brightness: 2,
+            mode: "Static".to_string(),
+            rgb_hex: "#FF0000".to_string(),
+            secondary_rgb_hex: "#0000FF".to_string(),
+            speed: None,
+            direction: None,
+            zone: None,
+        };
+
+        assert!(native_rgb_write_blocked(&native));
+        assert!(!lighting_effect_controls_writable(&native));
+        assert!(native.supports_brightness && native.can_set);
+        let pending = draft.to_pending(&native);
+        assert_eq!(pending.brightness, Some(2));
+        assert_eq!(pending.mode, None);
+        assert_eq!(pending.rgb_hex, None);
+        assert!(lighting_readiness_message(&native)
+            .contains("Native RGB control is unavailable pending physical hardware validation."));
+        assert!(lighting_preview_caption(&native).contains("Local preview only"));
+        assert!(lighting_apply_allowed(
+            true, true, true, true, false, false, true
+        ));
+        assert!(!lighting_apply_allowed(
+            true, true, true, true, false, false, false
+        ));
+
+        let mut asusd_map = HashMap::new();
+        asusd_map.insert(
+            dbus_keys::lighting::BACKEND_KIND.to_string(),
+            ov("asusd-aura".to_string()),
+        );
+        asusd_map.insert(
+            dbus_keys::lighting::STATUS.to_string(),
+            ov("physical_validation_required".to_string()),
+        );
+        asusd_map.insert(
+            dbus_keys::lighting::CAN_SET.to_string(),
+            OwnedValue::from(true),
+        );
+        asusd_map.insert(
+            dbus_keys::lighting::SUPPORTS_MODES.to_string(),
+            OwnedValue::from(true),
+        );
+        asusd_map.insert(
+            dbus_keys::lighting::SUPPORTS_RGB.to_string(),
+            OwnedValue::from(true),
+        );
+        let asusd = lighting_from_dbus(asusd_map).expect("asusd lighting state should decode");
+        assert!(!native_rgb_write_blocked(&asusd));
+        assert!(lighting_effect_controls_writable(&asusd));
+        assert_eq!(draft.to_pending(&asusd).mode.as_deref(), Some("Static"));
     }
 
     #[test]

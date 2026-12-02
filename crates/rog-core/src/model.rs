@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{RogError, RogResult, ValidationWarning};
 
+/// Native Aura RGB writes remain disabled until a separately reviewed code
+/// change follows supervised physical validation.
+pub const NATIVE_AURA_RGB_WRITES_ENABLED: bool = false;
+pub const NATIVE_AURA_WRITE_UNAVAILABLE_REASON: &str = "physical_validation_required";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PowerSource {
     Ac,
@@ -1588,6 +1593,8 @@ pub fn native_aura_readiness_reason(
         "aura_alias_missing"
     } else if !alias_matches {
         "aura_alias_mismatch"
+    } else if !NATIVE_AURA_RGB_WRITES_ENABLED {
+        NATIVE_AURA_WRITE_UNAVAILABLE_REASON
     } else {
         "ready_for_supervised_write"
     }

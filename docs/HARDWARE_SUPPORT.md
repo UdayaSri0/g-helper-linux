@@ -44,7 +44,7 @@ validation record.
 | G615JMR provider and battery endpoint observations | **Read-only only** | [2026-10-08 follow-up](#g615jmr-follow-up-observation-2026-10-08-read-only) | `asusd` and `supergfxd` were absent in that session; no provider write was attempted. |
 | G615JMR installed-target and Aura identity | **Read-only only** | [2026-08-21 installed-target audit](#structured-lighting-implementation-record-not-physical-validation) | Identity and packaging path evidence only; no physical RGB effect was observed. |
 | G615JMR custom fan-curve Apply and Auto restoration | **Blocked** | [Fan write policy](#custom-fan-write-support-policy); physical workflow tracked by [#64](https://github.com/UdayaSri0/g-helper-linux/issues/64) | Production write allowlist is empty pending supervised evidence and maintainer review. |
-| G615JMR native Aura physical Apply | **Untested** | [Lighting record](#structured-lighting-implementation-record-not-physical-validation); focused validation tracked by [#63](https://github.com/UdayaSri0/g-helper-linux/issues/63) | Descriptor matching and accepted writes do not establish a visible physical effect. |
+| G615JMR native Aura RGB writes | **Safely disabled; physical validation NOT RUN** | [Lighting record](#structured-lighting-implementation-record-not-physical-validation); supervised validation remains tracked by [#63](https://github.com/UdayaSri0/g-helper-linux/issues/63) | Native discovery and diagnostics remain available, but unvalidated native RGB writes are rejected; disabling writes does not complete physical validation. |
 | `asusd` / `supergfxd` missing flows, CPU write permissions, fan-count layouts, tray behavior | **Untested** | [Untested scenario list](#untested-and-not-yet-validated) | Existing implementation and fixture coverage are not machine-session evidence. |
 | Additional ASUS models, Linux distributions, and desktop environments | **Not represented in current test fleet** | No complete machine records committed; the dated G615JMR entries above are limited observations | Do not infer compatibility outside the recorded G615JMR observations. |
 | Manual fan percent, RPM target, and boost | **Unsupported** | [Fan write policy](#custom-fan-write-support-policy) | These controls are intentionally unavailable; no support claim is made. |
@@ -99,7 +99,7 @@ recognized driver reset endpoint and cannot be repurposed as general write autho
 | --- | --- |
 | Model / DMI | ASUS ROG Strix G16; observed board `G615JMR_G615JMR`, matched by the narrow `G615JM` prefix |
 | Keyboard brightness | Detected through `/sys/class/leds/asus::kbd_backlight`; read-only target evidence recorded, write not physically retested |
-| Keyboard RGB | Implemented in code through `native-aura-hid`; **not physically validated** |
+| Keyboard RGB | Native G615JMR discovery is implemented; native writes are **intentionally disabled pending supervised physical validation** |
 | Keyboard zones | None exposed by the verified upstream capability record |
 | Keyboard per-key RGB | Unsupported |
 | ARGB / multi-zone | Unsupported |
@@ -108,7 +108,7 @@ recognized driver reset endpoint and cannot be repurposed as general write autho
 | Descriptor / report | SHA-256 `bdcf63294f0793588d96a966c08b1e28062b36b5fdf5d54e714b0102bf1e1094`; report ID `0x5d`; 63-byte payload / 64-byte write |
 | Protocol | `asus-g615jm-laptop-aura-64` |
 | Modes encoded | Static, Breathe, Rainbow Cycle, Rainbow Wave, Pulse |
-| Backend priority | verified asusd -> verified native HID -> sysfs brightness -> unavailable |
+| Backend priority | verified asusd RGB remains independently supported; native HID is diagnostics-only while validation is absent; sysfs brightness remains an independent fallback |
 | Readback | No reliable hardware effect-state readback; accepted writes are not physical confirmation |
 | Validation record | None committed; diagnostics reports `Physical target validation recorded: no` |
 | Physical Apply observed | **No** |
@@ -181,16 +181,18 @@ Separately approved explicit Apply phase (one operation at a time):
   `fan*_input`, guess PWM semantics, or use the unknown ACPI endpoint.
 - Battery: apply one allowed threshold through the selected provider, verify readback, then restore the
   original value.
-- Native Aura: run the fixed supervised safe sequence, record each visible effect as observed/not
-  observed/uncertain, and restore neutral Static white. `accepted_no_readback` alone is not validation.
+- Native Aura: physical effects remain NOT RUN. The existing production write path is intentionally
+  disabled; do not attempt a physical sequence until a separately reviewed and supervised validation
+  tool is approved. Record results under #63 only after actual human observation.
 - GPU mode: test only through `supergfxd`, respecting logout/reboot state; never substitute root access.
 
 Stop on denial, cancellation, failed readback, identity change, alias mismatch, or thermal concern.
 Attach the exact per-operation result before changing any support claim or validation flag.
 
-The developer-only `lighting-test --safe-sequence` command provides a fixed, supervised checklist.
-Its default invocation is preflight-only and performs no write. Even with the exact confirmation flag,
-PolicyKit success or `accepted_no_readback` is not a validation result: a human must record each Static
+The `lighting-test --safe-sequence` default invocation remains a read-only preflight. Native RGB
+write requests are now rejected while physical validation is absent, including requests carrying the
+legacy exact-target confirmation flag. Do not use a CLI flag as a safety override. PolicyKit success
+or `accepted_no_readback` is not physical validation: a human must record each Static
 colour, Breathe pair, Rainbow Cycle, four Rainbow Wave directions, Pulse, and final Static restore as
 `observed`, `not observed`, or `uncertain`. Only a dated committed record may change this table.
 
@@ -205,7 +207,7 @@ The scenarios below are the minimum release hardware checks that still need real
 | CPU readable but not writable | Untested | none |
 | CPU writable | Untested | none |
 | keyboard backlight readable but not writable | Untested | none |
-| G615JMR native Aura RGB physical Apply | Untested | no write/readback evidence committed |
+| G615JMR native Aura RGB writes | Safely disabled pending supervised validation | physical validation NOT RUN; #63 remains open |
 | native Aura PolicyKit and asusd-conflict flows | Untested | automated tests only |
 | fan count `0` | Untested | none |
 | fan count `1` | Untested | none |
@@ -320,7 +322,7 @@ The rows below describe what the first release should eventually have evidence f
 | CPU writable | CPU control sysfs paths are writable for the daemon user | at least one quick control and one policy control apply successfully | `caps`, CPU screenshot before/after, Diagnostics copy |
 | keyboard backlight readable but not writable | keyboard brightness is readable but the LED `brightness` file is not writable | current brightness remains visible; an approved helper route offers authorization on Apply, otherwise the control explains its read-only state | Dashboard or Lighting screenshot, `caps`, LED `ls -l` output |
 | Aura/RGB exposed by asusd | `caps` reports `has_aura: true` and the lighting backend is `asusd-aura` | RGB picker and backend-reported lighting modes are enabled when writable; brightness still works through Aura or sysfs fallback | `caps`, `lighting-diagnostics`, `dbus --filter "asus\|rog\|aura\|kbd\|keyboard\|led\|rgb"`, Lighting screenshot, Diagnostics copy |
-| G615JMR native Aura | lighting backend is `native-aura-hid` and diagnostics match the complete allow-list above | only single-target RGB and the five supported modes are shown; Apply requests PolicyKit; result says accepted without readback; ARGB/zones/per-key remain unavailable | before/after physical observation, `caps`, `lighting-diagnostics`, Lighting screenshot, PolicyKit success/denial, asusd conflict test |
+| G615JMR native Aura | diagnostics identify `native-aura-hid` and the exact allow-listed target | device/protocol diagnostics remain visible; native RGB Apply is unavailable with a clear validation-pending reason; no PolicyKit request or HID write occurs | `caps`, `lighting-diagnostics`, Lighting screenshot; physical effects remain NOT RUN under #63 |
 | asusd present without Aura/RGB | asusd service exists, but `caps` reports `has_aura: false` | RGB picker stays disabled with a clear “not exposed by asusd” or brightness-only fallback message | `caps`, `lighting-diagnostics`, DBus introspection output, Lighting screenshot |
 | fan count `0` | no usable `fan_rows` are detected | UI does not invent fan rows; Diagnostics explains that fan telemetry is unavailable | `sensors`, Dashboard screenshot, Diagnostics screenshot |
 | fan count `1` | exactly one `fan_rows` entry is detected | UI shows one row with a friendly label or `Fan 1` fallback | `sensors`, Dashboard screenshot, Diagnostics screenshot |

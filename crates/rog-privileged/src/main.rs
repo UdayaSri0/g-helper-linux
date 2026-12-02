@@ -12,14 +12,15 @@ use rog_core::{
     require_authorized, validate_polkit_action, CpuControlRequest, CpuPowerMode, FanCurve,
     FanCurvePolicy, FanDomain, FanInfo, FanPoint, LightingApplyRequest, LightingDirection,
     LightingMode, LightingSpeed, PrivilegedCapabilities, PrivilegedError, PrivilegedErrorCode,
-    RgbColor, RogError, POLKIT_ACTION_BATTERY_CONTROL, POLKIT_ACTION_CPU_CONTROL,
-    POLKIT_ACTION_FANS_CONTROL, POLKIT_ACTION_FANS_RECOVER, POLKIT_ACTION_LIGHTING_CONTROL,
-    PRIVILEGED_DBUS_INTERFACE, PRIVILEGED_DBUS_NAME, PRIVILEGED_DBUS_PATH,
+    RgbColor, RogError, NATIVE_AURA_RGB_WRITES_ENABLED, POLKIT_ACTION_BATTERY_CONTROL,
+    POLKIT_ACTION_CPU_CONTROL, POLKIT_ACTION_FANS_CONTROL, POLKIT_ACTION_FANS_RECOVER,
+    POLKIT_ACTION_LIGHTING_CONTROL, PRIVILEGED_DBUS_INTERFACE, PRIVILEGED_DBUS_NAME,
+    PRIVILEGED_DBUS_PATH,
 };
 use rog_providers::aura_hid::{
     encode_g615jm_effect, match_g615jm, parse_output_report_sizes, scan_native_aura_hid,
-    AuraHidIdentity, AURA_OUTPUT_REPORT_BYTES, G615JM_AURA_USB_INTERFACE,
-    G615JM_REPORT_DESCRIPTOR_SHA256,
+    validate_g615jm_effect_request, AuraHidIdentity, AURA_OUTPUT_REPORT_BYTES,
+    G615JM_AURA_USB_INTERFACE, G615JM_REPORT_DESCRIPTOR_SHA256,
 };
 use rog_providers::cpu::CpuTelemetryProvider;
 use rog_providers::hwmon::HwmonTelemetryProvider;
@@ -43,6 +44,17 @@ const AURA_DEVICE_ALIAS: &str = "/dev/rog-helper-aura";
 const AURA_MIN_WRITE_INTERVAL: Duration = Duration::from_millis(250);
 const AURA_REPORT_TIMEOUT: Duration = Duration::from_millis(250);
 const AURA_OPERATION_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn native_aura_write_policy(enabled: bool) -> Result<(), PrivilegedError> {
+    if enabled {
+        Ok(())
+    } else {
+        Err(PrivilegedError::new(
+            PrivilegedErrorCode::NotSupported,
+            "physical_validation_required: native Aura RGB writes are unavailable pending supervised physical validation",
+        ))
+    }
+}
 const DBUS_DAEMON_NAME: &str = "org.freedesktop.DBus";
 const DBUS_DAEMON_PATH: &str = "/org/freedesktop/DBus";
 const DBUS_DAEMON_INTERFACE: &str = "org.freedesktop.DBus";
@@ -401,6 +413,7 @@ impl PrivilegedService {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<bool> {
+        native_aura_write_policy(NATIVE_AURA_RGB_WRITES_ENABLED).map_err(map_privileged_error)?;
         let request =
             parse_native_aura_request(mode, primary_rgb_hex, secondary_rgb_hex, speed, direction)
                 .map_err(map_lighting_error)?;
@@ -1015,7 +1028,7 @@ fn parse_native_aura_request(
         zone: None,
         apply_to_all: false,
     };
-    request.validate_against(&rog_providers::aura_hid::g615jm_lighting_caps())?;
+    validate_g615jm_effect_request(&request)?;
     Ok(request)
 }
 
@@ -1695,6 +1708,22 @@ mod tests {
         assert!(parse_native_aura_request("static", "#FF0000", "", "fast", "").is_err());
         assert!(parse_native_aura_request("rainbow-cycle", "", "#0000FF", "medium", "").is_err());
         assert!(parse_native_aura_request("rainbow-wave", "", "", "medium", "clockwise").is_err());
+    }
+
+    #[test]
+    fn unvalidated_native_aura_rejects_before_any_privileged_side_effect() {
+        let mut side_effects = [0; 5]; // authorization, HID open, ioctl, report, write
+        let result = native_aura_write_policy(NATIVE_AURA_RGB_WRITES_ENABLED);
+        if result.is_ok() {
+            for effect in &mut side_effects {
+                *effect += 1;
+            }
+        }
+
+        let error = result.expect_err("unvalidated native Aura writes must be rejected");
+        assert_eq!(error.code, PrivilegedErrorCode::NotSupported);
+        assert!(error.message.contains("physical_validation_required"));
+        assert_eq!(side_effects, [0; 5]);
     }
 
     #[test]
