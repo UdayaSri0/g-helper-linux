@@ -302,6 +302,7 @@ Current behavior:
 - a clear note that privileged, fan, lighting, and potentially disruptive GPU fields are skipped automatically
 - X11-only internal-panel refresh-rate discovery, current mode/rate, advertised same-mode rates, manual Apply, and unsupported-backend explanation
 - semantic CLI commands for desktop-owned shortcuts, with explicit note that ROG Helper does not capture keys or own global mappings
+- a private, new-file-only TOML backup of persisted application settings; unknown future fields are retained and may contain sensitive data
 - a confirmed Reset to Defaults action
 
 ### What it supports
@@ -319,6 +320,7 @@ Current behavior:
 - preferred hardware values and saved profiles are desired settings, not current hardware state;
   saving does not apply them, while explicitly enabled AC/Battery rules may apply the supported subset
 - malformed configuration falls back safely; unknown/future fields are retained through serialization; writes replace atomically
+- Settings Backup reads the saved `config.toml`, includes the persisted UI/dashboard/control/automation/profile model and preserved future fields, and never applies or overwrites settings; see [Settings Backup](SETTINGS_BACKUP.md) for the exact contents and privacy limits
 - saved fan curves use semantic roles and eight-point validation; capability and safety are checked again before any future apply
 - unsupported lighting effect labels remain stored and are marked unavailable rather than substituted
 - legacy `rog-helper/ui.toml` is migrated when no canonical file exists and is left in place
