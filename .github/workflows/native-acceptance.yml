@@ -30,6 +30,8 @@ jobs:
             python3-pil curl dbus-daemon libglib2.0-bin xvfb xauth polkitd pkexec
       - name: Verify storage GTK selection callbacks
         run: xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked storage_ui::tests::production_namespace_buttons_invalidate_and_retire_cross_namespace_previews -- --ignored
+      - name: Verify application keyboard shortcuts
+        run: xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked shortcuts::tests::installed_shortcuts_dispatch_and_preserve_editor_keys -- --ignored
       - name: Build exact checkout and record DEB provenance
         run: |
           cat /etc/os-release
