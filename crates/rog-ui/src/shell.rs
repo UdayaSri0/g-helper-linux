@@ -40,6 +40,14 @@ pub fn build_shell(
     header.set_title_widget(Some(&brand));
     header.pack_end(status_label);
 
+    let shortcut_help = gtk::Button::builder()
+        .icon_name("input-keyboard-symbolic")
+        .tooltip_text("Keyboard Shortcuts")
+        .action_name("win.keyboard-shortcuts")
+        .build();
+    shortcut_help.update_property(&[gtk::accessible::Property::Label("Keyboard Shortcuts")]);
+    header.pack_end(&shortcut_help);
+
     let navigation = gtk::ListBox::new();
     navigation.add_css_class("navigation-list");
     navigation.set_selection_mode(gtk::SelectionMode::Single);

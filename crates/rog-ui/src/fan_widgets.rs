@@ -198,6 +198,8 @@ struct CurvePreviewState {
     drag_origin: Option<(f64, f64, u8, u8)>,
 }
 
+pub(crate) const CURVE_EDITOR_CSS_CLASS: &str = "fan-curve-widget";
+
 #[derive(Clone)]
 pub struct CurvePreview {
     area: gtk::DrawingArea,
@@ -210,7 +212,7 @@ impl CurvePreview {
         let area = gtk::DrawingArea::new();
         area.set_content_height(220);
         area.set_hexpand(true);
-        area.add_css_class("fan-curve-widget");
+        area.add_css_class(CURVE_EDITOR_CSS_CLASS);
         area.set_tooltip_text(Some(
             "Eight-point draft editor. Drag a point or focus the chart and use arrow keys; edits remain local until Apply.",
         ));

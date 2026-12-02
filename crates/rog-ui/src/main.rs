@@ -38,6 +38,7 @@ use rog_providers::display;
 mod fan_widgets;
 mod setup_assistant;
 mod shell;
+mod shortcuts;
 mod storage_ui;
 mod theme;
 mod widgets;
@@ -1514,6 +1515,7 @@ async fn save_issue_report(parent: Option<gtk::Window>, status: gtk::Label) {
         Some("Save"),
         Some("Cancel"),
     );
+    dialog.set_modal(true);
     dialog.set_current_name("g-helper-issue-report.md");
     let response = dialog.run_future().await;
     let destination = (response == gtk::ResponseType::Accept)
@@ -3956,7 +3958,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     };
     let shortcuts_group = adw::PreferencesGroup::builder()
         .title("Desktop Shortcuts")
-        .description(format!("Detected shortcut backend: {shortcut_backend}. ROG Helper does not register global keys or read keyboard events. Bind these semantic CLI commands in your desktop's shortcut settings.").as_str())
+        .description(format!("Detected shortcut backend: {shortcut_backend}. Your desktop manages these bindings. Bind these semantic CLI commands in your desktop's shortcut settings.").as_str())
         .build();
     for (title, command) in [
         ("Cycle performance profile", "rog-helper profile cycle"),
@@ -6316,6 +6318,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         .build();
     win.set_icon_name(Some(APP_ICON_NAME));
     win.set_content(Some(&toast_overlay));
+    shortcuts::install(&win, &shared);
 
     {
         let stack = stack.clone();
