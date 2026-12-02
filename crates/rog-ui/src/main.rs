@@ -6868,8 +6868,10 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         live_gpu_temp_sparkline.set_samples(&gpu_temp_history);
         gpu_temp_graph.set_samples(&gpu_temp_history);
         gpu_usage_graph.set_samples(&gpu_usage_history);
-        gpu_history_group
-            .set_visible(!gpu_temp_history.is_empty() || !gpu_usage_history.is_empty());
+        gpu_history_group.set_visible(gpu_history_has_finite_samples(
+            &gpu_temp_history,
+            &gpu_usage_history,
+        ));
         live_memory_sparkline.set_samples(&memory_usage_history);
         live_gpu_usage_sparkline.set_samples(&gpu_usage_history);
 
@@ -7610,12 +7612,18 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             cpu_card.set_subtitle(cpu.as_ref().map(cpu_dashboard_summary).as_deref());
 
             if let Some(v) = t.gpu_temp_c {
-                gpu_card.set_value(format!("{v:.1}"));
-                gpu_card.set_unit(Some("°C"));
-                gpu_temp_gauge.set_temp(Some(v));
                 gpu_page_temp_card.set_value(format!("{v:.1}"));
                 gpu_page_temp_card.set_unit(Some("°C"));
                 gpu_page_temp_card.set_status_chip(Some("Telemetry available"));
+            } else {
+                gpu_page_temp_card.set_value("—");
+                gpu_page_temp_card.set_unit(None);
+                gpu_page_temp_card.set_status_chip(Some("Telemetry unavailable"));
+            }
+            if let Some(v) = dashboard_fresh_sample(t.gpu_temp_c, daemon_error.is_none()) {
+                gpu_card.set_value(format!("{v:.1}"));
+                gpu_card.set_unit(Some("°C"));
+                gpu_temp_gauge.set_temp(Some(v));
                 gpu_card.set_status_chip(Some("Telemetry available"));
                 live_gpu_temp_card.set_value(format!("{v:.1}"));
                 live_gpu_temp_card.set_unit(Some("°C"));
@@ -7624,10 +7632,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 gpu_card.set_value("--");
                 gpu_card.set_unit(None);
                 gpu_temp_gauge.set_temp(None);
-                gpu_page_temp_card.set_value("—");
-                gpu_page_temp_card.set_unit(None);
-                gpu_page_temp_card.set_status_chip(Some("Telemetry unavailable"));
-                gpu_card.set_status_chip(Some("Telemetry unavailable"));
+                gpu_card.set_status_chip(Some(if daemon_error.is_some() {
+                    "Daemon offline"
+                } else {
+                    "Telemetry unavailable"
+                }));
                 live_gpu_temp_card.set_value("—");
                 live_gpu_temp_card.set_unit(None);
                 thermal_gpu.set_text("GPU  —");
@@ -11604,6 +11613,11 @@ fn push_history(buf: &mut Vec<f32>, value: Option<f32>, max_samples: usize) {
     }
 }
 
+fn gpu_history_has_finite_samples(temperatures: &[f32], utilization: &[f32]) -> bool {
+    temperatures.iter().any(|sample| sample.is_finite())
+        || utilization.iter().any(|sample| sample.is_finite())
+}
+
 fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
     let ts = dbus_decode::unsigned(&map, dbus_keys::telemetry::TIMESTAMP_MS).unwrap_or(0);
 
@@ -11616,7 +11630,10 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
         t.gpu_temp_c = Some(v as f32);
     }
     if let Some(v) = dbus_decode::float(&map, dbus_keys::telemetry::GPU_USAGE_PERCENT) {
-        t.gpu_usage_percent = Some(v as f32);
+        let usage = v as f32;
+        if usage.is_finite() && (0.0..=100.0).contains(&usage) {
+            t.gpu_usage_percent = Some(usage);
+        }
     }
     t.gpu_vram_used_bytes = dbus_decode::unsigned(&map, dbus_keys::telemetry::GPU_VRAM_USED_BYTES);
     t.gpu_vram_total_bytes =
@@ -14306,6 +14323,9 @@ fn gpu_dashboard_summary(
     mode: Option<&str>,
     daemon_connected: bool,
 ) -> String {
+    if !daemon_connected {
+        return "Daemon offline".to_string();
+    }
     let mut parts = Vec::new();
     if let Some(usage) = dashboard_fresh_sample(telemetry.gpu_usage_percent, daemon_connected) {
         parts.push(format!("{usage:.0}% load"));
@@ -18487,8 +18507,88 @@ mod tests {
         );
         assert_eq!(
             gpu_dashboard_summary(&telemetry, None, false),
-            "Telemetry unavailable"
+            "Daemon offline"
         );
+    }
+
+    #[test]
+    fn gpu_history_visibility_tracks_finite_samples_through_expiry_and_recovery() {
+        let mut temperatures = Vec::new();
+        let mut utilization = Vec::new();
+        assert!(!gpu_history_has_finite_samples(&temperatures, &utilization));
+
+        temperatures.extend([f32::NAN, f32::INFINITY]);
+        utilization.extend([f32::NAN, f32::NEG_INFINITY]);
+        assert!(!gpu_history_has_finite_samples(&temperatures, &utilization));
+
+        utilization.push(42.0);
+        assert!(gpu_history_has_finite_samples(&temperatures, &utilization));
+        utilization.clear();
+        temperatures[0] = 51.0;
+        assert!(gpu_history_has_finite_samples(&temperatures, &utilization));
+
+        let mut rolling = vec![100.0];
+        push_history(&mut rolling, None, 2);
+        assert!(gpu_history_has_finite_samples(&[], &rolling));
+        push_history(&mut rolling, None, 2);
+        assert!(!gpu_history_has_finite_samples(&[], &rolling));
+        push_history(&mut rolling, Some(0.0), 2);
+        assert!(gpu_history_has_finite_samples(&[], &rolling));
+    }
+
+    #[test]
+    fn gpu_dashboard_summary_hides_cached_values_when_disconnected() {
+        let mut telemetry = TelemetrySnapshot::empty_now(0);
+        telemetry.gpu_vram_used_bytes = Some(2 * 1024 * 1024 * 1024);
+        telemetry.gpu_vram_total_bytes = Some(8 * 1024 * 1024 * 1024);
+        assert_eq!(
+            gpu_dashboard_summary(&telemetry, None, false),
+            "Daemon offline"
+        );
+
+        telemetry.gpu_vram_used_bytes = None;
+        telemetry.gpu_vram_total_bytes = None;
+        telemetry.gpu_temp_c = Some(51.0);
+        assert_eq!(dashboard_fresh_sample(telemetry.gpu_temp_c, false), None);
+        assert_eq!(
+            dashboard_fresh_sample(telemetry.gpu_temp_c, true),
+            Some(51.0)
+        );
+        assert_eq!(
+            gpu_dashboard_summary(&telemetry, None, false),
+            "Daemon offline"
+        );
+        assert_eq!(
+            gpu_dashboard_summary(&TelemetrySnapshot::empty_now(0), Some("Hybrid"), false),
+            "Daemon offline"
+        );
+        assert_eq!(
+            gpu_dashboard_summary(&telemetry, Some("Hybrid"), true),
+            "Mode Hybrid"
+        );
+    }
+
+    #[test]
+    fn gpu_utilization_decode_rejects_out_of_range_and_non_finite_values() {
+        for value in [-1.0, 100.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut map = HashMap::new();
+            map.insert(
+                dbus_keys::telemetry::GPU_USAGE_PERCENT.to_string(),
+                OwnedValue::from(value),
+            );
+            assert_eq!(telemetry_from_dbus(map).gpu_usage_percent, None);
+        }
+        for value in [0.0, 100.0] {
+            let mut map = HashMap::new();
+            map.insert(
+                dbus_keys::telemetry::GPU_USAGE_PERCENT.to_string(),
+                OwnedValue::from(value),
+            );
+            assert_eq!(
+                telemetry_from_dbus(map).gpu_usage_percent,
+                Some(value as f32)
+            );
+        }
     }
 
     #[test]
