@@ -215,9 +215,11 @@ Every row below should be marked either:
 - [ ] ASUS profile read/write verified where supported
 - [ ] battery charge-limit read/write verified where supported
 - [ ] keyboard backlight brightness verified where supported
-- [ ] G615JMR native Aura RGB physically observed for every advertised mode; `accepted_no_readback` alone is not treated as success evidence
-- [ ] native Aura exposes RGB only, with ARGB/zones/per-key hidden
-- [ ] native Aura PolicyKit success, denial/cancellation, helper-unavailable, duplicate/rate-limit, timeout, and active-asusd suppression flows verified
+- [ ] Native Aura RGB writes are unavailable while physical validation is absent, and the UI explains why
+- [ ] Direct privileged native Aura requests reject before PolicyKit authorization and HID access; tests establish zero native HID writes
+- [ ] Native target discovery/diagnostics remain available; compatible asusd RGB and independent keyboard brightness are preserved
+- [ ] G615JMR physical effect validation remains `NOT RUN` until every advertised mode is human-observed and recorded under #63; `accepted_no_readback` alone is not success evidence
+- [ ] Unknown ASUS PID/interface/descriptor and multiple matching devices remain diagnostic-only and produce no write
 - [ ] unknown ASUS PID/interface/descriptor and multiple matching devices remain diagnostic-only and produce no write
 - [ ] dynamic fan telemetry verified against detected `fan_rows`
 - [ ] Diagnostics page copy flow verified
@@ -243,9 +245,10 @@ Review and explicitly record:
 Current repository note:
 
 - the exact ASUS WMI eight-point fan-curve backend is implemented, but generic manual fan duty,
-  RPM-target, and boost writes remain unsupported; Aura/RGB supports only the exact asusd
-  6.3.8-6.4.0 ABI and the allow-listed G615JMR target identity, whose physical behavior is
-  not yet validated; ARGB/zones/per-key and broader hardware coverage are not claimed
+  RPM-target, and boost writes remain unsupported; compatible asusd RGB is supported under its exact
+  contract while native G615JMR RGB writes are intentionally disabled pending supervised physical
+  validation tracked by #63. Native discovery/diagnostics remain; physical validation is not complete.
+  ARGB/zones/per-key and broader hardware coverage are not claimed
 
 ## Final Sign-Off
 

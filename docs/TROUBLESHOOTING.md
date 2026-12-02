@@ -599,8 +599,10 @@ For the exact G615JMR target, first run the supervised sequence as a write-free 
 cargo run -p rog-cli -- lighting-test --safe-sequence
 ```
 
-It prints the planned effects and `NO HARDWARE WRITE PERFORMED`. Only while physically supervising
-the keyboard, and only after every readiness field passes, use the explicit confirmation:
+It prints the planned effects and `NO HARDWARE WRITE PERFORMED`. Native Aura RGB writes are now
+intentionally disabled pending supervised physical validation. The historical confirmation flag
+below does not override the gate; native requests are rejected before PolicyKit authorization or HID
+access. Do not use it to attempt a hardware write:
 
 ```bash
 cargo run -p rog-cli -- lighting-test --safe-sequence --confirm-g615jmr-physical-write

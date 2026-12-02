@@ -2015,7 +2015,7 @@ async fn probe_lighting_diagnostics() -> LightingProbe {
         let caps = g615jm_lighting_caps();
         diagnostics.selected_backend_kind = LightingBackendKind::NativeAuraHid;
         diagnostics.capabilities = caps.clone();
-        diagnostics.supports_rgb = true;
+        diagnostics.supports_rgb = caps.supports_rgb;
         diagnostics.rgb_backend_detected = true;
         diagnostics.rgb_backend_name = Some("native-aura-hid".to_string());
         diagnostics.supports_modes = true;
@@ -2408,7 +2408,7 @@ mod tests {
         );
         assert_eq!(
             native_aura_readiness_reason(1, false, true, true, true, true, true),
-            "ready_for_supervised_write"
+            rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON
         );
     }
 

@@ -3358,6 +3358,7 @@ impl RogHelperDaemon {
                 || speed.is_some()
                 || direction.is_some();
             if has_effect_fields {
+                require_native_aura_rgb_write_policy()?;
                 let previous = self
                     .state
                     .native_lighting
@@ -5081,8 +5082,9 @@ fn apply_lighting_write_access(
     authorization: &str,
 ) {
     let helper_ready = lighting_helper_ready(status);
-    let native_rgb_privileged =
-        state.backend_kind == LightingBackendKind::NativeAuraHid && helper_ready;
+    let native_rgb_privileged = state.backend_kind == LightingBackendKind::NativeAuraHid
+        && rog_core::NATIVE_AURA_RGB_WRITES_ENABLED
+        && helper_ready;
     let direct_brightness =
         aura_brightness_writable || keyboard.is_some_and(KbdBacklightSysfs::can_set_brightness);
     let privileged_brightness = !aura_brightness_writable
@@ -5104,6 +5106,20 @@ fn apply_lighting_write_access(
     };
     state.writable |= privileged;
     state.capabilities.writable = state.writable;
+}
+
+fn mark_native_aura_unavailable(state: &mut LightingState, reason: &str) {
+    state.status = reason.to_string();
+}
+
+fn require_native_aura_rgb_write_policy() -> fdo::Result<()> {
+    if rog_core::NATIVE_AURA_RGB_WRITES_ENABLED {
+        Ok(())
+    } else {
+        Err(fdo::Error::NotSupported(
+            rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON.to_string(),
+        ))
+    }
 }
 
 fn lighting_access_with_privilege(
@@ -5596,8 +5612,15 @@ fn control_privilege_matrix(
         implementation_decision: "Prefer verified asusd API, then user-writable LED sysfs, then approved ASUS LED helper fallback.",
     }));
     let native_aura = caps.lighting_backend == "native-aura-hid";
-    let aura_ready =
+    let aura_write_ready =
         lighting.is_some_and(|value| value.native_write_readiness == "ready_for_supervised_write");
+    let aura_helper_ready = lighting.is_some_and(|value| {
+        value.helper_compatible
+            && value.helper_lighting_category_available
+            && value.polkit_available
+            && value.aura_alias_present
+            && value.aura_alias_matches_selected_device
+    });
     let aura_mapping_verified = lighting.is_some_and(|value| {
         value
             .native_aura_hid_devices
@@ -5614,8 +5637,10 @@ fn control_privilege_matrix(
         } else {
             "none"
         },
-        access: if native_aura {
+        access: if native_aura && aura_write_ready {
             "authorization_required"
+        } else if native_aura {
+            "unavailable"
         } else if caps.has_aura {
             "external-service"
         } else {
@@ -5631,16 +5656,18 @@ fn control_privilege_matrix(
             caps.has_aura
         },
         telemetry_available: false,
-        privileged_helper_ready: native_aura && aura_ready,
-        authorization_state: if native_aura && aura_ready {
+        privileged_helper_ready: native_aura && aura_helper_ready,
+        authorization_state: if native_aura && aura_write_ready {
             "required"
+        } else if native_aura {
+            "unavailable"
         } else if caps.has_aura && !native_aura {
             "external_service"
         } else {
             "unavailable"
         },
         can_apply: if native_aura {
-            aura_ready
+            aura_write_ready
         } else {
             caps.has_aura
         },
@@ -7815,24 +7842,35 @@ impl RogHelperDaemon {
                 .count();
             let (alias_present, alias_matches) = native_aura_alias_state(&self.native_aura_hid);
             if supported_count != 1 || !alias_present || !alias_matches {
-                state.writable = false;
-                state.capabilities.writable = false;
-                state.direct_writable = false;
-                state.privileged_writable = false;
-                state.authorization_required = false;
-                state.authorization = "unavailable".to_string();
-                state.status = native_aura_readiness_reason(
-                    supported_count,
-                    false,
-                    status.privileged_helper_compatible,
-                    status
-                        .privileged_categories_available
-                        .contains(&rog_core::PrivilegedCategory::Lighting),
-                    status.polkit_available,
-                    alias_present,
-                    alias_matches,
-                )
-                .to_string();
+                mark_native_aura_unavailable(
+                    state,
+                    native_aura_readiness_reason(
+                        supported_count,
+                        false,
+                        status.privileged_helper_compatible,
+                        status
+                            .privileged_categories_available
+                            .contains(&rog_core::PrivilegedCategory::Lighting),
+                        status.polkit_available,
+                        alias_present,
+                        alias_matches,
+                    ),
+                );
+                return;
+            }
+            let readiness = native_aura_readiness_reason(
+                supported_count,
+                false,
+                status.privileged_helper_compatible,
+                status
+                    .privileged_categories_available
+                    .contains(&rog_core::PrivilegedCategory::Lighting),
+                status.polkit_available,
+                alias_present,
+                alias_matches,
+            );
+            if readiness == rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON {
+                state.status = rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON.to_string();
                 return;
             }
         }
@@ -8112,7 +8150,7 @@ impl RogHelperDaemon {
             supports_brightness: false,
             supports_modes: true,
             supported_modes: caps.supported_modes.clone(),
-            supports_rgb: true,
+            supports_rgb: caps.supports_rgb,
             rgb: request.and_then(|request| request.primary_rgb),
             secondary_rgb: request.and_then(|request| request.secondary_rgb),
             supports_speed: true,
@@ -8128,18 +8166,13 @@ impl RogHelperDaemon {
             writable: false,
             direct_writable: false,
             privileged_writable: false,
-            authorization_required: true,
-            authorization: "not_checked".to_string(),
+            authorization_required: false,
+            authorization: "unavailable".to_string(),
             fallback_reason: Some(
-                "Verified native ASUS Aura HID provides RGB/effects; sysfs remains the brightness fallback. Hardware effect state has no reliable readback."
+                "Native Aura RGB writes are disabled pending supervised physical validation; sysfs keyboard brightness remains independent."
                     .to_string(),
             ),
-            status: if runtime.outcome.is_some() {
-                "write_accepted_no_readback"
-            } else {
-                "authorization_required"
-            }
-            .to_string(),
+            status: rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON.to_string(),
             last_error: None,
             last_apply_outcome: runtime.outcome,
         }
@@ -8273,7 +8306,7 @@ fn apply_native_hid_diagnostics_selection(
         diagnostics.supports_argb = false;
         diagnostics.supports_zones = false;
         diagnostics.supports_per_key = false;
-        diagnostics.supports_rgb = true;
+        diagnostics.supports_rgb = caps.supports_rgb;
         diagnostics.rgb_backend_detected = true;
         diagnostics.rgb_backend_name = Some("native-aura-hid".to_string());
         diagnostics.supports_modes = true;
@@ -8291,7 +8324,7 @@ fn apply_native_hid_diagnostics_selection(
         diagnostics.supported_zones.clear();
         diagnostics.active_backend = "native-aura-hid".to_string();
         diagnostics.fallback_reason = Some(
-            "Verified native Aura HID was selected for RGB/effects; sysfs remains the keyboard brightness fallback."
+            "Native Aura was detected and recognized; RGB writes are disabled pending supervised physical validation. Sysfs remains the keyboard brightness fallback."
                 .to_string(),
         );
         diagnostics.unavailable_reason = None;
@@ -9490,7 +9523,7 @@ mod tests {
     }
 
     #[test]
-    fn native_aura_matrix_uses_selected_backend_and_typed_helper() {
+    fn native_aura_matrix_keeps_writes_unavailable_pending_physical_validation() {
         let mut caps = DeviceCaps::unknown();
         caps.has_aura = true;
         caps.lighting_backend = "native-aura-hid".to_string();
@@ -9498,7 +9531,13 @@ mod tests {
         state.caps.kbd_backlight_access =
             FeatureAvailability::new(FeatureAccessState::Available, "native Aura is available");
         let mut lighting = LightingDiagnostics::unknown();
-        lighting.native_write_readiness = "ready_for_supervised_write".to_string();
+        lighting.native_write_readiness =
+            rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON.to_string();
+        lighting.helper_compatible = true;
+        lighting.helper_lighting_category_available = true;
+        lighting.polkit_available = true;
+        lighting.aura_alias_present = true;
+        lighting.aura_alias_matches_selected_device = true;
         lighting.native_aura_hid_devices = vec![rog_core::LightingHidDeviceDiagnostics {
             supported: true,
             ..Default::default()
@@ -9511,6 +9550,7 @@ mod tests {
 
         assert_eq!(value_as_str(row, "current_backend"), "native-aura-hid");
         assert_eq!(value_as_str(row, "existing_system_daemon"), "none");
+        assert_eq!(value_as_str(row, "access"), "unavailable");
         assert_eq!(
             row.get("privileged_fallback_appropriate")
                 .and_then(|value| bool::try_from(value).ok()),
@@ -9524,7 +9564,7 @@ mod tests {
         assert_eq!(
             row.get("can_apply")
                 .and_then(|value| bool::try_from(value).ok()),
-            Some(true)
+            Some(false)
         );
     }
 
@@ -10547,7 +10587,7 @@ mod tests {
             supports_brightness: false,
             supports_modes: true,
             supported_modes: g615jm_lighting_caps().supported_modes,
-            supports_rgb: true,
+            supports_rgb: false,
             rgb: None,
             secondary_rgb: None,
             supports_speed: true,
@@ -10583,7 +10623,7 @@ mod tests {
     }
 
     #[test]
-    fn native_rgb_is_editable_before_authorization_without_sysfs_brightness() {
+    fn native_rgb_stays_read_only_before_physical_validation() {
         let mut state = native_lighting_test_state();
         apply_lighting_write_access(
             &mut state,
@@ -10593,10 +10633,36 @@ mod tests {
             "not_checked",
         );
 
+        assert!(!state.writable);
+        assert!(!state.privileged_writable);
+        assert!(!state.authorization_required);
+        assert_eq!(state.authorization, "unavailable");
+    }
+
+    #[test]
+    fn native_identity_failure_preserves_independent_brightness_access() {
+        let mut state = native_lighting_test_state();
+        state.writable = true;
+        state.capabilities.writable = true;
+        state.direct_writable = true;
+        state.authorization = "not_required".to_string();
+
+        mark_native_aura_unavailable(&mut state, "aura_alias_mismatch");
+
         assert!(state.writable);
-        assert!(state.privileged_writable);
-        assert!(state.authorization_required);
-        assert_eq!(state.authorization, "not_checked");
+        assert!(state.capabilities.writable);
+        assert!(state.direct_writable);
+        assert_eq!(state.status, "aura_alias_mismatch");
+    }
+
+    #[test]
+    fn direct_native_aura_requests_reject_before_helper_dispatch() {
+        let error = require_native_aura_rgb_write_policy().unwrap_err();
+        assert!(matches!(
+            error,
+            fdo::Error::NotSupported(ref reason)
+                if reason == rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON
+        ));
     }
 
     #[test]

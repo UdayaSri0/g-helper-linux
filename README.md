@@ -64,7 +64,7 @@ High-level responsibilities:
 - `rog-providers`: DBus/sysfs/procfs integration layer
 - `rog-core`: shared domain model, validation, and policy types
 - `rog-cli`: diagnostics and probing tool
-- `rog-privileged`: on-demand root service with path-free CPU, verified fan, keyboard-brightness, battery-threshold, and allow-listed Aura-effect methods
+- `rog-privileged`: on-demand root service with path-free CPU, verified fan, keyboard-brightness, and battery-threshold methods; `SetAuraEffect` remains for API compatibility but rejects native writes pending physical validation
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the current runtime architecture.
 
@@ -163,10 +163,8 @@ Current source-backed features include:
 - Official `rog-helper` logo wired into desktop packaging, launcher metadata, tray/window icon naming, and packaging scripts
 - Session DBus API for the UI and other local clients
 - Optional typed privileged fallback with separate CPU, fan, lighting, and battery PolicyKit actions; direct/asusd/supergfxd routes remain preferred
-- ASUS Aura lighting through an exact asusd 6.3.8-6.4.0 DBus adapter or the single allow-listed G615JMR target mapping (DMI prefix `G615JM`); sysfs remains brightness-only
-- Lighting UI 2.0 with capability-driven effects, validated hex colour fields and swatches, a
-  keyboard-shaped local preview, Current/Pending state, local Reset, and dirty-only Apply;
-  authentication is requested only when Apply needs the typed privileged route
+- Compatible asusd Aura RGB remains supported under its exact 6.3.8-6.4.0 DBus contract. The G615JMR native target remains discoverable for diagnostics, but native RGB writes are intentionally disabled pending supervised physical validation (#63); sysfs keyboard brightness is independent.
+- Lighting UI 2.0 retains diagnostics, local previews, and independently supported keyboard brightness. Native RGB/effect Apply is disabled pending supervised physical validation; previews do not confirm physical effects. Compatible asusd-backed RGB remains available where supported.
 - Named semantic presets with create, duplicate, rename, update, and confirmed delete; saving a
   preset changes configuration only and never applies hardware
 - Opt-in daemon-owned AC/Battery automation with stable-source debounce, optional lower/upper
@@ -205,7 +203,7 @@ Important gaps in the current implementation:
 
 - Broader fan-control contracts and physical validation beyond the recognized ASUS WMI eight-point
   curve ABI
-- Broader Aura/RGB lighting validation across ASUS models and asusd versions; the native HID implementation is deliberately limited to the G615JMR target identity and has not yet been physically validated through ROG Helper
+- Native G615JMR Aura RGB writes are intentionally disabled pending supervised physical validation; discovery and diagnostics remain. Physical validation is NOT RUN and tracked by #63. Broader Aura/RGB validation across ASUS models and asusd versions remains incomplete.
 - Broader automatic preset application: the opt-in daemon policy currently applies only platform
   profiles and approved non-interactive battery limits; saved fan, lighting, and GPU fields are skipped
 - Supervised physical validation of persisted fan curves and the narrow Aura backend; saving a

@@ -5,7 +5,7 @@ Target: ASUS ROG Strix G16 `G615JMR_G615JMR`
 
 ## Result
 
-ROG Helper now contains two narrow, contract-verified and fixture-tested Aura adapters:
+ROG Helper retains two narrow, contract-verified and fixture-tested Aura adapters:
 
 1. the current `xyz.ljones.Asusd` Aura DBus ABI used by asusd 6.3.8 through 6.4.0;
 2. a native HID adapter for the exact G615JMR target identity recorded below. The matcher uses the
@@ -14,7 +14,7 @@ ROG Helper now contains two narrow, contract-verified and fixture-tested Aura ad
 The target's native contract is ordinary single-target RGB, not ARGB. It supports no independently
 addressable zones and no per-key RGB. The implementation has deterministic fixtures and simulated
 sysfs/DBus tests, but **has not yet been physically applied and observed on the target laptop**.
-Treat the feature as implemented in code, not hardware-validated.
+Treat native discovery and the effect encoder as implemented in code, not hardware-validated. **Native RGB writes are intentionally disabled pending supervised physical validation.** The physical validation task #63 remains open; disabling writes is not evidence that an effect was observed. Compatible asusd-backed RGB and independent keyboard brightness are not disabled by this native gate.
 
 The verified fallback is the kernel LED-class keyboard backlight:
 
@@ -123,19 +123,21 @@ The two method signatures are required as ABI fingerprints, but ROG Helper never
 captured upstream fixture but is not used by the local adapter. Wrong names, paths, access modes,
 or signatures remain diagnostic-only.
 
-The native path is similarly closed. The udev rule creates `/dev/rog-helper-aura` without changing
-the root-owned hidraw permissions. Current privileged API v3 retains the high-level Aura method
-introduced in v2: `SetAuraEffect(mode, primary, secondary, speed, direction)`. It accepts no device path, raw bytes,
-report ID, command ID, or zone. Immediately before a write the helper rechecks DMI, VID/PID,
-interface discovery, driver, device number, open-file identity, descriptor hash, report shape, and
-that exactly one supported target exists. It sends one fixed three-report effect/set/apply sequence,
-does not retry a failed report, limits distinct requests to one per 250 ms, suppresses duplicates,
-and bounds the operation to one second.
+The native target remains discoverable and diagnostics continue to report its identity/protocol state.
+Native RGB write capability is intentionally disabled while physical validation is absent. The udev
+rule creates `/dev/rog-helper-aura` without changing the root-owned hidraw permissions. Current
+privileged API v3 retains the high-level Aura method introduced in v2:
+`SetAuraEffect(mode, primary, secondary, speed, direction)`. It accepts no device path, raw bytes,
+report ID, command ID, or zone. The retained encoder and target-validation implementation preserve
+the DMI, VID/PID, interface, driver, device-number, open-file identity, descriptor, report-shape, and
+single-target checks, along with bounded fixed reports and duplicate/rate limits. The new policy
+rejects native requests before authorization or HID access while physical validation is absent, so
+these checks do not imply that a write is currently available.
 
 Readiness is reported as separate facts: hardware support, selected backend, helper
 installed/reachable/compatible, PolicyKit availability, lighting category availability, and final
-write-path readiness. `not_checked` authorization is an editable state; it is not read-only and
-does not authenticate until Apply.
+write-path readiness. Native RGB remains unavailable while physical validation is absent; helper
+reachability and PolicyKit availability do not bypass that gate or trigger an authorization prompt.
 
 `rog-helper lighting-diagnostics` performs these checks without a hardware write. Its copy-friendly
 report includes DMI, redacted canonical USB/interface identity and hashed physical identity,
@@ -168,27 +170,24 @@ success, duplicate suppression, asusd conflict suppression, helper absence, and 
 Because the HID protocol has no reliable effect-state readback, observation of the physical LEDs is
 required; `accepted_no_readback` is not proof of a lighting change.
 
-The supervised developer flow is dry-run by default:
+The preflight flow is read-only by default and remains available:
 
 ```bash
 cargo run -p rog-cli -- lighting-test --safe-sequence
 ```
 
-After reviewing the exact identity, ownership, helper, alias, and PolicyKit preflight, a human may
-explicitly run the fixed sequence with:
+The documented confirmation command below is retained as historical procedure text only; do not run it while native writes are gated off. Its flag does not bypass the safety policy:
 
 ```bash
 cargo run -p rog-cli -- lighting-test --safe-sequence --confirm-g615jmr-physical-write
 ```
 
-It refuses identity ambiguity/mismatch, active ASUS-daemon ownership, helper/API/category failure,
-missing PolicyKit, or alias mismatch. It sends only high-level `SetLighting` requests through the
-session daemon, waits between effects, labels every successful call `accepted_no_readback`, prints a
-human observation checklist, and attempts a neutral Static-white restore even after an intermediate
-failure. Native state has no readback, so restoring a prior unknown physical state cannot be promised.
-The command never edits this support record. A committed validation record must include date, kernel,
-BIOS, package and commit, identity hashes, each requested effect/direction, transport acceptance,
-human observation, and final restore observation.
+The command is not an approved write path while the native gate is active: requests are rejected with
+`physical_validation_required` before PolicyKit authorization or HID access, even when the confirmation
+flag is supplied. Keep this historical command example for reference only. Any future physical-validation
+tooling must be separately reviewed and supervised. Issue #63 remains open; physical validation is
+NOT RUN. A future committed record must include date, kernel, BIOS, package and commit, identity hashes,
+each requested effect/direction, transport acceptance, human observation, and final restore observation.
 
 For a different ASUS device or asusd contract, first collect read-only evidence:
 
@@ -204,7 +203,7 @@ Choose `SERVICE` from the owned well-known names and `OBJECT_PATH` from `busctl 
 guessed path. Also include the service/package version and a description of the physical keyboard
 zones. Redact unrelated bus data if needed.
 
-**AURA / RGB WRITES IMPLEMENTED IN CODE: YES, FOR THE EXACT CONTRACTS ABOVE.**
+**ASUSD AURA RGB WRITES: SUPPORTED UNDER THE VERIFIED CONTRACT. NATIVE RGB WRITES: INTENTIONALLY DISABLED PENDING SUPERVISED PHYSICAL VALIDATION.**
 
 **PHYSICAL TARGET VALIDATION: NO.**
 
