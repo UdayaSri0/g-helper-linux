@@ -18,14 +18,20 @@ explicit known limitations and must not be presented as validated support.
 
 ## v0.5.0 Candidate Acceptance
 
-Run this checklist against the exact v0.5.0 candidate commit after its version
-metadata is finalized. PR checks against earlier 0.4.1 metadata do not validate
-the final release candidate. Until an artifact is built, do not publish checksum
-values or claim the candidate packages have passed.
+Run this checklist against the exact v0.5.0 candidate commit. The integrated
+candidate's metadata and hosted checks are recorded below; repeat validation
+after any candidate changes. Until release artifacts are built, do not publish
+checksum values or claim those final artifacts have passed validation.
 
 Record each item as `PASS`, `FAIL`, `BLOCKED`, or `NOT RUN`; keep automated,
 manual, and hardware evidence separate. The current hardware-validation ledger
 contains no complete machine record.
+
+The integrated candidate's exact-head automated evidence, mandatory Aura
+blocker assessment, prepared private-session launch, and numbered manual
+checklist are recorded in [v0.5.0 candidate acceptance](releases/v0.5.0-acceptance.md).
+Do not open Dev-to-main integration as ready while that record lists mandatory
+acceptance blockers.
 
 ### Isolated desktop acceptance
 
