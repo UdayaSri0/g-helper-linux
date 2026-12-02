@@ -209,6 +209,95 @@ enum PendingSavedProfileAction {
     Delete(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayNavigationTarget {
+    Dashboard,
+    Cpu,
+    Gpu,
+    Battery,
+    Memory,
+    Storage,
+    Cooling,
+    Lighting,
+    Settings,
+    Diagnostics,
+}
+
+const TRAY_NAVIGATION_TARGETS: [TrayNavigationTarget; 10] = [
+    TrayNavigationTarget::Dashboard,
+    TrayNavigationTarget::Cpu,
+    TrayNavigationTarget::Gpu,
+    TrayNavigationTarget::Battery,
+    TrayNavigationTarget::Memory,
+    TrayNavigationTarget::Storage,
+    TrayNavigationTarget::Cooling,
+    TrayNavigationTarget::Lighting,
+    TrayNavigationTarget::Settings,
+    TrayNavigationTarget::Diagnostics,
+];
+
+impl TrayNavigationTarget {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Dashboard => "dashboard",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::Battery => "battery",
+            Self::Memory => "ram",
+            Self::Storage => "storage",
+            Self::Cooling => "fans",
+            Self::Lighting => "lighting",
+            Self::Settings => "settings",
+            Self::Diagnostics => "diagnostics",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+            Self::Battery => "Battery",
+            Self::Memory => "Memory",
+            Self::Storage => "Storage",
+            Self::Cooling => "Cooling",
+            Self::Lighting => "Lighting",
+            Self::Settings => "Settings",
+            Self::Diagnostics => "Diagnostics",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        TRAY_NAVIGATION_TARGETS
+            .into_iter()
+            .find(|target| target.id() == id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayNavigationRequest {
+    Page(TrayNavigationTarget),
+    About,
+}
+
+fn queue_tray_navigation_request(state: &mut SharedUiState, page_id: &str) -> bool {
+    let Some(page) = TrayNavigationTarget::from_id(page_id) else {
+        return false;
+    };
+    state.pending_tray_navigation = Some(TrayNavigationRequest::Page(page));
+    state.show_window = true;
+    true
+}
+
+fn queue_tray_about_request(state: &mut SharedUiState) {
+    state.pending_tray_navigation = Some(TrayNavigationRequest::About);
+    state.show_window = true;
+}
+
+fn take_tray_navigation_request(state: &mut SharedUiState) -> Option<TrayNavigationRequest> {
+    state.pending_tray_navigation.take()
+}
+
 #[derive(Debug)]
 struct SharedUiState {
     render_revision: u64,
@@ -283,8 +372,7 @@ struct SharedUiState {
     saved_profile_action_in_progress: bool,
     tray_available: Option<bool>,
     show_window: bool,
-    show_about: bool,
-    show_gpu_page: bool,
+    pending_tray_navigation: Option<TrayNavigationRequest>,
     quit: bool,
 }
 
@@ -371,8 +459,7 @@ impl Default for SharedUiState {
             saved_profile_action_in_progress: false,
             tray_available: None,
             show_window: false,
-            show_about: false,
-            show_gpu_page: false,
+            pending_tray_navigation: None,
             quit: false,
         }
     }
@@ -1060,6 +1147,20 @@ impl Tray for RogTray {
             ]
         };
 
+        let navigation_submenu = TRAY_NAVIGATION_TARGETS
+            .into_iter()
+            .map(|target| StandardItem {
+                label: target.label().to_string(),
+                activate: Box::new(move |this: &mut RogTray| {
+                    if let Ok(mut st) = this.shared.lock() {
+                        queue_tray_navigation_request(&mut st, target.id());
+                    }
+                }),
+                ..Default::default()
+            })
+            .map(MenuItem::from)
+            .collect();
+
         vec![
             StandardItem {
                 label: summary,
@@ -1077,14 +1178,9 @@ impl Tray for RogTray {
                 ..Default::default()
             }
             .into(),
-            StandardItem {
-                label: "Open GPU Page".to_string(),
-                activate: Box::new(|this: &mut RogTray| {
-                    if let Ok(mut st) = this.shared.lock() {
-                        st.show_window = true;
-                        st.show_gpu_page = true;
-                    }
-                }),
+            SubMenu {
+                label: "Navigate".to_string(),
+                submenu: navigation_submenu,
                 ..Default::default()
             }
             .into(),
@@ -1135,8 +1231,7 @@ impl Tray for RogTray {
                 label: "About".to_string(),
                 activate: Box::new(|this: &mut RogTray| {
                     if let Ok(mut st) = this.shared.lock() {
-                        st.show_window = true;
-                        st.show_about = true;
+                        queue_tray_about_request(&mut st);
                     }
                 }),
                 ..Default::default()
@@ -6391,8 +6486,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             saved_profile_draft,
             saved_profile_action_in_progress,
             show_window,
-            show_about,
-            show_gpu_page,
+            pending_tray_navigation,
             pending_toast,
             quit,
             render_revision,
@@ -6403,10 +6497,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             };
             let show_window = st.show_window;
             st.show_window = false;
-            let show_about = st.show_about;
-            st.show_about = false;
-            let show_gpu_page = st.show_gpu_page;
-            st.show_gpu_page = false;
+            let pending_tray_navigation = take_tray_navigation_request(&mut st);
             let pending_toast = st.pending_toast.take();
             (
                 st.telemetry.clone(),
@@ -6460,23 +6551,21 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 st.saved_profile_draft.clone(),
                 st.saved_profile_action_in_progress,
                 show_window,
-                show_about,
-                show_gpu_page,
+                pending_tray_navigation,
                 pending_toast,
                 st.quit,
                 st.render_revision,
             )
         };
 
+        if let Some(request) = pending_tray_navigation {
+            let page_id = match request {
+                TrayNavigationRequest::Page(page) => page.id(),
+                TrayNavigationRequest::About => "about",
+            };
+            stack_clone.set_visible_child_name(page_id);
+        }
         if show_window {
-            win_clone.present();
-        }
-        if show_about {
-            stack_clone.set_visible_child_name("about");
-            win_clone.present();
-        }
-        if show_gpu_page {
-            stack_clone.set_visible_child_name("gpu");
             win_clone.present();
         }
         if let Some((msg, is_error)) = pending_toast {
@@ -16604,6 +16693,70 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn tray_navigation_accepts_only_registered_user_pages() {
+        let expected = [
+            ("dashboard", TrayNavigationTarget::Dashboard),
+            ("cpu", TrayNavigationTarget::Cpu),
+            ("gpu", TrayNavigationTarget::Gpu),
+            ("battery", TrayNavigationTarget::Battery),
+            ("ram", TrayNavigationTarget::Memory),
+            ("storage", TrayNavigationTarget::Storage),
+            ("fans", TrayNavigationTarget::Cooling),
+            ("lighting", TrayNavigationTarget::Lighting),
+            ("settings", TrayNavigationTarget::Settings),
+            ("diagnostics", TrayNavigationTarget::Diagnostics),
+        ];
+
+        assert_eq!(TRAY_NAVIGATION_TARGETS, expected.map(|(_, page)| page));
+        for (id, page) in expected {
+            assert_eq!(TrayNavigationTarget::from_id(id), Some(page));
+            assert_eq!(page.id(), id);
+        }
+        assert_eq!(TrayNavigationTarget::from_id("setup"), None);
+        assert_eq!(TrayNavigationTarget::from_id("unknown"), None);
+    }
+
+    #[test]
+    fn tray_navigation_request_is_consumed_once_without_hardware_actions() {
+        let mut state = SharedUiState {
+            pending_profile: Some("Balanced".to_string()),
+            pending_gpu_mode: Some("Hybrid".to_string()),
+            ..SharedUiState::default()
+        };
+        assert!(queue_tray_navigation_request(&mut state, "gpu"));
+        assert!(state.show_window);
+        assert_eq!(
+            take_tray_navigation_request(&mut state),
+            Some(TrayNavigationRequest::Page(TrayNavigationTarget::Gpu))
+        );
+        assert_eq!(take_tray_navigation_request(&mut state), None);
+        assert_eq!(state.pending_profile.as_deref(), Some("Balanced"));
+        assert_eq!(state.pending_gpu_mode.as_deref(), Some("Hybrid"));
+        assert!(!state.quit);
+
+        let mut invalid_state = SharedUiState::default();
+        assert!(!queue_tray_navigation_request(
+            &mut invalid_state,
+            "unknown"
+        ));
+        assert!(!invalid_state.show_window);
+        assert_eq!(take_tray_navigation_request(&mut invalid_state), None);
+    }
+
+    #[test]
+    fn tray_about_request_remains_separate_from_explicit_quit() {
+        let mut state = SharedUiState::default();
+        queue_tray_about_request(&mut state);
+        assert!(state.show_window);
+        assert_eq!(
+            take_tray_navigation_request(&mut state),
+            Some(TrayNavigationRequest::About)
+        );
+        assert_eq!(take_tray_navigation_request(&mut state), None);
+        assert!(!state.quit);
     }
 
     #[test]
