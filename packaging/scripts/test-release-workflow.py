@@ -76,12 +76,12 @@ release_notes = (docs_root / "releases/v0.4.0.md").read_text()
 v041_notes = (docs_root / "releases/v0.4.1.md").read_text()
 build_guide = (docs_root / "BUILD.md").read_text()
 for artifact, manifest in (
-    ("rog-helper_0.4.0_amd64.deb", "rog-helper-0.4.0-SHA256SUMS.txt"),
-    ("rog-helper-0.4.0-1.x86_64.rpm", "rog-helper-0.4.0-RPM-SHA256SUMS.txt"),
-    ("rog-helper-v0.4.0-x86_64.AppImage", "rog-helper-0.4.0-SHA256SUMS.txt"),
+    ("rog-helper_0.5.0_amd64.deb", "rog-helper-0.5.0-SHA256SUMS.txt"),
+    ("rog-helper-0.5.0-1.x86_64.rpm", "rog-helper-0.5.0-RPM-SHA256SUMS.txt"),
+    ("rog-helper-v0.5.0-x86_64.AppImage", "rog-helper-0.5.0-SHA256SUMS.txt"),
 ):
-    assert f"curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/{artifact}" in readme
-    assert f"curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/{manifest}" in readme
+    assert f"curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/{artifact}" in readme
+    assert f"curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/{manifest}" in readme
     assert "grep -E" in readme and 'sha256sum --check "$asset.sha256"' in readme
     assert "test -s \"$manifest\"" in readme and "test -s \"$asset\"" in readme
 assert "rog-helper_0.4.0_amd64.deb" in release_notes
@@ -92,14 +92,25 @@ assert "grep -E '^[[:xdigit:]]{64}  rog-helper_0\\.4\\.1_amd64\\.deb$'" in v041_
 assert 'test "$(wc -l < "$asset.sha256")" -eq 1' in v041_notes
 assert 'sha256sum --check "$asset.sha256"' in v041_notes
 assert "independently authenticated digital signature" in v041_notes
-assert "rog-helper-0.4.0-linux-x86_64.tar.xz" in build_guide
-assert "curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-0.4.0-SHA256SUMS.txt" in build_guide
+assert "rog-helper-0.5.0-linux-x86_64.tar.xz" in build_guide
+assert "curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-0.5.0-SHA256SUMS.txt" in build_guide
 assert 'sha256sum --check "$asset.sha256"' in build_guide
 print("Release download and checksum documentation tests passed")
 
 ci_workflow = workflow.parent / "ci.yml"
 ci_lines = ci_workflow.read_text().splitlines()
 ci_text = "\n".join(ci_lines)
+
+native_acceptance = workflow.parent / "native-acceptance.yml"
+native_text = native_acceptance.read_text()
+assert "branches: [Dev, main]" in native_text
+assert 'tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]' in native_text
+assert 'dpkg-deb -f "${packages[0]}" Version' in native_text
+assert 'test "$(dpkg-query -W -f=\'${Version}\' rog-helper)" = "$ROG_HELPER_EXPECTED_VERSION"' in native_text
+assert "0.4.1" not in native_text
+assert "v0.4.0/rog-helper_0.4.0_amd64.deb" in native_text
+assert "af4a3f2e2afe8c742db57edc90f7e086136702b4ec1723dfb33b8001ad86a8f4" in native_text
+
 ci_action_lines = [line.strip() for line in ci_lines if re.match(r"\s*uses:", line)]
 for line in ci_action_lines:
     assert re.fullmatch(r"uses: [^@]+@[0-9a-f]{40} # .+", line), line

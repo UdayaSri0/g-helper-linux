@@ -77,6 +77,8 @@ def main() -> int:
     require(metainfo.findtext("project_license") == package["license"], "AppStream license drift")
     require(metainfo.findtext("launchable") == "rog-helper.desktop", "AppStream desktop ID drift")
     require(metainfo.find("url[@type='homepage']").text == REPOSITORY, "AppStream repository URL drift")
+    releases = metainfo.findall("./releases/release")
+    require(bool(releases) and releases[0].get("version") == version, "AppStream release version drift")
     provided = {node.text for node in metainfo.findall("./provides/binary")}
     desktop_binaries = {name for name in expected_binaries.values() if name != "rog-helper-privileged"}
     require(provided == desktop_binaries, "AppStream binary list drift")
@@ -225,8 +227,11 @@ def main() -> int:
         require(icon.is_file(), f"missing packaged {size}px icon")
         require(png_size(icon) == (size, size), f"incorrect dimensions for {icon}")
 
+    arch_pkgbuild = text("packaging/arch/PKGBUILD")
+    require(re.search(rf"^pkgver={re.escape(version)}$", arch_pkgbuild, re.MULTILINE) is not None, "Arch PKGBUILD version drift")
     arch_srcinfo = text("packaging/arch/.SRCINFO")
     require(re.search(rf"^\s*pkgver = {re.escape(version)}$", arch_srcinfo, re.MULTILINE) is not None, "Arch version drift")
+    require(f"#tag=v{version}" in arch_srcinfo, "Arch source tag drift")
     for path in [
         "LICENSE-MIT",
         "LICENSE-APACHE",

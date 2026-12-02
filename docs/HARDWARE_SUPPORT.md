@@ -7,6 +7,11 @@ before claiming support; see [Storage Management](STORAGE_MANAGEMENT.md).
 
 This document tracks real hardware validation evidence for the repository.
 
+The v0.5.0 feature set adds read-only telemetry, storage views, and inert
+settings export; it does not add new physical hardware validation evidence.
+The exact Aura target and fan recovery paths remain unverified on real
+hardware, and storage operations remain disabled.
+
 Important rule:
 
 - do not treat a feature, model, distro, or desktop environment as validated unless there is an actual record in the repository

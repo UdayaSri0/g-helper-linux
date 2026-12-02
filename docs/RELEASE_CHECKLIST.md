@@ -16,6 +16,41 @@ package version, rather than a Git commit subject, determines artifact identity.
 Unchecked installed-runtime, cross-distro, and real-hardware items remain
 explicit known limitations and must not be presented as validated support.
 
+## v0.5.0 Candidate Acceptance
+
+Run this checklist against the exact v0.5.0 candidate commit after its version
+metadata is finalized. PR checks against earlier 0.4.1 metadata do not validate
+the final release candidate. Until an artifact is built, do not publish checksum
+values or claim the candidate packages have passed.
+
+Record each item as `PASS`, `FAIL`, `BLOCKED`, or `NOT RUN`; keep automated,
+manual, and hardware evidence separate. The current hardware-validation ledger
+contains no complete machine record.
+
+### Isolated desktop acceptance
+
+- [ ] Build the exact candidate using the configured Cargo target directory and launch its binaries directly; do not replace or activate the installed application
+- [ ] Use a disposable `XDG_CONFIG_HOME` and `XDG_DATA_HOME`, a private session bus, and no real privileged hardware-write services
+- [ ] Verify application startup, page navigation, light/dark themes, narrow-window layout, and About version/update links
+- [ ] Dashboard: CPU package power shows watts, retains real zero, and remains unavailable when missing; GPU utilisation history appears only from real samples and remains independent of temperature
+- [ ] Battery: design and full-charge capacity appear only for a valid matching energy or charge pair and retain Wh versus mAh units
+- [ ] Storage: verified geometry and unallocated space are distinct; uncertainty is not drawn as verified free space; operation previews remain read-only
+- [ ] Diagnostics: save a new redacted Markdown report, open and inspect it, cancel another chooser, and confirm the Save button recovers
+- [ ] Diagnostics: attempt an existing test destination and confirm its bytes remain unchanged; inspect report redaction and clean logs
+- [ ] Settings Backup: save a new TOML file, inspect persisted settings and forward-compatible fields, and verify private permissions (0600 on Unix)
+- [ ] Settings Backup: cancel, try an existing destination, confirm its contents remain unchanged, and verify the button recovers
+- [ ] Confirm settings backup does not apply preferences, automation, autostart, or privileged operations
+- [ ] Tray: navigate to existing pages and restore the hidden window; if the desktop tray host is unavailable on the private bus, mark tray checks blocked without weakening bus isolation
+- [ ] Shortcuts/help: verify page navigation, `Ctrl+W`, explicit `Ctrl+Q`, `F1` help, and that editable controls keep their text-editing keys
+- [ ] Close-to-tray behavior and explicit Quit remain distinct
+
+### Release-only status
+
+- [ ] Workspace, Debian, RPM, Arch, AppStream, Flatpak source, About-page, and release workflow versions agree on 0.5.0
+- [ ] The final release-publish environment policy allows exactly `v0.5.0` and retains the administrator-bypass restriction; this policy change is performed by the maintainer at the release boundary
+- [ ] Verify actual DEB, RPM, AppImage, tarball, standalone binary, manifest, and provenance inventory from the release workflow
+- [ ] Verify each artifact's metadata, architecture, payload, permissions, exact checksum entry, and build provenance before publication
+
 ## Documentation
 
 - [ ] `README.md` reflects the current implementation and does not overstate hardware support

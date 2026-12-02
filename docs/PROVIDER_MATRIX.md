@@ -137,9 +137,11 @@ File: `crates/rog-providers/src/upower.rs`
   - `org.freedesktop.UPower`
   - `/org/freedesktop/UPower`
   - `org.freedesktop.UPower.Device` objects
+- Battery design/full-charge energy properties are reported in Wh when both values are available.
 - Current limitations
   - battery and line-power state are best-effort
   - telemetry depends on what the host `UPower` implementation exposes
+  - capacity values remain unavailable when the host does not report a valid design/full-charge pair
 
 ## `hwmon`
 
@@ -289,11 +291,13 @@ File: `crates/rog-providers/src/power_supply.rs`
   - `/sys/class/power_supply`
 - External services and paths
   - battery directories under `/sys/class/power_supply`
-  - fields such as `status`, `cycle_count`, `energy_full`, `energy_full_design`, `power_now`, `current_now`, and `voltage_now`
+  - fields such as `status`, `cycle_count`, `energy_full`, `energy_full_design`, `charge_full`, `charge_full_design`, `power_now`, `current_now`, and `voltage_now`
   - optional `charge_control_end_threshold` documented by the Linux power-supply ABI
 - Current limitations
   - telemetry chooses a deterministic present `type=Battery` device
   - depends on platform field naming and presence
+  - matching `energy_full_design` / `energy_full` values are converted from micro-Wh to Wh; matching `charge_full_design` / `charge_full` values are converted from micro-Ah to mAh; energy and charge values are never combined
+  - capacity remains unavailable when either value in the selected pair is missing, malformed, or non-positive
   - charge-limit writes require exactly one present battery exposing the standard attribute;
     ambiguous multiple targets are rejected
   - caller input is a percentage only, validated to 20..=100; the endpoint is internal and actual

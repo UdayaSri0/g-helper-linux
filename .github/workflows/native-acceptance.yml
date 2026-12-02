@@ -2,7 +2,7 @@ name: Native acceptance
 
 on:
   push:
-    branches: [main, chore/v0.4.1-release-prep]
+    branches: [Dev, main]
   pull_request:
 
 defaults:
@@ -22,6 +22,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - name: Resolve workspace package version
+        run: |
+          version="$(python3 -c 'from pathlib import Path; import tomllib; print(tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"])')"
+          echo "ROG_HELPER_EXPECTED_VERSION=$version" >> "$GITHUB_ENV"
       - name: Install build and smoke dependencies
         run: |
           sudo apt-get update
@@ -40,6 +44,9 @@ jobs:
           packaging/scripts/build-deb.sh dist/native
           packages=(dist/native/*.deb)
           [[ "${#packages[@]}" -eq 1 && -f "${packages[0]}" ]]
+          [[ "$(dpkg-deb -f "${packages[0]}" Package)" == rog-helper ]]
+          [[ "$(dpkg-deb -f "${packages[0]}" Version)" == "$ROG_HELPER_EXPECTED_VERSION" ]]
+          [[ "$(dpkg-deb -f "${packages[0]}" Architecture)" == "$(dpkg --print-architecture)" ]]
           git rev-parse HEAD > dist/native/commit.txt
           (cd dist/native && sha256sum ./*.deb | tee SHA256SUMS)
           dpkg-deb -I "${packages[0]}"
@@ -99,7 +106,7 @@ jobs:
           sudo apt-get install -y "$prior"
           test "$(dpkg-query -W -f='${Version}' rog-helper)" = 0.4.0
           sudo apt-get install -y --no-install-recommends ./dist/native/*.deb
-          test "$(dpkg-query -W -f='${Version}' rog-helper)" = 0.4.1
+          test "$(dpkg-query -W -f='${Version}' rog-helper)" = "$ROG_HELPER_EXPECTED_VERSION"
           sudo apt-get check
       - name: APT removal and purge
         if: always()

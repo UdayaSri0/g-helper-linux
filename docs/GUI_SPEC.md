@@ -124,8 +124,8 @@ Purpose:
 Current content:
 
 - a responsive three-card hero row for CPU, GPU, and System State
-- CPU temperature, utilisation, average clock, semantic status, and a compact 60-second utilisation sparkline
-- GPU temperature, telemetry state, current mode when reported, and real core/memory clocks when available
+- CPU temperature, utilisation, package power in watts when reported, average clock, semantic status, and a compact 60-second utilisation sparkline
+- GPU temperature, telemetry state, current mode when reported, real core/memory clocks when available, and cached utilisation history from real samples
 - a System State summary for power source, battery state, daemon connection, available control count, and missing-service setup count
 - a compact Current System Mode strip for known power, profile, GPU mode, cooling mode, and battery state values; unknown controls show an em dash rather than dependency errors
 - compact Battery, Cooling, Memory, Power, and optional Storage cards; Storage opens the dedicated physical-drive page
@@ -253,6 +253,7 @@ Current content:
 - large charge card with state, source/AC context, time estimate, and progress bar
 - capability-gated battery charge-limit control
 - compact health, cycle, active power, time, and source cards
+- design and full-charge capacity cards when the provider reports a valid matching energy or charge pair; energy and charge units are never mixed
 
 The Dashboard retains a charge-limit quick control, while Battery is the full-control location. Both use the existing daemon action path.
 

@@ -23,13 +23,13 @@ For each page, it lists:
 
 ### What it shows
 
-- CPU hero with temperature, utilisation, average clock, status, and cached 60-second utilisation sparkline
-- GPU hero with temperature, telemetry availability, current mode, and real clocks when reported
+- CPU hero with temperature, utilisation, package power in watts when reported, average clock, status, and cached 60-second utilisation sparkline
+- GPU hero with temperature, telemetry availability, current mode, real clocks when reported, and cached utilisation history when real samples are available
 - System State hero with power, battery, connection, control availability, and setup-issue count
 - Current System Mode strip for known power, profile, GPU mode, cooling mode, and battery state
 - compact battery, cooling, memory, power, and conditional NVMe cards
 - Cooling Snapshot with a three-temperature strip and up to four static live-RPM fan rows
-- compact CPU usage/temperature, GPU temperature, and memory history trends
+- compact CPU usage/temperature, GPU utilisation/temperature, and memory history trends
 - System Health summary for daemon/dependency/CPU/Lighting/fan/warning state with semantic indicators and a Setup & Access action
 - compact warning notification and warning summary
 - collapsed Advanced Sensor Details for raw temperatures, fans, and endpoint samples
@@ -63,13 +63,13 @@ Current behavior:
 - Current System Mode uses five columns when wide, 3+2 packing at medium widths, and one column at narrow widths
 - primary metrics, quick controls, cockpit panels, live trends, and system health share the same cached responsive mode so they reflow only when a breakpoint changes
 - Dashboard side gutters contract from 24 px to 16 px at the narrow breakpoint
-- CPU, GPU-temperature, and memory histories are bounded to 60 cached samples and never poll from a draw callback
+- CPU, GPU-utilisation, GPU-temperature, and memory histories are bounded to 60 cached samples and never poll from a draw callback
 - highly prominent warning styling is reserved for daemon disconnection; optional capability gaps use compact warning language
 
 ### Missing or planned
 
 - Dashboard intentionally does not duplicate Cooling fan curves or other detailed-page controls
-- GPU utilisation, VRAM use, SMART health, and other unreported metrics remain absent rather than simulated
+- VRAM use, SMART health, and other unreported metrics remain absent rather than simulated
 - no richer profile rules editor yet
 
 ## Setup & Access
@@ -194,6 +194,7 @@ Current behavior:
 
 - a charge hero with percentage, state, AC/source context, time estimate, and progress
 - a compact row for health, cycles, active power, time, and source
+- design and full-charge capacity when a valid matching energy or charge measurement pair is reported; units remain Wh or mAh and unavailable values stay absent
 
 ### What it supports
 
