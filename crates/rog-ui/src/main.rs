@@ -1976,10 +1976,13 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let live_cpu_temp_card = MetricCard::new("CPU Temperature");
     let live_gpu_temp_card = MetricCard::new("GPU Temperature");
     let live_memory_card = MetricCard::new("Memory Usage");
+    let live_cpu_power_card = MetricCard::new("CPU Package Power");
+    let live_gpu_usage_card = MetricCard::new("GPU Utilization");
     let live_cpu_usage_sparkline = Sparkline::new((0.30, 0.64, 1.0));
     let live_cpu_temp_sparkline = Sparkline::new((0.24, 0.76, 0.67));
     let live_gpu_temp_sparkline = Sparkline::new((0.68, 0.48, 0.96));
     let live_memory_sparkline = Sparkline::new((0.93, 0.62, 0.25));
+    let live_gpu_usage_sparkline = Sparkline::new((0.30, 0.64, 1.0));
     for (card, sparkline) in [
         (&live_cpu_usage_card, &live_cpu_usage_sparkline),
         (&live_cpu_temp_card, &live_cpu_temp_sparkline),
@@ -1991,6 +1994,22 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         card.widget().append(sparkline.widget());
         live_performance_grid.insert(card.widget(), -1);
     }
+    live_cpu_power_card.add_css_class("dashboard-trend-card");
+    live_gpu_usage_card.add_css_class("dashboard-trend-card");
+    live_gpu_usage_sparkline.widget().set_content_height(42);
+    live_gpu_usage_sparkline
+        .widget()
+        .set_tooltip_text(Some("GPU utilization over the last 60 seconds"));
+    live_gpu_usage_sparkline
+        .widget()
+        .update_property(&[gtk::accessible::Property::Label(
+            "GPU utilization over the last 60 seconds",
+        )]);
+    live_gpu_usage_card
+        .widget()
+        .append(live_gpu_usage_sparkline.widget());
+    live_performance_grid.insert(live_cpu_power_card.widget(), -1);
+    live_performance_grid.insert(live_gpu_usage_card.widget(), -1);
     live_performance_body.append(&live_performance_grid);
 
     let (system_health_panel, system_health_body) =
@@ -6847,6 +6866,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         gpu_history_group
             .set_visible(!gpu_temp_history.is_empty() || !gpu_usage_history.is_empty());
         live_memory_sparkline.set_samples(&memory_usage_history);
+        live_gpu_usage_sparkline.set_samples(&gpu_usage_history);
 
         connection_status.remove_css_class("connected");
         connection_status.remove_css_class("disconnected");
@@ -7607,7 +7627,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 live_gpu_temp_card.set_unit(None);
                 thermal_gpu.set_text("GPU  —");
             }
-            gpu_card.set_subtitle(Some(&gpu_dashboard_summary(&t, gpu_mode.as_deref())));
+            gpu_card.set_subtitle(Some(&gpu_dashboard_summary(
+                &t,
+                gpu_mode.as_deref(),
+                daemon_error.is_none(),
+            )));
             if let Some(value) = t.gpu_usage_percent {
                 gpu_page_usage_card.set_value(format!("{value:.0}"));
                 gpu_page_usage_card.set_unit(Some("%"));
@@ -7616,6 +7640,16 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 gpu_page_usage_card.set_value("—");
                 gpu_page_usage_card.set_unit(None);
                 gpu_page_usage_card.set_status_chip(Some("Unavailable"));
+            }
+            if let Some(value) = dashboard_fresh_sample(t.gpu_usage_percent, daemon_error.is_none())
+            {
+                live_gpu_usage_card.set_value(format!("{value:.0}"));
+                live_gpu_usage_card.set_unit(Some("%"));
+                live_gpu_usage_card.set_status_chip(Some("Reporting"));
+            } else {
+                live_gpu_usage_card.set_value("—");
+                live_gpu_usage_card.set_unit(None);
+                live_gpu_usage_card.set_status_chip(Some("Unavailable"));
             }
             match (t.gpu_vram_used_bytes, t.gpu_vram_total_bytes) {
                 (Some(used), Some(total)) if total > 0 => {
@@ -8053,6 +8087,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             live_cpu_temp_card.set_unit(None);
             live_gpu_temp_card.set_value("—");
             live_gpu_temp_card.set_unit(None);
+            live_gpu_usage_card.set_value("—");
+            live_gpu_usage_card.set_unit(None);
+            live_gpu_usage_card.set_status_chip(Some("Unavailable"));
+            live_cpu_power_card.set_value("—");
+            live_cpu_power_card.set_unit(None);
+            live_cpu_power_card.set_status_chip(Some("Unavailable"));
             live_memory_card.set_value("—");
             live_memory_card.set_unit(None);
         }
@@ -8087,6 +8127,17 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                     .set_visible(cpu_caps.has_package_power);
                 cpu_card_power.set_value("--");
                 cpu_card_power.set_unit(None);
+            }
+            if let Some(value) =
+                dashboard_fresh_sample(cpu_package_power_w(cpu_data), daemon_error.is_none())
+            {
+                live_cpu_power_card.set_value(format!("{value:.1}"));
+                live_cpu_power_card.set_unit(Some("W"));
+                live_cpu_power_card.set_status_chip(Some("Reporting"));
+            } else {
+                live_cpu_power_card.set_value("—");
+                live_cpu_power_card.set_unit(None);
+                live_cpu_power_card.set_status_chip(Some("Unavailable"));
             }
             if let Some(v) = cpu_data.avg_freq_mhz {
                 cpu_card_clock.set_value(format!("{:.2}", v / 1000.0));
@@ -8415,6 +8466,9 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             cpu_card.set_status_chip(Some("Telemetry unavailable"));
             live_cpu_usage_card.set_value("—");
             live_cpu_usage_card.set_unit(None);
+            live_cpu_power_card.set_value("—");
+            live_cpu_power_card.set_unit(None);
+            live_cpu_power_card.set_status_chip(Some("Unavailable"));
             cpu_temp_gauge.set_speed_metrics("Avg Clock", None, None, None);
             cpu_read_only_banner.set_revealed(false);
             cpu_per_core_buffer.set_text("Logical CPU / thread telemetry unavailable.");
@@ -9741,6 +9795,12 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                     Err(e) => {
                         warn!("{e}");
                         if let Ok(mut st) = shared.lock() {
+                            push_history(&mut st.cpu_usage_history, None, 60);
+                            push_history(&mut st.cpu_temp_history, None, 60);
+                            push_history(&mut st.cpu_power_history, None, 60);
+                            push_history(&mut st.gpu_temp_history, None, 60);
+                            push_history(&mut st.gpu_usage_history, None, 60);
+                            push_history(&mut st.memory_usage_history, None, 60);
                             st.setup_status = SetupStatus::daemon_unavailable(e.clone());
                             st.daemon_error = Some(e);
                             st.mark_render_dirty();
@@ -11509,13 +11569,7 @@ fn power_source_label(source: PowerSource) -> &'static str {
 }
 
 fn push_history(buf: &mut Vec<f32>, value: Option<f32>, max_samples: usize) {
-    let Some(value) = value else {
-        return;
-    };
-    if !value.is_finite() {
-        return;
-    }
-    buf.push(value);
+    buf.push(value.filter(|value| value.is_finite()).unwrap_or(f32::NAN));
     if buf.len() > max_samples {
         let drop_n = buf.len() - max_samples;
         buf.drain(..drop_n);
@@ -14179,9 +14233,22 @@ fn cpu_dashboard_summary(cpu: &CpuTelemetry) -> String {
     }
 }
 
-fn gpu_dashboard_summary(telemetry: &TelemetrySnapshot, mode: Option<&str>) -> String {
+fn dashboard_fresh_sample(value: Option<f32>, daemon_connected: bool) -> Option<f32> {
+    value.filter(|value| daemon_connected && value.is_finite())
+}
+
+fn cpu_package_power_w(cpu: &CpuTelemetry) -> Option<f32> {
+    cpu.package_power_w
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+fn gpu_dashboard_summary(
+    telemetry: &TelemetrySnapshot,
+    mode: Option<&str>,
+    daemon_connected: bool,
+) -> String {
     let mut parts = Vec::new();
-    if let Some(usage) = telemetry.gpu_usage_percent {
+    if let Some(usage) = dashboard_fresh_sample(telemetry.gpu_usage_percent, daemon_connected) {
         parts.push(format!("{usage:.0}% load"));
     }
     if let (Some(used), Some(total)) = (
@@ -18265,16 +18332,72 @@ mod tests {
         telemetry.gpu_temp_c = Some(46.0);
         telemetry.gpu_core_clock_mhz = Some(2100);
         assert_eq!(
-            gpu_dashboard_summary(&telemetry, None),
+            gpu_dashboard_summary(&telemetry, None, true),
             "Telemetry available"
         );
         telemetry.gpu_usage_percent = Some(32.0);
         telemetry.gpu_vram_used_bytes = Some(2 * 1024 * 1024 * 1024);
         telemetry.gpu_vram_total_bytes = Some(8 * 1024 * 1024 * 1024);
         assert_eq!(
-            gpu_dashboard_summary(&telemetry, Some("Hybrid")),
+            gpu_dashboard_summary(&telemetry, Some("Hybrid"), true),
             "32% load · 2.0 / 8.0 GiB VRAM · Mode Hybrid"
         );
+    }
+
+    #[test]
+    fn gpu_dashboard_utilization_does_not_require_temperature() {
+        let mut telemetry = TelemetrySnapshot::empty_now(0);
+        telemetry.gpu_usage_percent = Some(0.0);
+        assert_eq!(gpu_dashboard_summary(&telemetry, None, true), "0% load");
+        assert_eq!(
+            gpu_dashboard_summary(&TelemetrySnapshot::empty_now(0), None, true),
+            "Telemetry unavailable"
+        );
+        assert_eq!(
+            gpu_dashboard_summary(&telemetry, None, false),
+            "Telemetry unavailable"
+        );
+    }
+
+    #[test]
+    fn dashboard_cpu_package_power_preserves_zero_and_rejects_unavailable_values() {
+        let mut cpu = CpuTelemetry::empty_now(0);
+        assert_eq!(cpu_package_power_w(&cpu), None);
+        cpu.package_power_w = Some(0.0);
+        assert_eq!(cpu_package_power_w(&cpu), Some(0.0));
+        cpu.package_power_w = Some(17.25);
+        assert_eq!(cpu_package_power_w(&cpu), Some(17.25));
+        cpu.package_power_w = Some(-0.1);
+        assert_eq!(cpu_package_power_w(&cpu), None);
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            cpu.package_power_w = Some(value);
+            assert_eq!(cpu_package_power_w(&cpu), None);
+        }
+    }
+
+    #[test]
+    fn dashboard_metric_sample_is_unavailable_during_disconnect_and_recovers() {
+        assert_eq!(dashboard_fresh_sample(Some(40.0), true), Some(40.0));
+        assert_eq!(dashboard_fresh_sample(Some(40.0), false), None);
+        assert_eq!(dashboard_fresh_sample(Some(f32::NAN), true), None);
+        assert_eq!(dashboard_fresh_sample(Some(0.0), true), Some(0.0));
+    }
+
+    #[test]
+    fn history_keeps_bounded_missing_gaps_and_later_recovery_samples() {
+        let mut history = vec![1.0];
+        push_history(&mut history, None, 3);
+        push_history(&mut history, Some(f32::NAN), 3);
+        push_history(&mut history, Some(2.0), 3);
+        assert_eq!(history.len(), 3);
+        assert!(history[0].is_nan());
+        assert!(history[1].is_nan());
+        assert_eq!(history[2], 2.0);
+        push_history(&mut history, None, 3);
+        assert_eq!(history.len(), 3);
+        assert!(history[0].is_nan());
+        assert_eq!(history[1], 2.0);
+        assert!(history[2].is_nan());
     }
 
     #[test]
