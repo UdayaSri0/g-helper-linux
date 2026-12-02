@@ -127,6 +127,7 @@ Branding source of truth:
 Current source-backed features include:
 
 - Telemetry dashboard with CPU temperature, GPU temperature, battery, power source, fans, and warnings
+- The Dashboard reports CPU package power in watts and cached GPU utilisation; the GPU page charts real utilisation samples, and Battery shows design/full-charge capacity only when a valid measurement pair is available
 - CPU telemetry and generic Linux CPU controls
   - physical-core count and logical-thread count
   - per-logical-CPU / thread usage, frequency, policy, and online/offline state
@@ -156,6 +157,7 @@ Current source-backed features include:
 - Battery, power, health, and time estimates from `UPower` with sysfs fallback for additional details
 - RAM, swap, PSI, zram, zswap, and top memory process telemetry
 - Diagnostics UI and diagnostics CLI
+- New-file-only diagnostic Markdown export using a redacted report; the separate Settings backup exports persisted TOML and warns that unknown future fields may contain sensitive data
 - About page update/support section with manual GitHub release checks, release-note preview, source/support links, and issue-reporting action
 - Limited UI lifecycle preferences for close-to-tray behavior, launch-on-login autostart, and start-minimized-to-tray behavior
 - Official `rog-helper` logo wired into desktop packaging, launcher metadata, tray/window icon naming, and packaging scripts
@@ -179,6 +181,12 @@ Current source-backed features include:
   Wayland and automatic AC/Battery refresh switching remain unsupported
 - Desktop-owned shortcut support through semantic daemon-backed CLI actions for profile cycling,
   keyboard brightness, and automation pause/resume; ROG Helper does not capture global input
+- Application-local page/window shortcuts with in-app shortcut help, plus tray navigation to the
+  existing main and GPU pages
+- Read-only Storage topology and operation previews; the preview cannot execute an operation and
+  the storage execution gate remains disabled
+- Battery design and full-charge capacity details when a matching energy or charge measurement is
+  available; energy and charge units remain separate
 - `rog-helper privileged-status` reports both daemon/helper compatibility and the installed
   binary, D-Bus, systemd, PolicyKit, udev, Aura alias, descriptor, and protocol readiness
 
@@ -282,18 +290,21 @@ See [docs/BUILD.md](docs/BUILD.md) for the current install paths and packaging c
 
 ## Debian / Ubuntu / Mint Installation
 
+The v0.5.0 URLs below are candidate guidance and are not available until the
+maintainer approves and publishes the release.
+
 Direct `.deb` install (run in a new, empty directory):
 
 ```bash
 set -eu
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper_0.4.0_amd64.deb
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-0.4.0-SHA256SUMS.txt
-asset=rog-helper_0.4.0_amd64.deb
-manifest=rog-helper-0.4.0-SHA256SUMS.txt
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper_0.5.0_amd64.deb
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-0.5.0-SHA256SUMS.txt
+asset=rog-helper_0.5.0_amd64.deb
+manifest=rog-helper-0.5.0-SHA256SUMS.txt
 test -s "$manifest" || { echo "Missing or empty checksum manifest: $manifest" >&2; exit 1; }
 test -s "$asset" || { echo "Missing or empty package: $asset" >&2; exit 1; }
-grep -E '^[[:xdigit:]]{64}  rog-helper_0\.4\.0_amd64\.deb$' "$manifest" > "$asset.sha256" || {
-    echo "Manifest has no v0.4.0 checksum entry for $asset" >&2
+grep -E '^[[:xdigit:]]{64}  rog-helper_0\.5\.0_amd64\.deb$' "$manifest" > "$asset.sha256" || {
+    echo "Manifest has no v0.5.0 checksum entry for $asset" >&2
     exit 1
 }
 test "$(wc -l < "$asset.sha256")" -eq 1 || { echo "Expected exactly one checksum entry for $asset" >&2; exit 1; }
@@ -334,14 +345,14 @@ Direct `.rpm` install (run in a new, empty directory):
 
 ```bash
 set -eu
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-0.4.0-1.x86_64.rpm
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-0.4.0-RPM-SHA256SUMS.txt
-asset=rog-helper-0.4.0-1.x86_64.rpm
-manifest=rog-helper-0.4.0-RPM-SHA256SUMS.txt
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-0.5.0-1.x86_64.rpm
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-0.5.0-RPM-SHA256SUMS.txt
+asset=rog-helper-0.5.0-1.x86_64.rpm
+manifest=rog-helper-0.5.0-RPM-SHA256SUMS.txt
 test -s "$manifest" || { echo "Missing or empty checksum manifest: $manifest" >&2; exit 1; }
 test -s "$asset" || { echo "Missing or empty package: $asset" >&2; exit 1; }
-grep -E '^[[:xdigit:]]{64}  rog-helper-0\.4\.0-1\.x86_64\.rpm$' "$manifest" > "$asset.sha256" || {
-    echo "Manifest has no v0.4.0 checksum entry for $asset" >&2
+grep -E '^[[:xdigit:]]{64}  rog-helper-0\.5\.0-1\.x86_64\.rpm$' "$manifest" > "$asset.sha256" || {
+    echo "Manifest has no v0.5.0 checksum entry for $asset" >&2
     exit 1
 }
 test "$(wc -l < "$asset.sha256")" -eq 1 || { echo "Expected exactly one checksum entry for $asset" >&2; exit 1; }
@@ -458,14 +469,14 @@ Download the AppImage and its manifest, then verify the exact file before first 
 
 ```bash
 set -eu
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-v0.4.0-x86_64.AppImage
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-0.4.0-SHA256SUMS.txt
-asset=rog-helper-v0.4.0-x86_64.AppImage
-manifest=rog-helper-0.4.0-SHA256SUMS.txt
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-v0.5.0-x86_64.AppImage
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-0.5.0-SHA256SUMS.txt
+asset=rog-helper-v0.5.0-x86_64.AppImage
+manifest=rog-helper-0.5.0-SHA256SUMS.txt
 test -s "$manifest" || { echo "Missing or empty checksum manifest: $manifest" >&2; exit 1; }
 test -s "$asset" || { echo "Missing or empty AppImage: $asset" >&2; exit 1; }
-grep -E '^[[:xdigit:]]{64}  rog-helper-v0\.4\.0-x86_64\.AppImage$' "$manifest" > "$asset.sha256" || {
-    echo "Manifest has no v0.4.0 checksum entry for $asset" >&2
+grep -E '^[[:xdigit:]]{64}  rog-helper-v0\.5\.0-x86_64\.AppImage$' "$manifest" > "$asset.sha256" || {
+    echo "Manifest has no v0.5.0 checksum entry for $asset" >&2
     exit 1
 }
 test "$(wc -l < "$asset.sha256")" -eq 1 || { echo "Expected exactly one checksum entry for $asset" >&2; exit 1; }

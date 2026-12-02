@@ -130,6 +130,14 @@ The tray currently supports:
 - Quit
 - close-to-tray window behavior with an explicit full-exit path
 
+### v0.5.0 integrated experience
+
+- Storage includes a verified read-only partition map and operation previews; storage execution remains disabled.
+- Diagnostics can save a redacted Markdown report to a private, exclusive new file.
+- Settings can export persisted configuration as a private, new-file-only TOML backup. It does not restore or apply settings, and preserved unknown fields may contain sensitive data.
+- Dashboard CPU package power and GPU utilisation history, Battery design/full-charge capacity, tray page navigation, and application-local shortcuts/help are implemented.
+- Update checks present validated release metadata and remain manual; automatic executable replacement remains disabled.
+
 ## In Progress or Still Evolving
 
 These areas are real and useful today, but they are not yet fully mature.
