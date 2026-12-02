@@ -51,6 +51,18 @@ contains no complete machine record.
 - [ ] Verify actual DEB, RPM, AppImage, tarball, standalone binary, manifest, and provenance inventory from the release workflow
 - [ ] Verify each artifact's metadata, architecture, payload, permissions, exact checksum entry, and build provenance before publication
 
+At the release boundary, after the candidate is accepted and its verified
+`main` commit is ready, open **Repository Settings → Environments →
+`release-publish` → Deployment branches and tags**. Keep custom branch/tag
+policies enabled, remove the existing exact tag rule `v0.4.1`, and add one
+exact **Tag** rule, `v0.5.0`. Remove any extra branch or tag rules. Do not use
+a wildcard. Keep administrator bypass disabled, save, reload the environment,
+and confirm the saved policy still contains only `v0.5.0` before creating any
+release tag. The release workflow's `verify-release-environment` job fetches
+the saved environment policy and runs `check-release-environment.py` against
+the exact tag; require that job to pass before publication. Do not change this
+environment while the candidate PR is still under review.
+
 ## Documentation
 
 - [ ] `README.md` reflects the current implementation and does not overstate hardware support
