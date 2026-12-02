@@ -1406,33 +1406,47 @@ enum IssueReportSaveError {
     Write,
 }
 
-#[derive(Clone, Default)]
-struct IssueReportExportGate(Rc<std::cell::Cell<bool>>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivateExportFileError {
+    Create,
+    Write,
+}
 
-impl IssueReportExportGate {
-    fn start(&self) -> Option<IssueReportExportLease> {
-        (!self.0.replace(true)).then(|| IssueReportExportLease(self.0.clone()))
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SettingsBackupError {
+    Cancelled,
+    Serialization(String),
+    Create,
+    Write,
+}
+
+#[derive(Clone, Default)]
+struct ExportGate(Rc<std::cell::Cell<bool>>);
+
+impl ExportGate {
+    fn start(&self) -> Option<ExportLease> {
+        (!self.0.replace(true)).then(|| ExportLease(self.0.clone()))
     }
 }
 
-struct IssueReportExportLease(Rc<std::cell::Cell<bool>>);
+struct ExportLease(Rc<std::cell::Cell<bool>>);
 
-impl Drop for IssueReportExportLease {
+impl Drop for ExportLease {
     fn drop(&mut self) {
         self.0.set(false);
     }
 }
 
-struct RestoreIssueReportButton(gtk::Button);
+struct RestoreExportButton(gtk::Button);
 
-impl Drop for RestoreIssueReportButton {
+impl Drop for RestoreExportButton {
     fn drop(&mut self) {
         self.0.set_sensitive(true);
     }
 }
 
-async fn hold_issue_report_export_lease<T>(
-    lease: IssueReportExportLease,
+async fn hold_export_lease<T>(
+    lease: ExportLease,
     operation: impl std::future::Future<Output = T>,
 ) -> T {
     let _lease = lease;
@@ -1460,16 +1474,42 @@ async fn collect_issue_report(
     Ok(report.to_string())
 }
 
-type IssueReportWriteAllResult =
+type PrivateExportWriteAllResult =
     Result<(Vec<u8>, usize, Option<glib::Error>), (Vec<u8>, glib::Error)>;
 
-fn classify_issue_report_write(
-    result: IssueReportWriteAllResult,
-) -> Result<(), IssueReportSaveError> {
+fn classify_private_export_write(
+    result: PrivateExportWriteAllResult,
+) -> Result<(), PrivateExportFileError> {
     match result {
         Ok((_, _, None)) => Ok(()),
-        Ok((_, _, Some(_))) | Err(_) => Err(IssueReportSaveError::Write),
+        Ok((_, _, Some(_))) | Err(_) => Err(PrivateExportFileError::Write),
     }
+}
+
+async fn write_private_export_stream(
+    stream: &gio::OutputStream,
+    contents: &[u8],
+) -> Result<(), PrivateExportFileError> {
+    classify_private_export_write(
+        stream
+            .write_all_future(contents.to_vec(), glib::Priority::DEFAULT)
+            .await,
+    )?;
+    stream
+        .close_future(glib::Priority::DEFAULT)
+        .await
+        .map_err(|_| PrivateExportFileError::Write)
+}
+
+async fn create_private_export_file(
+    destination: &gio::File,
+    contents: &[u8],
+) -> Result<(), PrivateExportFileError> {
+    let stream = destination
+        .create_future(gio::FileCreateFlags::PRIVATE, glib::Priority::DEFAULT)
+        .await
+        .map_err(|_| PrivateExportFileError::Create)?;
+    write_private_export_stream(stream.upcast_ref(), contents).await
 }
 
 async fn save_collected_issue_report(
@@ -1480,26 +1520,103 @@ async fn save_collected_issue_report(
         return Err(IssueReportSaveError::Cancelled);
     };
     let report = report.await.map_err(|()| IssueReportSaveError::Collector)?;
-    let stream = destination
-        .create_future(gio::FileCreateFlags::PRIVATE, glib::Priority::DEFAULT)
+    create_private_export_file(destination, report.as_bytes())
         .await
-        .map_err(|_| IssueReportSaveError::Create)?;
-    write_issue_report_stream(stream.upcast_ref(), &report).await
+        .map_err(|error| match error {
+            PrivateExportFileError::Create => IssueReportSaveError::Create,
+            PrivateExportFileError::Write => IssueReportSaveError::Write,
+        })
 }
 
-async fn write_issue_report_stream(
-    stream: &gio::OutputStream,
-    report: &str,
-) -> Result<(), IssueReportSaveError> {
-    classify_issue_report_write(
-        stream
-            .write_all_future(report.as_bytes().to_vec(), glib::Priority::DEFAULT)
-            .await,
-    )?;
-    stream
-        .close_future(glib::Priority::DEFAULT)
+async fn save_settings_backup(
+    destination: Option<&gio::File>,
+    config: &AppConfig,
+) -> Result<(), SettingsBackupError> {
+    let Some(destination) = destination else {
+        return Err(SettingsBackupError::Cancelled);
+    };
+    let contents = config_to_toml(config).map_err(SettingsBackupError::Serialization)?;
+    create_private_export_file(destination, contents.as_bytes())
         .await
-        .map_err(|_| IssueReportSaveError::Write)
+        .map_err(|error| match error {
+            PrivateExportFileError::Create => SettingsBackupError::Create,
+            PrivateExportFileError::Write => SettingsBackupError::Write,
+        })
+}
+
+fn read_persisted_config(path: &Path) -> Result<AppConfig, String> {
+    let contents = fs::read_to_string(path)
+        .map_err(|error| format!("Could not read the saved configuration: {error}"))?;
+    let loaded = parse_config(&contents);
+    if loaded.source != rog_core::ConfigSource::File
+        || loaded.warnings.iter().any(|warning| {
+            !warning.starts_with("Migrated configuration version ")
+                && !(warning.starts_with("Configuration version ")
+                    && warning.contains("newer than supported version")
+                    && warning.contains("unknown fields are preserved"))
+        })
+    {
+        return Err("The saved configuration has invalid fields and was not exported.".into());
+    }
+    Ok(loaded.config)
+}
+
+const SETTINGS_BACKUP_DESCRIPTION: &str = "Exports the saved, persisted application configuration: startup and display preferences, dashboard options, saved control values, automation rules, named profiles, and their fan/lighting settings. Preserved future fields are included as stored and may contain sensitive data; inspect the file before sharing. Exporting does not apply settings. Restore is not supported.";
+
+async fn save_settings_backup_from_chooser(parent: Option<gtk::Window>, status: gtk::Label) {
+    status.set_text("Choose a new filename for the settings backup.");
+    let Some(parent) = parent else {
+        status.set_text("Could not open the save dialog.");
+        return;
+    };
+    let dialog = gtk::FileChooserNative::new(
+        Some("Export Settings"),
+        Some(&parent),
+        gtk::FileChooserAction::Save,
+        Some("Save"),
+        Some("Cancel"),
+    );
+    dialog.set_modal(true);
+    dialog.set_current_name("rog-helper-settings-backup.toml");
+    let response = dialog.run_future().await;
+    let destination = (response == gtk::ResponseType::Accept)
+        .then(|| dialog.file())
+        .flatten();
+    dialog.destroy();
+    let Some(destination) = destination else {
+        status.set_text("Settings backup cancelled.");
+        return;
+    };
+
+    status.set_text("Reading saved settings…");
+    let path = match config_path() {
+        Ok(path) => path,
+        Err(error) => {
+            status.set_text(&format!("Could not locate saved settings: {error}"));
+            return;
+        }
+    };
+    let config = match read_persisted_config(&path) {
+        Ok(config) => config,
+        Err(error) => {
+            status.set_text(&format!("Could not read saved settings: {error}"));
+            return;
+        }
+    };
+    status.set_text("Writing private backup…");
+    match save_settings_backup(Some(&destination), &config).await {
+        Ok(()) => status.set_text("Settings backup saved."),
+        Err(SettingsBackupError::Cancelled) => status.set_text("Settings backup cancelled."),
+        Err(SettingsBackupError::Serialization(error)) => {
+            status.set_text(&format!("Could not serialize the settings backup: {error}"));
+        }
+        Err(SettingsBackupError::Create) => status.set_text(
+            "Could not create a new backup file. Choose another filename; existing files are preserved.",
+        ),
+        Err(SettingsBackupError::Write) => status.set_text(
+            "Writing the backup failed; an incomplete new file may remain. Choose a different filename to retry.",
+        ),
+    }
 }
 
 async fn save_issue_report(parent: Option<gtk::Window>, status: gtk::Label) {
@@ -3436,7 +3553,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let save_diag_status = gtk::Label::new(None);
     save_diag_status.set_xalign(1.0);
     {
-        let gate = IssueReportExportGate::default();
+        let gate = ExportGate::default();
         let button = save_diag_button.downgrade();
         let app = app.clone();
         let status = save_diag_status.clone();
@@ -3450,14 +3567,10 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             button.set_sensitive(false);
             let app = app.clone();
             let status = status.clone();
-            let button_restore = RestoreIssueReportButton(button);
+            let button_restore = RestoreExportButton(button);
             glib::MainContext::default().spawn_local(async move {
                 let _button_restore = button_restore;
-                hold_issue_report_export_lease(
-                    lease,
-                    save_issue_report(app.active_window(), status),
-                )
-                .await;
+                hold_export_lease(lease, save_issue_report(app.active_window(), status)).await;
             });
         });
     }
@@ -3853,6 +3966,26 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     saved_profiles_group.add(&saved_profile_actions);
     settings_page.append(&saved_profiles_group);
     let saved_profile_syncing = Rc::new(std::cell::Cell::new(false));
+
+    let backup_group = adw::PreferencesGroup::builder()
+        .title("Settings Backup")
+        .description(SETTINGS_BACKUP_DESCRIPTION)
+        .build();
+    let export_settings_button = gtk::Button::with_label("Export Settings…");
+    export_settings_button.add_css_class("suggested-action");
+    let export_settings_row = adw::ActionRow::builder()
+        .title("Create a private TOML backup")
+        .subtitle("A new file is created; an existing destination is never replaced.")
+        .build();
+    export_settings_row.add_suffix(&export_settings_button);
+    export_settings_row.set_activatable(false);
+    backup_group.add(&export_settings_row);
+    let export_settings_status = gtk::Label::new(None);
+    export_settings_status.set_xalign(0.0);
+    export_settings_status.set_wrap(true);
+    export_settings_status.add_css_class("dim-label");
+    backup_group.add(&export_settings_status);
+    settings_page.append(&backup_group);
 
     let automation_group = adw::PreferencesGroup::builder()
         .title("AC / Battery Automation")
@@ -4636,6 +4769,32 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             });
             dialog.connect_response(Some("cancel"), |dialog, _| dialog.close());
             dialog.present();
+        });
+    }
+    {
+        let gate = ExportGate::default();
+        let button = export_settings_button.downgrade();
+        let app = app.clone();
+        let status = export_settings_status.clone();
+        export_settings_button.connect_clicked(move |_| {
+            let Some(button) = button.upgrade() else {
+                return;
+            };
+            let Some(lease) = gate.start() else {
+                return;
+            };
+            button.set_sensitive(false);
+            let button_restore = RestoreExportButton(button);
+            let app = app.clone();
+            let status = status.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let _button_restore = button_restore;
+                hold_export_lease(
+                    lease,
+                    save_settings_backup_from_chooser(app.active_window(), status),
+                )
+                .await;
+            });
         });
     }
     {
@@ -16893,8 +17052,8 @@ mod tests {
                 .await
                 .expect("close test stream");
             assert_eq!(
-                write_issue_report_stream(stream.upcast_ref(), report).await,
-                Err(IssueReportSaveError::Write)
+                write_private_export_stream(stream.upcast_ref(), report.as_bytes()).await,
+                Err(PrivateExportFileError::Write)
             );
             assert_eq!(
                 std::fs::read(failed_write_file.path().unwrap()).unwrap(),
@@ -16941,7 +17100,7 @@ mod tests {
 
     #[test]
     fn issue_report_export_gate_rejects_reentry_and_recovers_after_errors_and_cancellation() {
-        let gate = IssueReportExportGate::default();
+        let gate = ExportGate::default();
         let first = gate.start().expect("first export starts");
         assert!(gate.start().is_none());
         drop(first);
@@ -16954,10 +17113,7 @@ mod tests {
         ];
         for outcome in outcomes {
             let lease = gate.start().expect("export starts after prior lease drops");
-            let result = context.block_on(hold_issue_report_export_lease(
-                lease,
-                std::future::ready(outcome),
-            ));
+            let result = context.block_on(hold_export_lease(lease, std::future::ready(outcome)));
             assert_eq!(result, outcome);
             let lease = gate
                 .start()
@@ -16968,7 +17124,7 @@ mod tests {
         let lease = gate
             .start()
             .expect("export starts before task cancellation");
-        let pending = hold_issue_report_export_lease(lease, std::future::pending::<()>());
+        let pending = hold_export_lease(lease, std::future::pending::<()>());
         drop(pending);
         assert!(gate.start().is_some());
     }
@@ -16977,9 +17133,263 @@ mod tests {
     fn issue_report_partial_write_error_is_reported() {
         let error = glib::Error::new(gio::IOErrorEnum::Failed, "injected partial write");
         assert_eq!(
-            classify_issue_report_write(Ok((b"partial".to_vec(), 7, Some(error)))),
-            Err(IssueReportSaveError::Write)
+            classify_private_export_write(Ok((b"partial".to_vec(), 7, Some(error)))),
+            Err(PrivateExportFileError::Write)
         );
+    }
+
+    #[test]
+    fn settings_backup_writes_the_supplied_persisted_configuration_and_preserves_future_fields() {
+        glib::MainContext::new().block_on(async {
+            let directory = TestDirectory::new();
+            let destination = directory.file("rog-helper-settings-backup.toml");
+            let mut persisted = AppConfig::default();
+            persisted.ui.close_behavior = CloseBehavior::ExitApplication;
+            persisted.dashboard.compact = true;
+            persisted.controls.preferred_charge_limit = Some(85);
+            persisted.controls.preferred_profile_id = Some("quiet".into());
+            persisted.automation.enabled = true;
+            persisted.automation.ac_profile_id = Some("quiet".into());
+            persisted.automation.battery_threshold_percent = Some(20);
+            persisted.automation.manual_override = true;
+            persisted.future_fields.insert(
+                "future_api_token".into(),
+                toml::Value::String("unknown fields are included as stored".into()),
+            );
+            let mut profile = NamedProfile::empty("quiet", "Quiet profile");
+            profile
+                .future_fields
+                .insert("future_profile_value".into(), toml::Value::Integer(9));
+            persisted.profiles.push(profile);
+            let before_export = persisted.clone();
+            let mut widget_draft = persisted.clone();
+            widget_draft.dashboard.compact = false;
+            widget_draft.ui.close_behavior = CloseBehavior::MinimizeToTray;
+            let config_path = directory.0.join("config.toml");
+            let persisted_bytes = config_to_toml(&persisted).unwrap();
+            std::fs::write(&config_path, &persisted_bytes).unwrap();
+
+            let saved_config = read_persisted_config(&config_path).expect("persisted config");
+            save_settings_backup(Some(&destination), &saved_config)
+                .await
+                .expect("private settings backup");
+
+            let path = destination.path().expect("local temporary path");
+            let contents = std::fs::read_to_string(&path).unwrap();
+            let round_trip: AppConfig = toml::from_str(&contents).expect("valid backup TOML");
+            assert_eq!(round_trip, persisted);
+            assert_eq!(persisted, before_export);
+            assert_eq!(
+                std::fs::read(&config_path).unwrap(),
+                persisted_bytes.as_bytes()
+            );
+            assert_ne!(round_trip.dashboard.compact, widget_draft.dashboard.compact);
+            assert!(contents.contains("future_api_token"));
+            assert!(contents.contains("future_profile_value"));
+            #[cfg(unix)]
+            assert_eq!(
+                std::os::unix::fs::PermissionsExt::mode(
+                    &std::fs::metadata(path).unwrap().permissions()
+                ) & 0o777,
+                0o600
+            );
+        });
+    }
+
+    #[test]
+    fn settings_backup_reads_valid_persisted_schema_and_rejects_malformed_files() {
+        let directory = TestDirectory::new();
+        let old_config = directory.0.join("old-config.toml");
+        std::fs::write(
+            &old_config,
+            "version = 2\nfuture_root = 'retain me'\n[ui]\nlaunch_on_login = true\nfuture_ui = 'retain too'\n",
+        )
+        .unwrap();
+        let loaded = read_persisted_config(&old_config).expect("supported older schema");
+        assert!(loaded.ui.launch_on_login);
+        assert_eq!(
+            loaded.future_fields["future_root"],
+            toml::Value::String("retain me".into())
+        );
+        assert_eq!(
+            loaded.ui.future_fields["future_ui"],
+            toml::Value::String("retain too".into())
+        );
+
+        let malformed = directory.0.join("malformed.toml");
+        std::fs::write(&malformed, "version = [not a version\n").unwrap();
+        assert!(read_persisted_config(&malformed).is_err());
+        assert!(read_persisted_config(&directory.0.join("missing.toml")).is_err());
+    }
+
+    #[test]
+    fn settings_backup_never_replaces_existing_or_concurrently_created_destinations() {
+        glib::MainContext::new().block_on(async {
+            let directory = TestDirectory::new();
+            let existing = directory.file("existing.toml");
+            std::fs::write(existing.path().unwrap(), b"keep existing bytes").unwrap();
+            assert!(matches!(
+                save_settings_backup(Some(&existing), &AppConfig::default()).await,
+                Err(SettingsBackupError::Create)
+            ));
+            assert_eq!(
+                std::fs::read(existing.path().unwrap()).unwrap(),
+                b"keep existing bytes"
+            );
+
+            let concurrent_file = directory.file("concurrent.toml");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let first_file = concurrent_file.clone();
+            let first_barrier = barrier.clone();
+            let first = std::thread::spawn(move || {
+                first_barrier.wait();
+                glib::MainContext::new().block_on(save_settings_backup(
+                    Some(&first_file),
+                    &AppConfig::default(),
+                ))
+            });
+            let second_file = concurrent_file.clone();
+            let second_barrier = barrier.clone();
+            let second = std::thread::spawn(move || {
+                second_barrier.wait();
+                glib::MainContext::new().block_on(save_settings_backup(
+                    Some(&second_file),
+                    &AppConfig::default(),
+                ))
+            });
+            barrier.wait();
+            let results = [first.join().unwrap(), second.join().unwrap()];
+            assert_eq!(
+                results.iter().filter(|result| **result == Ok(())).count(),
+                1
+            );
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|result| **result == Err(SettingsBackupError::Create))
+                    .count(),
+                1
+            );
+            toml::from_str::<AppConfig>(
+                &std::fs::read_to_string(concurrent_file.path().unwrap()).unwrap(),
+            )
+            .expect("the winning export is complete TOML");
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+
+                let target_path = directory.0.join("target.toml");
+                std::fs::write(&target_path, b"preserve symlink target").unwrap();
+                let link_path = directory.0.join("existing-link.toml");
+                symlink(&target_path, &link_path).unwrap();
+                let link = gio::File::for_path(&link_path);
+                assert!(matches!(
+                    save_settings_backup(Some(&link), &AppConfig::default()).await,
+                    Err(SettingsBackupError::Create)
+                ));
+                assert!(std::fs::symlink_metadata(&link_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert_eq!(
+                    std::fs::read(&target_path).unwrap(),
+                    b"preserve symlink target"
+                );
+
+                let dangling_path = directory.0.join("dangling-link.toml");
+                let dangling_target = directory.0.join("missing-target.toml");
+                symlink(&dangling_target, &dangling_path).unwrap();
+                let dangling = gio::File::for_path(&dangling_path);
+                assert!(matches!(
+                    save_settings_backup(Some(&dangling), &AppConfig::default()).await,
+                    Err(SettingsBackupError::Create)
+                ));
+                assert!(std::fs::symlink_metadata(&dangling_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert!(!dangling_target.exists());
+            }
+        });
+    }
+
+    #[test]
+    fn settings_backup_cancellation_configuration_and_serialization_failures_create_nothing() {
+        glib::MainContext::new().block_on(async {
+            let directory = TestDirectory::new();
+            let config = AppConfig::default();
+            assert_eq!(
+                save_settings_backup(None, &config).await,
+                Err(SettingsBackupError::Cancelled)
+            );
+
+            let config_failure = directory.file("config-failure.toml");
+            assert!(read_persisted_config(&directory.0.join("missing-config.toml")).is_err());
+            assert!(!config_failure.query_exists(None::<&gio::Cancellable>));
+
+            let invalid_file = directory.file("invalid.toml");
+            let mut invalid = AppConfig::default();
+            invalid.controls.preferred_charge_limit = Some(39);
+            assert!(matches!(
+                save_settings_backup(Some(&invalid_file), &invalid).await,
+                Err(SettingsBackupError::Serialization(_))
+            ));
+            assert!(!invalid_file.query_exists(None::<&gio::Cancellable>));
+        });
+    }
+
+    #[test]
+    fn settings_backup_export_gate_rejects_reentry_and_recovers_after_cancellation() {
+        let gate = ExportGate::default();
+        let first = gate.start().expect("first backup starts");
+        assert!(gate.start().is_none());
+        drop(first);
+        let second = gate.start().expect("backup can start after cancellation");
+        drop(second);
+        assert!(gate.start().is_some());
+    }
+
+    #[test]
+    fn settings_backup_copy_discloses_preserved_future_fields_and_inert_export() {
+        assert!(SETTINGS_BACKUP_DESCRIPTION.contains("automation rules"));
+        assert!(SETTINGS_BACKUP_DESCRIPTION.contains("fan/lighting settings"));
+        assert!(SETTINGS_BACKUP_DESCRIPTION
+            .contains("future fields are included as stored and may contain sensitive data"));
+        assert!(SETTINGS_BACKUP_DESCRIPTION.contains("inspect the file before sharing"));
+        assert!(SETTINGS_BACKUP_DESCRIPTION.contains("Exporting does not apply settings"));
+        assert!(SETTINGS_BACKUP_DESCRIPTION.contains("Restore is not supported"));
+    }
+
+    #[test]
+    fn settings_backup_partial_write_error_leaves_incomplete_new_file_visible() {
+        glib::MainContext::new().block_on(async {
+            let directory = TestDirectory::new();
+            let file = directory.file("incomplete.toml");
+            let stream = file
+                .create_future(gio::FileCreateFlags::PRIVATE, glib::Priority::DEFAULT)
+                .await
+                .expect("exclusive private file");
+            stream
+                .write_all_future(b"partial".to_vec(), glib::Priority::DEFAULT)
+                .await
+                .expect("write partial fixture");
+            stream
+                .close_future(glib::Priority::DEFAULT)
+                .await
+                .expect("close fixture");
+            assert_eq!(
+                write_private_export_stream(stream.upcast_ref(), b"remainder").await,
+                Err(PrivateExportFileError::Write)
+            );
+            assert_eq!(std::fs::read(file.path().unwrap()).unwrap(), b"partial");
+
+            let error = glib::Error::new(gio::IOErrorEnum::Failed, "injected partial write");
+            assert_eq!(
+                classify_private_export_write(Ok((b"partial".to_vec(), 7, Some(error)))),
+                Err(PrivateExportFileError::Write)
+            );
+        });
     }
 
     #[test]

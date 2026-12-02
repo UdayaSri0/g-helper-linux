@@ -328,6 +328,7 @@ Current content:
 - Automation: opt-in AC/Battery presets, optional battery threshold, daemon state/result, and explicit Resume after manual override
 - Internal Display Refresh Rate: session/backend diagnostics and manual X11 RandR rate selection for the currently active internal-panel mode; no Wayland or automatic AC/Battery switching
 - Desktop Shortcuts: semantic profile, keyboard-brightness, and automation CLI commands; desktop-owned bindings with no ROG Helper key capture or global-registration claim
+- Settings Backup: native Save chooser for a private new TOML file from persisted `AppConfig`; disclose that preserved unknown future fields may contain sensitive data, and that export does not apply settings or support restore
 - Reset: destructive-style button with confirmation that restores rog-helper defaults
 
 Current behavior:
