@@ -36,6 +36,8 @@ jobs:
         run: xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked storage_ui::tests::production_namespace_buttons_invalidate_and_retire_cross_namespace_previews -- --ignored
       - name: Verify fan controls GTK row hierarchy
         run: xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 G_DEBUG=fatal-warnings cargo test -p rog-ui --locked fan_action_rows_are_nested_in_preferences_group -- --ignored
+      - name: Verify saved-profile draft survives GTK refresh
+        run: xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked saved_profile_editor_retains_new_draft_across_refresh_and_navigation -- --ignored
       - name: Verify application keyboard shortcuts
         run: xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked shortcuts::tests::installed_shortcuts_dispatch_and_preserve_editor_keys -- --ignored
       - name: Build exact checkout and record DEB provenance
