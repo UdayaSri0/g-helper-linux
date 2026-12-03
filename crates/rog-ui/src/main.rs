@@ -205,9 +205,27 @@ enum PendingSavedProfileAction {
     Create {
         name: String,
         settings: ProfileSettings,
+        reset_creation_draft: bool,
     },
     Update(NamedProfile),
     Delete(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SavedProfileCreationDraft {
+    name: String,
+    settings: ProfileSettings,
+    charge_limit_value: u8,
+}
+
+impl Default for SavedProfileCreationDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            settings: ProfileSettings::default(),
+            charge_limit_value: 80,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +387,8 @@ struct SharedUiState {
     pending_config_reset: bool,
     selected_saved_profile_id: Option<String>,
     saved_profile_draft: Option<NamedProfile>,
+    saved_profile_charge_limit_value: u8,
+    saved_profile_creation_draft: SavedProfileCreationDraft,
     pending_saved_profile_action: Option<PendingSavedProfileAction>,
     saved_profile_action_in_progress: bool,
     tray_available: Option<bool>,
@@ -456,6 +476,8 @@ impl Default for SharedUiState {
             pending_config_reset: false,
             selected_saved_profile_id: None,
             saved_profile_draft: None,
+            saved_profile_charge_limit_value: 80,
+            saved_profile_creation_draft: SavedProfileCreationDraft::default(),
             pending_saved_profile_action: None,
             saved_profile_action_in_progress: false,
             tray_available: None,
@@ -1805,6 +1827,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             .first()
             .map(|profile| profile.id.clone());
         st.saved_profile_draft = app_settings.profiles.first().cloned();
+        st.saved_profile_charge_limit_value = app_settings
+            .profiles
+            .first()
+            .and_then(|profile| profile.settings.battery_charge_limit)
+            .unwrap_or(80);
     }
     spawn_background(shared.clone(), app_metadata.clone());
 
@@ -4659,8 +4686,16 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                         .is_some_and(|saved| saved != draft)
                 });
                 if dirty {
+                    let active = st
+                        .selected_saved_profile_id
+                        .as_ref()
+                        .and_then(|id| st.settings.profiles.iter().position(|profile| &profile.id == id))
+                        .map(|index| index as u32 + 1)
+                        .or(Some(0));
                     syncing.set(true);
-                    selector.set_active_id(st.selected_saved_profile_id.as_deref());
+                    if selector.active() != active {
+                        selector.set_active(active);
+                    }
                     syncing.set(false);
                     st.pending_toast = Some((
                         "Save profile changes before selecting another profile, or restore the edited fields.".into(),
@@ -4677,6 +4712,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                         .find(|profile| profile.id == id)
                         .cloned()
                 });
+                st.saved_profile_charge_limit_value = st
+                    .saved_profile_draft
+                    .as_ref()
+                    .and_then(|profile| profile.settings.battery_charge_limit)
+                    .unwrap_or(80);
                 st.mark_render_dirty();
             }
         });
@@ -4696,6 +4736,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 &platform,
                 &charge_enabled,
                 &charge_limit,
+                None,
             );
         });
     }
@@ -4714,6 +4755,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 &platform,
                 &charge_enabled,
                 &charge_limit,
+                None,
             );
         });
     }
@@ -4724,7 +4766,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         let platform = saved_profile_platform.clone();
         let charge_enabled = saved_profile_charge_enabled.clone();
         let charge_limit = saved_profile_charge_limit.clone();
-        saved_profile_charge_enabled.connect_state_set(move |_, _| {
+        saved_profile_charge_enabled.connect_state_set(move |_, active| {
             sync_saved_profile_form(
                 &shared,
                 &syncing,
@@ -4732,6 +4774,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 &platform,
                 &charge_enabled,
                 &charge_limit,
+                Some(active),
             );
             glib::Propagation::Proceed
         });
@@ -4751,6 +4794,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 &platform,
                 &charge_enabled,
                 &charge_limit,
+                None,
             );
         });
     }
@@ -4768,11 +4812,16 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 &charge_limit,
                 false,
             );
+            let reset_creation_draft = shared
+                .lock()
+                .ok()
+                .is_some_and(|st| st.selected_saved_profile_id.is_none());
             queue_saved_profile_action(
                 &shared,
                 PendingSavedProfileAction::Create {
                     name: name.text().trim().to_string(),
                     settings,
+                    reset_creation_draft,
                 },
             );
         });
@@ -4796,6 +4845,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 PendingSavedProfileAction::Create {
                     name: name.text().trim().to_string(),
                     settings,
+                    reset_creation_draft: false,
                 },
             );
         });
@@ -6663,6 +6713,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             glib::ControlFlow::Continue
         });
     }
+    let mut rendered_saved_profiles = Vec::new();
+    let mut rendered_automation_profiles = [Vec::new(), Vec::new(), Vec::new()];
     glib::timeout_add_local(Duration::from_millis(250), move || {
         let (
             telemetry,
@@ -6714,6 +6766,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             display_action_in_progress,
             selected_saved_profile_id,
             saved_profile_draft,
+            saved_profile_charge_limit_value,
+            saved_profile_creation_draft,
             saved_profile_action_in_progress,
             show_window,
             pending_tray_navigation,
@@ -6779,6 +6833,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 st.display_action_in_progress,
                 st.selected_saved_profile_id.clone(),
                 st.saved_profile_draft.clone(),
+                st.saved_profile_charge_limit_value,
+                st.saved_profile_creation_draft.clone(),
                 st.saved_profile_action_in_progress,
                 show_window,
                 pending_tray_navigation,
@@ -6956,7 +7012,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 .unwrap_or(0) as f64,
         );
         automation_syncing.set(true);
-        for (selector, selected) in [
+        for (index, (selector, selected)) in [
             (
                 &automation_ac_profile,
                 settings.automation.ac_profile_id.as_deref(),
@@ -6969,13 +7025,32 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 &automation_recovery_profile,
                 settings.automation.battery_recovery_profile_id.as_deref(),
             ),
-        ] {
-            selector.remove_all();
-            selector.append(Some("none"), "Choose a preset…");
-            for profile in &settings.profiles {
-                selector.append(Some(&profile.id), &profile.name);
-            }
-            selector.set_active_id(selected.or(Some("none")));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut items = vec![(Some("none".into()), "Choose a preset…".into())];
+            items.extend(
+                settings
+                    .profiles
+                    .iter()
+                    .map(|profile| (Some(profile.id.clone()), profile.name.clone())),
+            );
+            let active = selected
+                .and_then(|id| {
+                    settings
+                        .profiles
+                        .iter()
+                        .position(|profile| profile.id == id)
+                })
+                .map(|index| Some(index as u32 + 1))
+                .unwrap_or(Some(0));
+            sync_combo_box_text_items(
+                selector,
+                &mut rendered_automation_profiles[index],
+                &items,
+                active,
+            );
         }
         automation_syncing.set(false);
         let last_transition = automation_status
@@ -7046,25 +7121,42 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             automation_status.last_result, automation_status.retry_status, component_results
         ));
         automation_resume.set_sensitive(automation_can_resume(&automation_status.state));
+        let mut profile_items = vec![(None, "New profile".into())];
+        profile_items.extend(
+            settings
+                .profiles
+                .iter()
+                .map(|profile| (Some(profile.id.clone()), profile.name.clone())),
+        );
+        let profile_active = selected_saved_profile_id
+            .as_ref()
+            .and_then(|id| {
+                settings
+                    .profiles
+                    .iter()
+                    .position(|profile| &profile.id == id)
+            })
+            .map(|index| Some(index as u32 + 1))
+            .unwrap_or(Some(0));
         saved_profile_syncing.set(true);
-        saved_profile_select.remove_all();
-        for profile in &settings.profiles {
-            saved_profile_select.append(Some(&profile.id), &profile.name);
-        }
-        saved_profile_select.set_active_id(selected_saved_profile_id.as_deref());
+        sync_combo_box_text_items(
+            &saved_profile_select,
+            &mut rendered_saved_profiles,
+            &profile_items,
+            profile_active,
+        );
+        sync_saved_profile_editor_widgets(
+            &saved_profile_syncing,
+            &saved_profile_name,
+            &saved_profile_platform,
+            &saved_profile_charge_enabled,
+            &saved_profile_charge_limit,
+            saved_profile_draft
+                .as_ref()
+                .map(|profile| (profile, saved_profile_charge_limit_value)),
+            &saved_profile_creation_draft,
+        );
         if let Some(draft) = saved_profile_draft.as_ref() {
-            saved_profile_name.set_text(&draft.name);
-            saved_profile_platform.set_active_id(Some(match draft.settings.platform_profile {
-                Some(PerformanceProfile::Silent) => "silent",
-                Some(PerformanceProfile::Balanced) => "balanced",
-                Some(PerformanceProfile::Turbo) => "turbo",
-                _ => "unchanged",
-            }));
-            saved_profile_charge_enabled.set_active(draft.settings.battery_charge_limit.is_some());
-            saved_profile_charge_limit.set_sensitive(draft.settings.battery_charge_limit.is_some());
-            if let Some(limit) = draft.settings.battery_charge_limit {
-                saved_profile_charge_limit.set_value(limit as f64);
-            }
             let mut details = Vec::new();
             for (role, control) in &draft.settings.fan_controls {
                 let label = match role {
@@ -7130,10 +7222,6 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             };
             saved_profile_summary.set_text(&profile_summary);
         } else {
-            saved_profile_name.set_text("");
-            saved_profile_platform.set_active_id(Some("unchanged"));
-            saved_profile_charge_enabled.set_active(false);
-            saved_profile_charge_limit.set_sensitive(false);
             saved_profile_summary.set_text(
                 "No profile selected. Create a preset with a name; nothing is applied to hardware.",
             );
@@ -9731,6 +9819,9 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                                 st.pending_config_save = None;
                                 st.selected_saved_profile_id = None;
                                 st.saved_profile_draft = None;
+                                st.saved_profile_charge_limit_value = 80;
+                                st.saved_profile_creation_draft =
+                                    SavedProfileCreationDraft::default();
                                 st.pending_toast =
                                     Some(("Settings reset to defaults.".to_string(), false));
                                 st.mark_render_dirty();
@@ -9831,6 +9922,13 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                     .ok()
                     .and_then(|mut st| st.pending_saved_profile_action.take());
                 if let Some(action) = pending_saved_profile_action {
+                    let reset_creation_draft = matches!(
+                        &action,
+                        PendingSavedProfileAction::Create {
+                            reset_creation_draft: true,
+                            ..
+                        }
+                    );
                     let result = submit_saved_profile_action(action).await;
                     if let Ok(mut st) = shared.lock() {
                         st.saved_profile_action_in_progress = false;
@@ -9848,7 +9946,15 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                                     st.settings.profiles.push(profile.clone());
                                 }
                                 st.selected_saved_profile_id = Some(profile.id.clone());
+                                st.saved_profile_charge_limit_value = profile
+                                    .settings
+                                    .battery_charge_limit
+                                    .unwrap_or(80);
                                 st.saved_profile_draft = Some(profile);
+                                if reset_creation_draft {
+                                    st.saved_profile_creation_draft =
+                                        SavedProfileCreationDraft::default();
+                                }
                                 st.pending_toast = Some(("Saved profile updated. Hardware was not changed.".into(), false));
                                 let profiles = st.settings.profiles.clone();
                                 if let Some(pending) = st.pending_config_save.as_mut() {
@@ -9862,6 +9968,11 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                                 }
                                 st.selected_saved_profile_id = st.settings.profiles.first().map(|profile| profile.id.clone());
                                 st.saved_profile_draft = st.settings.profiles.first().cloned();
+                                st.saved_profile_charge_limit_value = st
+                                    .saved_profile_draft
+                                    .as_ref()
+                                    .and_then(|profile| profile.settings.battery_charge_limit)
+                                    .unwrap_or(80);
                                 st.pending_toast = Some(("Saved profile deleted. Hardware was not changed.".into(), false));
                                 let profiles = st.settings.profiles.clone();
                                 if let Some(pending) = st.pending_config_save.as_mut() {
@@ -10522,7 +10633,7 @@ async fn submit_saved_profile_action(
         .await
         .map_err(|error| format!("failed to connect to daemon proxy: {error}"))?;
     match action {
-        PendingSavedProfileAction::Create { name, settings } => {
+        PendingSavedProfileAction::Create { name, settings, .. } => {
             let settings_toml = profile_settings_to_toml(&settings)?;
             let id = proxy
                 .create_profile(&name, &settings_toml)
@@ -11511,6 +11622,7 @@ fn sync_saved_profile_form(
     platform: &gtk::ComboBoxText,
     charge_enabled: &gtk::Switch,
     charge_limit: &gtk::SpinButton,
+    requested_charge_enabled: Option<bool>,
 ) {
     if syncing.get() {
         return;
@@ -11521,18 +11633,112 @@ fn sync_saved_profile_form(
         Some("turbo") => Some(PerformanceProfile::Turbo),
         _ => None,
     };
-    let battery_charge_limit = charge_enabled
-        .is_active()
-        .then(|| charge_limit.value().round().clamp(40.0, 100.0) as u8);
+    let charge_enabled = requested_charge_enabled.unwrap_or_else(|| charge_enabled.is_active());
+    let charge_limit_value = charge_limit.value().round().clamp(40.0, 100.0) as u8;
+    let battery_charge_limit = charge_enabled.then_some(charge_limit_value);
+    let name = name.text().to_string();
     if let Ok(mut st) = shared.lock() {
+        let saved_charge_limit_value = st.saved_profile_charge_limit_value;
         if let Some(draft) = st.saved_profile_draft.as_mut() {
-            draft.name = name.text().to_string();
+            let changed = draft.name != name
+                || draft.settings.platform_profile != platform_profile
+                || draft.settings.battery_charge_limit != battery_charge_limit
+                || saved_charge_limit_value != charge_limit_value;
+            draft.name = name.clone();
             draft.settings.platform_profile = platform_profile;
             draft.settings.battery_charge_limit = battery_charge_limit;
-            st.mark_render_dirty();
+            st.saved_profile_charge_limit_value = charge_limit_value;
+            if changed {
+                st.mark_render_dirty();
+            }
+        } else if st.selected_saved_profile_id.is_none() {
+            let draft = &mut st.saved_profile_creation_draft;
+            let changed = draft.name != name
+                || draft.settings.platform_profile != platform_profile
+                || draft.settings.battery_charge_limit != battery_charge_limit
+                || draft.charge_limit_value != charge_limit_value;
+            draft.name = name;
+            draft.settings.platform_profile = platform_profile;
+            draft.settings.battery_charge_limit = battery_charge_limit;
+            draft.charge_limit_value = charge_limit_value;
+            if changed {
+                st.mark_render_dirty();
+            }
         }
     }
-    charge_limit.set_sensitive(charge_enabled.is_active());
+    charge_limit.set_sensitive(charge_enabled);
+}
+
+fn sync_saved_profile_editor_widgets(
+    syncing: &std::cell::Cell<bool>,
+    name: &gtk::Entry,
+    platform: &gtk::ComboBoxText,
+    charge_enabled: &gtk::Switch,
+    charge_limit: &gtk::SpinButton,
+    existing: Option<(&NamedProfile, u8)>,
+    creation: &SavedProfileCreationDraft,
+) {
+    let (target_name, target_platform, target_limit, target_value) =
+        if let Some((profile, value)) = existing {
+            (
+                profile.name.as_str(),
+                match profile.settings.platform_profile {
+                    Some(PerformanceProfile::Silent) => "silent",
+                    Some(PerformanceProfile::Balanced) => "balanced",
+                    Some(PerformanceProfile::Turbo) => "turbo",
+                    _ => "unchanged",
+                },
+                profile.settings.battery_charge_limit,
+                value,
+            )
+        } else {
+            (
+                creation.name.as_str(),
+                match creation.settings.platform_profile {
+                    Some(PerformanceProfile::Silent) => "silent",
+                    Some(PerformanceProfile::Balanced) => "balanced",
+                    Some(PerformanceProfile::Turbo) => "turbo",
+                    _ => "unchanged",
+                },
+                creation.settings.battery_charge_limit,
+                creation.charge_limit_value,
+            )
+        };
+    syncing.set(true);
+    if name.text().as_str() != target_name {
+        name.set_text(target_name);
+    }
+    if platform.active_id().as_deref() != Some(target_platform) {
+        platform.set_active_id(Some(target_platform));
+    }
+    if charge_enabled.is_active() != target_limit.is_some() {
+        charge_enabled.set_active(target_limit.is_some());
+    }
+    if charge_limit.value().round() as u8 != target_value {
+        charge_limit.set_value(target_value as f64);
+    }
+    if charge_limit.is_sensitive() != target_limit.is_some() {
+        charge_limit.set_sensitive(target_limit.is_some());
+    }
+    syncing.set(false);
+}
+
+fn sync_combo_box_text_items(
+    combo: &gtk::ComboBoxText,
+    rendered: &mut Vec<(Option<String>, String)>,
+    items: &[(Option<String>, String)],
+    active: Option<u32>,
+) {
+    if rendered != items {
+        combo.remove_all();
+        for (id, label) in items {
+            combo.append(id.as_deref(), label);
+        }
+        *rendered = items.to_vec();
+    }
+    if combo.active() != active {
+        combo.set_active(active);
+    }
 }
 
 fn saved_profile_form_settings(
@@ -17074,6 +17280,93 @@ mod tests {
             copy_diagnostics.label().as_deref(),
             Some("Copy fan diagnostics")
         );
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run explicitly under Xvfb or an active desktop session"]
+    fn saved_profile_editor_retains_new_draft_across_refresh_and_navigation() {
+        adw::init().expect("GTK display available");
+
+        let shared = Arc::new(Mutex::new(SharedUiState::default()));
+        let syncing = Rc::new(std::cell::Cell::new(false));
+        let stack = gtk::Stack::new();
+        let editor = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let name = gtk::Entry::new();
+        let platform = gtk::ComboBoxText::new();
+        platform.append(Some("unchanged"), "Unchanged");
+        platform.append(Some("balanced"), "Balanced");
+        let charge_enabled = gtk::Switch::new();
+        let charge_limit = gtk::SpinButton::with_range(40.0, 100.0, 1.0);
+        charge_limit.set_value(80.0);
+        editor.append(&name);
+        editor.append(&platform);
+        editor.append(&charge_enabled);
+        editor.append(&charge_limit);
+        stack.add_named(&editor, Some("settings"));
+        stack.add_named(&gtk::Label::new(Some("Other page")), Some("other"));
+        let window = gtk::Window::new();
+        window.set_child(Some(&stack));
+        window.present();
+        while glib::MainContext::default().iteration(false) {}
+
+        let revision = shared.lock().unwrap().render_revision;
+        name.set_text("Quiet study 📚");
+        platform.set_active_id(Some("balanced"));
+        charge_limit.set_value(87.0);
+        sync_saved_profile_form(
+            &shared,
+            &syncing,
+            &name,
+            &platform,
+            &charge_enabled,
+            &charge_limit,
+            Some(true),
+        );
+        charge_enabled.set_active(true);
+        let creation = {
+            let state = shared.lock().unwrap();
+            state.saved_profile_creation_draft.clone()
+        };
+        for _ in 0..3 {
+            sync_saved_profile_editor_widgets(
+                &syncing,
+                &name,
+                &platform,
+                &charge_enabled,
+                &charge_limit,
+                None,
+                &creation,
+            );
+        }
+        name.grab_focus();
+        name.select_region(3, 8);
+        while glib::MainContext::default().iteration(false) {}
+        let selection = name.selection_bounds();
+        let position = name.position();
+        stack.set_visible_child_name("other");
+        stack.set_visible_child_name("settings");
+        sync_saved_profile_editor_widgets(
+            &syncing,
+            &name,
+            &platform,
+            &charge_enabled,
+            &charge_limit,
+            None,
+            &creation,
+        );
+        while glib::MainContext::default().iteration(false) {}
+
+        assert!(
+            shared.lock().unwrap().render_revision > revision,
+            "new-profile edits must reach shared state when no saved profile is selected"
+        );
+        assert_eq!(name.text(), "Quiet study 📚");
+        assert_eq!(platform.active_id().as_deref(), Some("balanced"));
+        assert!(charge_enabled.is_active());
+        assert_eq!(charge_limit.value(), 87.0);
+        assert_eq!(name.position(), position);
+        assert_eq!(name.selection_bounds(), selection);
+        drop(window);
     }
 
     #[test]
