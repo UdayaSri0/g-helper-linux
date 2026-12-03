@@ -151,7 +151,6 @@ mod tests {
     use adw::prelude::*;
     use gtk::glib;
     use gtk4 as gtk;
-    use std::cell::Cell;
     use std::sync::{Arc, Mutex};
 
     const EXPECTED: [(&str, &str, Option<&str>); 13] = [
@@ -188,7 +187,14 @@ mod tests {
     fn installed_shortcuts_dispatch_and_preserve_editor_keys() {
         adw::init().expect("GTK display available");
         let shared = Arc::new(Mutex::new(SharedUiState::default()));
-        let window = adw::ApplicationWindow::builder().build();
+        shared.lock().unwrap().settings.ui.close_behavior = rog_core::CloseBehavior::MinimizeToTray;
+        let app = adw::Application::new(
+            Some("io.github.roghelper.ShortcutsTest"),
+            gtk::gio::ApplicationFlags::NON_UNIQUE,
+        );
+        app.register(None::<&gtk::gio::Cancellable>)
+            .expect("register shortcut test application");
+        let window = adw::ApplicationWindow::builder().application(&app).build();
         let curve = CurvePreview::new();
         let entry = gtk::Entry::new();
         let text_view = gtk::TextView::new();
@@ -316,17 +322,24 @@ mod tests {
         help_button.emit_clicked();
         help_window().destroy();
 
-        let close_requested = std::rc::Rc::new(Cell::new(false));
-        let seen = close_requested.clone();
-        window.connect_close_request(move |_| {
-            seen.set(true);
-            glib::Propagation::Stop
+        let close_shared = shared.clone();
+        let close_app = app.clone();
+        window.connect_close_request(move |window| {
+            crate::handle_window_close(window, &close_shared, &close_app)
         });
         assert!(activate(10));
-        assert!(close_requested.replace(false));
+        assert!(
+            window.is_visible(),
+            "Ctrl+W must keep the window visible without a usable tray"
+        );
+        assert!(shared.lock().unwrap().pending_toast.is_some());
         assert!(!shared.lock().unwrap().quit);
         assert!(activate(11));
-        assert!(!close_requested.get());
+        assert!(shared.lock().unwrap().quit);
+        assert!(
+            window.is_visible(),
+            "Ctrl+Q quits explicitly without routing through close-to-tray"
+        );
 
         let mut state = shared.lock().unwrap();
         assert!(state.quit);

@@ -17,6 +17,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zbus.workspace = true
+futures-util.workspace = true
 
 # UI stack
 gtk4 = "0.11.0-alpha.3"
