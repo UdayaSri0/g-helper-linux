@@ -1649,6 +1649,7 @@ name = "rog-ui"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "glib-build-tools",
  "gtk4",
  "ksni",

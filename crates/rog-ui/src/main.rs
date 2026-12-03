@@ -41,11 +41,13 @@ mod shell;
 mod shortcuts;
 mod storage_ui;
 mod theme;
+mod tray_lifecycle;
 mod widgets;
 
 use fan_widgets::{move_curve_point, CurvePreview, FanRotor, GaugeAccent, RotorStatus, TempGauge};
 use shell::NavigationItem;
 use storage_ui::{StoragePage, StorageSnapshot};
+use tray_lifecycle::{TrayAvailability, TrayWindowLifecycle, WindowEffect};
 use widgets::{
     page_container, page_header, page_header_group, HistoryGraph, MetricCard, Sparkline,
 };
@@ -59,6 +61,8 @@ const APP_AUTHORS_FALLBACK: &str = "rog-helper contributors";
 const APP_REPOSITORY_FALLBACK_URL: &str = "https://github.com/UdayaSri0/g-helper-linux";
 const AUTOSTART_DESKTOP_FILE_NAME: &str = "rog-helper.desktop";
 const START_MINIMIZED_ARG: &str = "--minimized-to-tray";
+const TRAY_UNAVAILABLE_MESSAGE: &str =
+    "System tray unavailable. The main window will remain visible.";
 const ICON_RESOURCE_PATH: &str = "/io/github/roghelper/icons";
 const ICON_DASHBOARD: &str = "rog-dashboard-symbolic";
 const ICON_CPU: &str = "rog-cpu-symbolic";
@@ -305,16 +309,115 @@ fn queue_tray_navigation_request(state: &mut SharedUiState, page_id: &str) -> bo
     };
     state.pending_tray_navigation = Some(TrayNavigationRequest::Page(page));
     state.show_window = true;
+    state.tray_window.window_shown();
     true
 }
 
 fn queue_tray_about_request(state: &mut SharedUiState) {
     state.pending_tray_navigation = Some(TrayNavigationRequest::About);
     state.show_window = true;
+    state.tray_window.window_shown();
 }
 
 fn take_tray_navigation_request(state: &mut SharedUiState) -> Option<TrayNavigationRequest> {
     state.pending_tray_navigation.take()
+}
+
+fn apply_tray_availability(shared: &Arc<Mutex<SharedUiState>>, availability: TrayAvailability) {
+    if let Ok(mut st) = shared.lock() {
+        let start_minimized_pending = st.tray_window.start_minimized_pending();
+        match st.tray_window.set_availability(availability) {
+            WindowEffect::Hide => st.hide_window = true,
+            WindowEffect::Restore => {
+                st.show_window = true;
+                st.pending_toast = Some((TRAY_UNAVAILABLE_MESSAGE.into(), true));
+            }
+            WindowEffect::None | WindowEffect::Quit => {}
+        }
+        if start_minimized_pending
+            && matches!(
+                availability,
+                TrayAvailability::WatcherUnavailable
+                    | TrayAvailability::HostUnavailable
+                    | TrayAvailability::HostDisconnected
+                    | TrayAvailability::RegistrationFailed
+            )
+            && st.pending_toast.is_none()
+        {
+            st.pending_toast = Some((TRAY_UNAVAILABLE_MESSAGE.into(), true));
+        }
+        if availability.is_usable()
+            && st
+                .pending_toast
+                .as_ref()
+                .is_some_and(|(message, _)| message == TRAY_UNAVAILABLE_MESSAGE)
+        {
+            st.pending_toast = None;
+        }
+        st.mark_render_dirty();
+    }
+}
+
+fn mark_window_interacted(shared: &Arc<Mutex<SharedUiState>>) {
+    if let Ok(mut st) = shared.lock() {
+        st.tray_window.user_interacted();
+    }
+}
+
+fn apply_window_effect(window: &impl IsA<gtk::Window>, effect: WindowEffect) {
+    let window: &gtk::Window = window.upcast_ref();
+    match effect {
+        WindowEffect::Hide => window.hide(),
+        WindowEffect::Restore => window.present(),
+        WindowEffect::None | WindowEffect::Quit => {}
+    }
+}
+
+fn handle_window_close(
+    window: &adw::ApplicationWindow,
+    shared: &Arc<Mutex<SharedUiState>>,
+    app: &adw::Application,
+) -> glib::Propagation {
+    let close_effect = shared
+        .lock()
+        .map(|mut st| {
+            let behavior = st.settings.ui.close_behavior;
+            let effect = st.tray_window.close(behavior);
+            if effect == WindowEffect::Hide {
+                st.hide_window = false;
+            }
+            effect
+        })
+        .unwrap_or(WindowEffect::Quit);
+
+    match close_effect {
+        WindowEffect::Hide => {
+            apply_window_effect(window, WindowEffect::Hide);
+            if let Ok(mut st) = shared.lock() {
+                if !st.settings.ui.close_to_tray_hint_shown {
+                    st.settings.ui.close_to_tray_hint_shown = true;
+                    st.pending_toast = Some((
+                        "rog-helper is still running in the tray.".to_string(),
+                        false,
+                    ));
+                    st.pending_config_save = Some(st.settings.clone());
+                }
+            }
+        }
+        WindowEffect::None => {
+            if let Ok(mut st) = shared.lock() {
+                st.pending_toast = Some((TRAY_UNAVAILABLE_MESSAGE.into(), true));
+            }
+        }
+        WindowEffect::Quit => {
+            if let Ok(mut st) = shared.lock() {
+                st.quit = true;
+            }
+            app.quit();
+        }
+        WindowEffect::Restore => unreachable!("close policy does not request restoration"),
+    }
+    glib::Propagation::Stop
 }
 
 #[derive(Debug)]
@@ -391,8 +494,9 @@ struct SharedUiState {
     saved_profile_creation_draft: SavedProfileCreationDraft,
     pending_saved_profile_action: Option<PendingSavedProfileAction>,
     saved_profile_action_in_progress: bool,
-    tray_available: Option<bool>,
+    tray_window: TrayWindowLifecycle,
     show_window: bool,
+    hide_window: bool,
     pending_tray_navigation: Option<TrayNavigationRequest>,
     quit: bool,
 }
@@ -480,8 +584,9 @@ impl Default for SharedUiState {
             saved_profile_creation_draft: SavedProfileCreationDraft::default(),
             pending_saved_profile_action: None,
             saved_profile_action_in_progress: false,
-            tray_available: None,
+            tray_window: TrayWindowLifecycle::new(false),
             show_window: false,
+            hide_window: false,
             pending_tray_navigation: None,
             quit: false,
         }
@@ -1126,7 +1231,24 @@ impl Tray for RogTray {
     fn activate(&mut self, _x: i32, _y: i32) {
         if let Ok(mut st) = self.shared.lock() {
             st.show_window = true;
+            st.tray_window.window_shown();
         }
+    }
+
+    fn watcher_online(&self) {
+        apply_tray_availability(&self.shared, TrayAvailability::RegistrationPending);
+    }
+
+    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        apply_tray_availability(
+            &self.shared,
+            match reason {
+                ksni::OfflineReason::No => TrayAvailability::WatcherUnavailable,
+                ksni::OfflineReason::Error(_) => TrayAvailability::RegistrationFailed,
+                _ => TrayAvailability::RegistrationFailed,
+            },
+        );
+        true
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -1822,6 +1944,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     if let Ok(mut st) = shared.lock() {
         st.update_state = initial_update_state(&app_metadata);
         st.settings = app_settings.clone();
+        st.tray_window = TrayWindowLifecycle::new(start_hidden);
         st.selected_saved_profile_id = app_settings
             .profiles
             .first()
@@ -6597,6 +6720,21 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     win.set_content(Some(&toast_overlay));
     shortcuts::install(&win, &shared);
 
+    let click_shared = shared.clone();
+    let interaction_click = gtk::GestureClick::new();
+    interaction_click.connect_pressed(move |_, _, _, _| {
+        mark_window_interacted(&click_shared);
+    });
+    win.add_controller(interaction_click);
+    let key_shared = shared.clone();
+    let interaction_key = gtk::EventControllerKey::new();
+    interaction_key.set_propagation_phase(gtk::PropagationPhase::Capture);
+    interaction_key.connect_key_pressed(move |_, _, _, _| {
+        mark_window_interacted(&key_shared);
+        glib::Propagation::Proceed
+    });
+    win.add_controller(interaction_key);
+
     {
         let stack = stack.clone();
         win.connect_maximized_notify(move |window| {
@@ -6618,39 +6756,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         let app_clone = app.clone();
         win.connect_close_request(move |window| {
             let _keepalive = &app_keepalive;
-            let (close_behavior, tray_available) = shared
-                .lock()
-                .map(|st| (st.settings.ui.close_behavior, st.tray_available))
-                .unwrap_or((CloseBehavior::ExitApplication, Some(false)));
-
-            if close_behavior == CloseBehavior::MinimizeToTray && tray_available != Some(false) {
-                window.hide();
-                if let Ok(mut st) = shared.lock() {
-                    if !st.settings.ui.close_to_tray_hint_shown {
-                        st.settings.ui.close_to_tray_hint_shown = true;
-                        st.pending_toast = Some((
-                            "rog-helper is still running in the tray.".to_string(),
-                            false,
-                        ));
-                        st.pending_config_save = Some(st.settings.clone());
-                    }
-                }
-            } else if let Ok(mut st) = shared.lock() {
-                st.quit = true;
-                app_clone.quit();
-            } else {
-                app_clone.quit();
-            }
-
-            glib::Propagation::Stop
+            handle_window_close(window, &shared, &app_clone)
         });
     }
 
-    if start_hidden {
-        win.hide();
-    } else {
-        win.present();
-    }
+    win.present();
 
     {
         let stack = stack.clone();
@@ -6715,6 +6825,33 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     }
     let mut rendered_saved_profiles = Vec::new();
     let mut rendered_automation_profiles = [Vec::new(), Vec::new(), Vec::new()];
+    {
+        let shared = shared.clone();
+        let row = close_behavior_row.clone();
+        let previous = std::rc::Rc::new(std::cell::Cell::new(None::<TrayAvailability>));
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            let availability = shared
+                .lock()
+                .map(|state| state.tray_window.availability())
+                .unwrap_or(TrayAvailability::Unknown);
+            if previous.get() != Some(availability) {
+                row.set_subtitle(match availability {
+                    TrayAvailability::Unknown | TrayAvailability::RegistrationPending => {
+                        "Checking system tray availability."
+                    }
+                    TrayAvailability::Registered => "Choose what the window close button does.",
+                    TrayAvailability::WatcherUnavailable
+                    | TrayAvailability::HostUnavailable
+                    | TrayAvailability::HostDisconnected
+                    | TrayAvailability::RegistrationFailed => {
+                        "System tray unavailable. The main window will remain visible."
+                    }
+                });
+                previous.set(Some(availability));
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     glib::timeout_add_local(Duration::from_millis(250), move || {
         let (
             telemetry,
@@ -6770,6 +6907,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             saved_profile_creation_draft,
             saved_profile_action_in_progress,
             show_window,
+            hide_window,
             pending_tray_navigation,
             pending_toast,
             quit,
@@ -6781,6 +6919,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             };
             let show_window = st.show_window;
             st.show_window = false;
+            if show_window {
+                st.tray_window.window_shown();
+            }
+            let hide_window = st.hide_window;
+            st.hide_window = false;
             let pending_tray_navigation = take_tray_navigation_request(&mut st);
             let pending_toast = st.pending_toast.take();
             (
@@ -6837,6 +6980,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 st.saved_profile_creation_draft.clone(),
                 st.saved_profile_action_in_progress,
                 show_window,
+                hide_window,
                 pending_tray_navigation,
                 pending_toast,
                 st.quit,
@@ -6852,7 +6996,9 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             stack_clone.set_visible_child_name(page_id);
         }
         if show_window {
-            win_clone.present();
+            apply_window_effect(&win_clone, WindowEffect::Restore);
+        } else if hide_window {
+            apply_window_effect(&win_clone, WindowEffect::Hide);
         }
         if let Some((msg, is_error)) = pending_toast {
             let toast = adw::Toast::new(&msg);
@@ -9758,25 +9904,30 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                 summary: "rog-helper".to_string(),
             };
 
-            // If SNI is missing (common on GNOME without an extension), continue without a tray.
             let tray_handle = match tray.assume_sni_available(true).spawn().await {
-                Ok(h) => Some(h),
+                Ok(handle) => {
+                    apply_tray_availability(&shared, TrayAvailability::RegistrationPending);
+                    Some(handle)
+                }
                 Err(e) => {
                     warn!("tray unavailable: {e}");
+                    apply_tray_availability(&shared, TrayAvailability::RegistrationFailed);
                     None
                 }
             };
-            if let Ok(mut st) = shared.lock() {
-                st.tray_available = Some(tray_handle.is_some());
-                if tray_handle.is_none()
-                    && st.settings.ui.close_behavior == CloseBehavior::MinimizeToTray
+            let publish_shared = shared.clone();
+            let item_name_prefix = format!("org.kde.StatusNotifierItem-{}-", std::process::id());
+            tokio::spawn(async move {
+                let failed_shared = publish_shared.clone();
+                if let Err(error) = tray_lifecycle::monitor(item_name_prefix, move |availability| {
+                    apply_tray_availability(&publish_shared, availability);
+                })
+                .await
                 {
-                    st.show_window = true;
-                    st.pending_toast =
-                        Some(("Tray is unavailable; keeping the main window open.".to_string(), true));
+                    warn!("failed to monitor StatusNotifierWatcher: {error}");
+                    apply_tray_availability(&failed_shared, TrayAvailability::RegistrationFailed);
                 }
-                st.mark_render_dirty();
-            }
+            });
 
             match fetch_configuration().await {
                 Ok(config) => {

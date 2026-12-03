@@ -32,6 +32,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential pkg-config \
             libgtk-4-dev libadwaita-1-dev appstream desktop-file-utils dpkg-dev \
             python3-pil curl dbus-daemon libglib2.0-bin xvfb xauth polkitd pkexec
+      - name: Verify StatusNotifier watcher lifecycle and window safety
+        run: cargo test -p rog-ui --locked tray_lifecycle::tests
+      - name: Verify ksni registration and activation on a private bus
+        run: dbus-run-session -- cargo test -p rog-ui --locked tray_lifecycle::tests::ksni_registers_the_production_item_and_activation_requests_window_restore -- --ignored --exact
+      - name: Verify GTK fallback and hidden-window recovery
+        run: dbus-run-session -- xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked tray_lifecycle::tests::gtk_window_fallback_and_hidden_window_recovery -- --ignored
       - name: Verify storage GTK selection callbacks
         run: xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked storage_ui::tests::production_namespace_buttons_invalidate_and_retire_cross_namespace_previews -- --ignored
       - name: Verify fan controls GTK row hierarchy
@@ -39,7 +45,7 @@ jobs:
       - name: Verify saved-profile draft survives GTK refresh
         run: xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked saved_profile_editor_retains_new_draft_across_refresh_and_navigation -- --ignored
       - name: Verify application keyboard shortcuts
-        run: xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked shortcuts::tests::installed_shortcuts_dispatch_and_preserve_editor_keys -- --ignored
+        run: dbus-run-session -- xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked shortcuts::tests::installed_shortcuts_dispatch_and_preserve_editor_keys -- --ignored
       - name: Build exact checkout and record DEB provenance
         run: |
           cat /etc/os-release
