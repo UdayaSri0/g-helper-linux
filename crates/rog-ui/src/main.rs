@@ -8692,6 +8692,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             &live_cpu_power_card,
             cpu.as_ref(),
             daemon_error.is_none(),
+            now_ms(),
             cpu_caps.has_package_power,
         );
 
@@ -15024,9 +15025,14 @@ fn render_cpu_package_power_cards(
     dashboard: &MetricCard,
     cpu: Option<&CpuTelemetry>,
     daemon_connected: bool,
+    sample_now_ms: u64,
     supported: bool,
 ) {
     let watts = cpu
+        .filter(|cpu| {
+            cpu.timestamp_ms > 0
+                && sample_now_ms.saturating_sub(cpu.timestamp_ms) <= FAN_SAMPLE_MAX_AGE_MS
+        })
         .and_then(cpu_package_power_w)
         .filter(|_| daemon_connected);
     if let Some(watts) = watts {
@@ -19929,9 +19935,17 @@ mod tests {
         let assert_state = |name: &str,
                             cpu: Option<&CpuTelemetry>,
                             connected: bool,
+                            sample_now_ms: u64,
                             dashboard: (&str, Option<&str>, &str),
                             cpu_page: (&str, Option<&str>, &str)| {
-            render_cpu_package_power_cards(&cpu_power, &dashboard_power, cpu, connected, true);
+            render_cpu_package_power_cards(
+                &cpu_power,
+                &dashboard_power,
+                cpu,
+                connected,
+                sample_now_ms,
+                true,
+            );
             while glib::MainContext::default().iteration(false) {}
             assert_eq!(
                 (
@@ -19970,12 +19984,14 @@ mod tests {
             );
         };
 
-        let mut sample = CpuTelemetry::empty_now(1);
+        let sample_now_ms = 10_000;
+        let mut sample = CpuTelemetry::empty_now(sample_now_ms);
         sample.package_power_w = Some(25.5);
         assert_state(
             "positive",
             Some(&sample),
             true,
+            sample_now_ms,
             ("25.5", Some("W"), "Reporting"),
             ("25.5", Some("W"), "Reporting"),
         );
@@ -19984,6 +20000,7 @@ mod tests {
             "genuine-zero",
             Some(&sample),
             true,
+            sample_now_ms,
             ("0.0", Some("W"), "Reporting"),
             ("0.0", Some("W"), "Reporting"),
         );
@@ -19991,6 +20008,7 @@ mod tests {
             "missing",
             None,
             true,
+            sample_now_ms,
             ("—", None, "Unavailable"),
             ("--", None, "Unavailable"),
         );
@@ -19999,14 +20017,26 @@ mod tests {
             "invalid-non-finite",
             Some(&sample),
             true,
+            sample_now_ms,
             ("—", None, "Unavailable"),
             ("--", None, "Unavailable"),
         );
         sample.package_power_w = Some(48.0);
+        sample.timestamp_ms = sample_now_ms - FAN_SAMPLE_MAX_AGE_MS - 1;
         assert_state(
-            "stale-disconnected",
+            "stale-connected",
+            Some(&sample),
+            true,
+            sample_now_ms,
+            ("—", None, "Unavailable"),
+            ("--", None, "Unavailable"),
+        );
+        sample.timestamp_ms = sample_now_ms;
+        assert_state(
+            "disconnected-cached",
             Some(&sample),
             false,
+            sample_now_ms,
             ("—", None, "Unavailable"),
             ("--", None, "Unavailable"),
         );
@@ -20015,6 +20045,7 @@ mod tests {
             "recovery",
             Some(&sample),
             true,
+            sample_now_ms,
             ("7.3", Some("W"), "Reporting"),
             ("7.3", Some("W"), "Reporting"),
         );
