@@ -8687,6 +8687,15 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             live_memory_card.set_unit(None);
         }
 
+        render_cpu_package_power_cards(
+            &cpu_card_power,
+            &live_cpu_power_card,
+            cpu.as_ref(),
+            daemon_error.is_none(),
+            now_ms(),
+            cpu_caps.has_package_power,
+        );
+
         // CPU page + cards.
         if let Some(cpu_data) = cpu.as_ref() {
             if let Some(v) = cpu_data.temp_c {
@@ -8706,28 +8715,6 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 cpu_card_usage.set_unit(None);
                 live_cpu_usage_card.set_value("—");
                 live_cpu_usage_card.set_unit(None);
-            }
-            if let Some(v) = cpu_data.package_power_w {
-                cpu_card_power.widget().set_visible(true);
-                cpu_card_power.set_value(format!("{v:.1}"));
-                cpu_card_power.set_unit(Some("W"));
-            } else {
-                cpu_card_power
-                    .widget()
-                    .set_visible(cpu_caps.has_package_power);
-                cpu_card_power.set_value("--");
-                cpu_card_power.set_unit(None);
-            }
-            if let Some(value) =
-                dashboard_fresh_sample(cpu_package_power_w(cpu_data), daemon_error.is_none())
-            {
-                live_cpu_power_card.set_value(format!("{value:.1}"));
-                live_cpu_power_card.set_unit(Some("W"));
-                live_cpu_power_card.set_status_chip(Some("Reporting"));
-            } else {
-                live_cpu_power_card.set_value("—");
-                live_cpu_power_card.set_unit(None);
-                live_cpu_power_card.set_status_chip(Some("Unavailable"));
             }
             if let Some(v) = cpu_data.avg_freq_mhz {
                 cpu_card_clock.set_value(format!("{:.2}", v / 1000.0));
@@ -9051,14 +9038,10 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         } else {
             cpu_card_temp.set_value("--");
             cpu_card_usage.set_value("--");
-            cpu_card_power.set_value("--");
             cpu_card_clock.set_value("--");
             cpu_card.set_status_chip(Some("Telemetry unavailable"));
             live_cpu_usage_card.set_value("—");
             live_cpu_usage_card.set_unit(None);
-            live_cpu_power_card.set_value("—");
-            live_cpu_power_card.set_unit(None);
-            live_cpu_power_card.set_status_chip(Some("Unavailable"));
             cpu_temp_gauge.set_speed_metrics("Avg Clock", None, None, None);
             cpu_read_only_banner.set_revealed(false);
             cpu_per_core_buffer.set_text("Logical CPU / thread telemetry unavailable.");
@@ -15037,6 +15020,40 @@ fn cpu_package_power_w(cpu: &CpuTelemetry) -> Option<f32> {
         .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
+fn render_cpu_package_power_cards(
+    cpu_page: &MetricCard,
+    dashboard: &MetricCard,
+    cpu: Option<&CpuTelemetry>,
+    daemon_connected: bool,
+    sample_now_ms: u64,
+    supported: bool,
+) {
+    let watts = cpu
+        .filter(|cpu| {
+            cpu.timestamp_ms > 0
+                && sample_now_ms.saturating_sub(cpu.timestamp_ms) <= FAN_SAMPLE_MAX_AGE_MS
+        })
+        .and_then(cpu_package_power_w)
+        .filter(|_| daemon_connected);
+    if let Some(watts) = watts {
+        cpu_page.widget().set_visible(true);
+        cpu_page.set_value(format!("{watts:.1}"));
+        cpu_page.set_unit(Some("W"));
+        cpu_page.set_status_chip(Some("Reporting"));
+        dashboard.set_value(format!("{watts:.1}"));
+        dashboard.set_unit(Some("W"));
+        dashboard.set_status_chip(Some("Reporting"));
+    } else {
+        cpu_page.widget().set_visible(supported);
+        cpu_page.set_value("--");
+        cpu_page.set_unit(None);
+        cpu_page.set_status_chip(Some("Unavailable"));
+        dashboard.set_value("—");
+        dashboard.set_unit(None);
+        dashboard.set_status_chip(Some("Unavailable"));
+    }
+}
+
 fn gpu_dashboard_summary(
     telemetry: &TelemetrySnapshot,
     mode: Option<&str>,
@@ -19892,6 +19909,149 @@ mod tests {
             cpu.package_power_w = Some(value);
             assert_eq!(cpu_package_power_w(&cpu), None);
         }
+    }
+
+    #[test]
+    #[ignore = "requires an active GTK display; run explicitly under native acceptance or Xvfb"]
+    fn cpu_package_power_gtk_cards_render_fresh_states_and_recover() {
+        adw::init().expect("GTK display available");
+
+        let dashboard_page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        dashboard_page.append(&gtk::Label::new(Some("Dashboard")));
+        let dashboard_power = MetricCard::new("CPU Package Power");
+        dashboard_page.append(dashboard_power.widget());
+        let cpu_page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        cpu_page.append(&gtk::Label::new(Some("CPU")));
+        let cpu_power = MetricCard::new("CPU Package Power");
+        cpu_page.append(cpu_power.widget());
+        let pages = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        pages.append(&dashboard_page);
+        pages.append(&cpu_page);
+        let window = gtk::Window::new();
+        window.set_title(Some("CPU power acceptance"));
+        window.set_child(Some(&pages));
+        window.present();
+
+        let assert_state = |name: &str,
+                            cpu: Option<&CpuTelemetry>,
+                            connected: bool,
+                            sample_now_ms: u64,
+                            dashboard: (&str, Option<&str>, &str),
+                            cpu_page: (&str, Option<&str>, &str)| {
+            render_cpu_package_power_cards(
+                &cpu_power,
+                &dashboard_power,
+                cpu,
+                connected,
+                sample_now_ms,
+                true,
+            );
+            while glib::MainContext::default().iteration(false) {}
+            assert_eq!(
+                (
+                    dashboard_power.displayed_value(),
+                    dashboard_power.displayed_unit(),
+                    dashboard_power.displayed_status(),
+                ),
+                (
+                    dashboard.0.to_string(),
+                    dashboard.1.map(str::to_string),
+                    Some(dashboard.2.to_string()),
+                ),
+                "Dashboard state {name}"
+            );
+            assert_eq!(
+                (
+                    cpu_power.displayed_value(),
+                    cpu_power.displayed_unit(),
+                    cpu_power.displayed_status(),
+                ),
+                (
+                    cpu_page.0.to_string(),
+                    cpu_page.1.map(str::to_string),
+                    Some(cpu_page.2.to_string()),
+                ),
+                "CPU page state {name}"
+            );
+            println!(
+                "{name}: Dashboard {} {:?} [{}]; CPU page {} {:?} [{}]",
+                dashboard_power.displayed_value(),
+                dashboard_power.displayed_unit(),
+                dashboard_power.displayed_status().unwrap_or_default(),
+                cpu_power.displayed_value(),
+                cpu_power.displayed_unit(),
+                cpu_power.displayed_status().unwrap_or_default(),
+            );
+        };
+
+        let sample_now_ms = 10_000;
+        let mut sample = CpuTelemetry::empty_now(sample_now_ms);
+        sample.package_power_w = Some(25.5);
+        assert_state(
+            "positive",
+            Some(&sample),
+            true,
+            sample_now_ms,
+            ("25.5", Some("W"), "Reporting"),
+            ("25.5", Some("W"), "Reporting"),
+        );
+        sample.package_power_w = Some(0.0);
+        assert_state(
+            "genuine-zero",
+            Some(&sample),
+            true,
+            sample_now_ms,
+            ("0.0", Some("W"), "Reporting"),
+            ("0.0", Some("W"), "Reporting"),
+        );
+        assert_state(
+            "missing",
+            None,
+            true,
+            sample_now_ms,
+            ("—", None, "Unavailable"),
+            ("--", None, "Unavailable"),
+        );
+        sample.package_power_w = Some(f32::NAN);
+        assert_state(
+            "invalid-non-finite",
+            Some(&sample),
+            true,
+            sample_now_ms,
+            ("—", None, "Unavailable"),
+            ("--", None, "Unavailable"),
+        );
+        sample.package_power_w = Some(48.0);
+        sample.timestamp_ms = sample_now_ms - FAN_SAMPLE_MAX_AGE_MS - 1;
+        assert_state(
+            "stale-connected",
+            Some(&sample),
+            true,
+            sample_now_ms,
+            ("—", None, "Unavailable"),
+            ("--", None, "Unavailable"),
+        );
+        sample.timestamp_ms = sample_now_ms;
+        assert_state(
+            "disconnected-cached",
+            Some(&sample),
+            false,
+            sample_now_ms,
+            ("—", None, "Unavailable"),
+            ("--", None, "Unavailable"),
+        );
+        sample.package_power_w = Some(7.3);
+        assert_state(
+            "recovery",
+            Some(&sample),
+            true,
+            sample_now_ms,
+            ("7.3", Some("W"), "Reporting"),
+            ("7.3", Some("W"), "Reporting"),
+        );
+
+        window.close();
+        while glib::MainContext::default().iteration(false) {}
     }
 
     #[test]

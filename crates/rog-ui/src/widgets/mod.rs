@@ -84,6 +84,25 @@ impl MetricCard {
         &self.root
     }
 
+    #[cfg(test)]
+    pub fn displayed_value(&self) -> String {
+        self.value_label.text().to_string()
+    }
+
+    #[cfg(test)]
+    pub fn displayed_unit(&self) -> Option<String> {
+        self.unit_label
+            .is_visible()
+            .then(|| self.unit_label.text().to_string())
+    }
+
+    #[cfg(test)]
+    pub fn displayed_status(&self) -> Option<String> {
+        self.chip_label
+            .is_visible()
+            .then(|| self.chip_label.text().to_string())
+    }
+
     pub fn add_css_class(&self, class: &str) {
         self.root.add_css_class(class);
     }
