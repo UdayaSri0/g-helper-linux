@@ -40,6 +40,14 @@ pub fn build_shell(
     header.set_title_widget(Some(&brand));
     header.pack_end(status_label);
 
+    let shortcut_help = gtk::Button::builder()
+        .icon_name("input-keyboard-symbolic")
+        .tooltip_text("Keyboard Shortcuts")
+        .action_name("win.keyboard-shortcuts")
+        .build();
+    shortcut_help.update_property(&[gtk::accessible::Property::Label("Keyboard Shortcuts")]);
+    header.pack_end(&shortcut_help);
+
     let navigation = gtk::ListBox::new();
     navigation.add_css_class("navigation-list");
     navigation.set_selection_mode(gtk::SelectionMode::Single);
@@ -123,4 +131,57 @@ pub fn build_shell(
     view.add_top_bar(&header);
     view.set_content(Some(&body));
     view
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_navigation_list(widget: &gtk::Widget) -> Option<gtk::ListBox> {
+        if let Ok(list) = widget.clone().downcast::<gtk::ListBox>() {
+            return Some(list);
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(list) = find_navigation_list(&current) {
+                return Some(list);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+
+    #[test]
+    #[ignore = "requires a native GTK display"]
+    fn view_stack_and_sidebar_selection_stay_synchronized() {
+        gtk::init().expect("GTK display available");
+        let stack = adw::ViewStack::new();
+        stack.add_titled(
+            &gtk::Label::new(Some("Dashboard")),
+            Some("dashboard"),
+            "Dashboard",
+        );
+        stack.add_titled(&gtk::Label::new(Some("CPU")), Some("cpu"), "CPU");
+        let status = gtk::Label::new(None);
+        let items = [
+            NavigationItem {
+                name: "dashboard",
+                label: "Dashboard",
+                icon: "computer-symbolic",
+            },
+            NavigationItem {
+                name: "cpu",
+                label: "CPU",
+                icon: "cpu-symbolic",
+            },
+        ];
+        let shell = build_shell(&stack, &status, &items, "computer-symbolic");
+        let content = shell.content().expect("shell content");
+        let navigation = find_navigation_list(&content).expect("sidebar list");
+
+        stack.set_visible_child_name("cpu");
+        assert_eq!(navigation.selected_row().unwrap().index(), 1);
+        navigation.select_row(navigation.row_at_index(0).as_ref());
+        assert_eq!(stack.visible_child_name().as_deref(), Some("dashboard"));
+    }
 }

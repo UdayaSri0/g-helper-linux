@@ -5,7 +5,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rog_core::{BatteryState, PowerSource, RogError, RogResult};
+use rog_core::{
+    BatteryCapacity, BatteryCapacityUnit, BatteryState, PowerSource, RogError, RogResult,
+};
 use tracing::debug;
 use zvariant::{OwnedObjectPath, OwnedValue};
 
@@ -26,6 +28,7 @@ pub struct UPowerStatus {
     pub ac_online: Option<bool>,
     pub battery_state: Option<BatteryState>,
     pub battery_health_percent: Option<f32>,
+    pub battery_capacity: Option<BatteryCapacity>,
     pub battery_cycle_count: Option<u32>,
     pub battery_charge_power_w: Option<f32>,
     pub battery_discharge_power_w: Option<f32>,
@@ -197,6 +200,7 @@ impl UPowerProvider {
             ac_online,
             battery_state: details.battery_state,
             battery_health_percent: details.battery_health_percent,
+            battery_capacity: details.battery_capacity,
             battery_cycle_count: details.battery_cycle_count,
             battery_charge_power_w: details.battery_charge_power_w,
             battery_discharge_power_w: details.battery_discharge_power_w,
@@ -213,6 +217,7 @@ struct BatteryDetails {
     battery_percent: Option<f32>,
     battery_state: Option<BatteryState>,
     battery_health_percent: Option<f32>,
+    battery_capacity: Option<BatteryCapacity>,
     battery_cycle_count: Option<u32>,
     battery_charge_power_w: Option<f32>,
     battery_discharge_power_w: Option<f32>,
@@ -231,6 +236,13 @@ fn battery_details(properties: &BatteryDeviceProperties) -> BatteryDetails {
     let battery_time_to_full_s = positive_time(properties.time_to_full);
     let energy_full = properties.energy_full;
     let energy_full_design = properties.energy_full_design;
+
+    let battery_capacity = match (energy_full_design, energy_full) {
+        (Some(design), Some(full)) => {
+            BatteryCapacity::new(design as f32, full as f32, BatteryCapacityUnit::WattHours)
+        }
+        _ => None,
+    };
 
     let battery_health_percent = match (energy_full, energy_full_design) {
         (Some(full), Some(design)) if design > 0.0 => {
@@ -261,6 +273,7 @@ fn battery_details(properties: &BatteryDeviceProperties) -> BatteryDetails {
         battery_percent,
         battery_state,
         battery_health_percent,
+        battery_capacity,
         battery_cycle_count,
         battery_charge_power_w,
         battery_discharge_power_w,
@@ -565,6 +578,36 @@ mod battery_source_tests {
     fn sysfs_battery(root: &std::path::Path) {
         fs::create_dir_all(root.join("BAT0")).unwrap();
         fs::write(root.join("BAT0/type"), "Battery\n").unwrap();
+    }
+
+    #[test]
+    fn upower_capacity_requires_a_positive_energy_pair_without_changing_health() {
+        assert_eq!(battery_details(&device()).battery_capacity, None);
+
+        let mut properties = device();
+        properties.energy_full = Some(84.2);
+        properties.energy_full_design = Some(90.0);
+        let details = battery_details(&properties);
+        assert_eq!(
+            details.battery_capacity,
+            BatteryCapacity::new(90.0, 84.2, BatteryCapacityUnit::WattHours)
+        );
+        assert!(
+            (details.battery_health_percent.unwrap() - (84.2_f32 / 90.0 * 100.0)).abs() < 0.0001
+        );
+
+        properties.energy_full = None;
+        assert_eq!(battery_details(&properties).battery_capacity, None);
+        properties.energy_full = Some(0.0);
+        let details = battery_details(&properties);
+        assert_eq!(details.battery_capacity, None);
+        assert_eq!(details.battery_health_percent, Some(0.0));
+        properties.energy_full = Some(f64::INFINITY);
+        assert_eq!(battery_details(&properties).battery_capacity, None);
+        properties.energy_full = Some(-1.0);
+        assert_eq!(battery_details(&properties).battery_capacity, None);
+        properties.energy_full_design = Some(f64::NAN);
+        assert_eq!(battery_details(&properties).battery_capacity, None);
     }
 
     struct TestDir(std::path::PathBuf);

@@ -4,7 +4,13 @@ This document describes the current pages implemented in `crates/rog-ui/src/`.
 
 All twelve pages live in one `adw::ViewStack` selected by the persistent left sidebar. They share the same 1260 px responsive content container, page-title hierarchy, compact/standard/hero metric tiers, semantic status chips, neutral card surfaces, spacing, and capability-state language. The Storage page shows physical drives, live I/O, volumes, and available SMART health; see [Storage Management](STORAGE_MANAGEMENT.md).
 
-Storage uses compact, selectable drive cards and a persistent detail panel with Overview, Performance, Health & SMART, and Partitions & Volumes tabs. The pane stacks below 900 px; telemetry updates change metric values, health attributes, volume rows, and graph samples in place. The Overview combines current metrics, paired I/O history, SMART status, and measured mounted-filesystem usage. The tab stack uses natural per-page height inside the single outer scroller.
+Storage uses compact, selectable drive cards and a persistent detail panel with Overview, Performance, Health & SMART, and Partitions & Volumes tabs. The pane stacks below 900 px; telemetry updates change metric values, health attributes, volume rows, and graph samples in place. The Overview combines current metrics, paired I/O history, SMART status, and measured mounted-filesystem usage. The tab stack uses natural per-page height inside the single outer scroller. Stage 3 adds a read-only operation preview with capability and blocker details. Stage 4A's mount/unmount controls remain hidden pending atomic target identity verification; preview itself has no execution control or prompt.
+
+The Partitions & Volumes tab adds a read-only proportional map per verified
+namespace, with selectable partition details and separately identified
+unallocated extents. It retains selection during live telemetry updates.
+When geometry or partition-table evidence is insufficient, the map explains
+the uncertainty and keeps existing volume rows available.
 
 For each page, it lists:
 
@@ -17,13 +23,13 @@ For each page, it lists:
 
 ### What it shows
 
-- CPU hero with temperature, utilisation, average clock, status, and cached 60-second utilisation sparkline
-- GPU hero with temperature, telemetry availability, current mode, and real clocks when reported
+- CPU hero with temperature, utilisation, package power in watts when reported, average clock, status, and cached 60-second utilisation sparkline
+- GPU hero with temperature, telemetry availability, current mode, real clocks when reported, and cached utilisation history when real samples are available
 - System State hero with power, battery, connection, control availability, and setup-issue count
 - Current System Mode strip for known power, profile, GPU mode, cooling mode, and battery state
 - compact battery, cooling, memory, power, and conditional NVMe cards
 - Cooling Snapshot with a three-temperature strip and up to four static live-RPM fan rows
-- compact CPU usage/temperature, GPU temperature, and memory history trends
+- compact CPU usage/temperature, GPU utilisation/temperature, and memory history trends
 - System Health summary for daemon/dependency/CPU/Lighting/fan/warning state with semantic indicators and a Setup & Access action
 - compact warning notification and warning summary
 - collapsed Advanced Sensor Details for raw temperatures, fans, and endpoint samples
@@ -57,13 +63,13 @@ Current behavior:
 - Current System Mode uses five columns when wide, 3+2 packing at medium widths, and one column at narrow widths
 - primary metrics, quick controls, cockpit panels, live trends, and system health share the same cached responsive mode so they reflow only when a breakpoint changes
 - Dashboard side gutters contract from 24 px to 16 px at the narrow breakpoint
-- CPU, GPU-temperature, and memory histories are bounded to 60 cached samples and never poll from a draw callback
+- CPU, GPU-utilisation, GPU-temperature, and memory histories are bounded to 60 cached samples and never poll from a draw callback
 - highly prominent warning styling is reserved for daemon disconnection; optional capability gaps use compact warning language
 
 ### Missing or planned
 
 - Dashboard intentionally does not duplicate Cooling fan curves or other detailed-page controls
-- GPU utilisation, VRAM use, SMART health, and other unreported metrics remain absent rather than simulated
+- VRAM use, SMART health, and other unreported metrics remain absent rather than simulated
 - no richer profile rules editor yet
 
 ## Setup & Access
@@ -188,6 +194,7 @@ Current behavior:
 
 - a charge hero with percentage, state, AC/source context, time estimate, and progress
 - a compact row for health, cycles, active power, time, and source
+- design and full-charge capacity when a valid matching energy or charge measurement pair is reported; units remain Wh or mAh and unavailable values stay absent
 
 ### What it supports
 
@@ -296,6 +303,7 @@ Current behavior:
 - a clear note that privileged, fan, lighting, and potentially disruptive GPU fields are skipped automatically
 - X11-only internal-panel refresh-rate discovery, current mode/rate, advertised same-mode rates, manual Apply, and unsupported-backend explanation
 - semantic CLI commands for desktop-owned shortcuts, with explicit note that ROG Helper does not capture keys or own global mappings
+- a private, new-file-only TOML backup of persisted application settings; unknown future fields are retained and may contain sensitive data
 - a confirmed Reset to Defaults action
 
 ### What it supports
@@ -313,6 +321,7 @@ Current behavior:
 - preferred hardware values and saved profiles are desired settings, not current hardware state;
   saving does not apply them, while explicitly enabled AC/Battery rules may apply the supported subset
 - malformed configuration falls back safely; unknown/future fields are retained through serialization; writes replace atomically
+- Settings Backup reads the saved `config.toml`, includes the persisted UI/dashboard/control/automation/profile model and preserved future fields, and never applies or overwrites settings; see [Settings Backup](SETTINGS_BACKUP.md) for the exact contents and privacy limits
 - saved fan curves use semantic roles and eight-point validation; capability and safety are checked again before any future apply
 - unsupported lighting effect labels remain stored and are marked unavailable rather than substituted
 - legacy `rog-helper/ui.toml` is migrated when no canonical file exists and is left in place

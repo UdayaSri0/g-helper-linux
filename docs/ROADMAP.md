@@ -15,6 +15,22 @@ presentation, tab-specific stack height, and paired I/O histories. Filesystem
 capacity is now reported separately from partition size. Screenshot and real
 device acceptance remain required before production promotion.
 
+Storage Management Stage 3 adds read-only operation previews with fresh target
+checks, explicit blockers, and an authorization classification. It does not
+execute storage operations or request PolicyKit authorization. Real-device
+comparisons and any future execution design require separate review.
+
+Stage 4A's disabled execution foundation is merged into `Dev`; issue #155
+continues in an isolated acceptance branch for verified mount and unmount via
+caller-bound PolicyKit and UDisks2, with confirmation and authoritative
+readback. Execution remains disabled because UDisks2 cannot atomically bind
+the expected target identity at the method call. Full mocked integration,
+Flatpak, and physical hardware acceptance remain pending; the acceptance
+branch is not a production release. Stage 4B is separate higher-risk work:
+partition creation/deletion, formatting, resizing, and filesystem verification
+or repair each require their own risk assessment, authorization, recovery, and
+acceptance tests.
+
 This roadmap reflects the current repository state as implemented today. It is intentionally organized around what already exists, what is actively evolving, and what is still missing.
 
 Older milestone-era roadmap text described several features as future work even after they had been implemented. This file is meant to correct that drift.
@@ -113,6 +129,14 @@ The tray currently supports:
 - About
 - Quit
 - close-to-tray window behavior with an explicit full-exit path
+
+### v0.5.0 integrated experience
+
+- Storage includes a verified read-only partition map and operation previews; storage execution remains disabled.
+- Diagnostics can save a redacted Markdown report to a private, exclusive new file.
+- Settings can export persisted configuration as a private, new-file-only TOML backup. It does not restore or apply settings, and preserved unknown fields may contain sensitive data.
+- Dashboard CPU package power and GPU utilisation history, Battery design/full-charge capacity, tray page navigation, and application-local shortcuts/help are implemented.
+- Update checks present validated release metadata and remain manual; automatic executable replacement remains disabled.
 
 ## In Progress or Still Evolving
 

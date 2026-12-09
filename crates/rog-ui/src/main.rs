@@ -18,15 +18,16 @@ use ksni::{ToolTip, Tray, TrayMethods};
 use rog_core::{
     config_path, config_to_toml, dbus_keys, legacy_ui_config_path, load_config, parse_config,
     parse_legacy_ui_config, profile_settings_to_toml, profile_to_toml, validate_config, AppConfig,
-    AuthorizationState, BatteryState, CloseBehavior, ContractStatus, CpuAccessState,
-    CpuAuthorization, CpuCaps, CpuControlAccess, CpuControlKind, CpuCoreTelemetry, CpuPathAccess,
-    CpuTelemetry, DependencyKind, DependencyState, DependencyStatus, DeviceCaps, ErrorCategory,
-    FanCaps, FanControlMode, FanCurve, FanCurvePolicy, FanCurvePreset, FanCurveReadback, FanDomain,
-    FanInfo, FanMappingConfidence, FanPoint, FanState, FanTelemetry, FanWritePolicyDecision,
-    FanWriteSupportState, FeatureAccessState, FeatureAvailability, GpuSwitchState, NamedProfile,
-    PerformanceProfile, PermissionKind, PermissionState, PermissionStatus, PowerSource,
-    PrivilegedCategory, PrivilegedStatus, ProfileSettings, RgbColor, SetupIssue, SetupSeverity,
-    SetupStatus, TelemetrySnapshot, TopProcessMem,
+    AuthorizationState, BatteryCapacity, BatteryCapacityUnit, BatteryState, CloseBehavior,
+    ContractStatus, CpuAccessState, CpuAuthorization, CpuCaps, CpuControlAccess, CpuControlKind,
+    CpuCoreTelemetry, CpuPathAccess, CpuTelemetry, DependencyKind, DependencyState,
+    DependencyStatus, DeviceCaps, ErrorCategory, FanCaps, FanControlMode, FanCurve, FanCurvePolicy,
+    FanCurvePreset, FanCurveReadback, FanDomain, FanInfo, FanMappingConfidence, FanPoint, FanState,
+    FanTelemetry, FanWritePolicyDecision, FanWriteSupportState, FeatureAccessState,
+    FeatureAvailability, GpuSwitchState, NamedProfile, PerformanceProfile, PermissionKind,
+    PermissionState, PermissionStatus, PowerSource, PrivilegedCategory, PrivilegedStatus,
+    ProfileSettings, RgbColor, SetupIssue, SetupSeverity, SetupStatus, TelemetrySnapshot,
+    TopProcessMem,
 };
 use serde::Deserialize;
 use tracing::{debug, info, warn};
@@ -37,13 +38,16 @@ use rog_providers::display;
 mod fan_widgets;
 mod setup_assistant;
 mod shell;
+mod shortcuts;
 mod storage_ui;
 mod theme;
+mod tray_lifecycle;
 mod widgets;
 
 use fan_widgets::{move_curve_point, CurvePreview, FanRotor, GaugeAccent, RotorStatus, TempGauge};
 use shell::NavigationItem;
 use storage_ui::{StoragePage, StorageSnapshot};
+use tray_lifecycle::{TrayAvailability, TrayWindowLifecycle, WindowEffect};
 use widgets::{
     page_container, page_header, page_header_group, HistoryGraph, MetricCard, Sparkline,
 };
@@ -57,6 +61,8 @@ const APP_AUTHORS_FALLBACK: &str = "rog-helper contributors";
 const APP_REPOSITORY_FALLBACK_URL: &str = "https://github.com/UdayaSri0/g-helper-linux";
 const AUTOSTART_DESKTOP_FILE_NAME: &str = "rog-helper.desktop";
 const START_MINIMIZED_ARG: &str = "--minimized-to-tray";
+const TRAY_UNAVAILABLE_MESSAGE: &str =
+    "System tray unavailable. The main window will remain visible.";
 const ICON_RESOURCE_PATH: &str = "/io/github/roghelper/icons";
 const ICON_DASHBOARD: &str = "rog-dashboard-symbolic";
 const ICON_CPU: &str = "rog-cpu-symbolic";
@@ -92,6 +98,8 @@ trait Daemon1 {
     fn get_telemetry(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
     fn get_storage_state(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
     fn get_storage_diagnostics(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    fn plan_storage_operation(&self, intention_json: &str) -> zbus::Result<String>;
+    fn execute_storage_operation(&self, intention_json: &str) -> zbus::Result<String>;
     fn get_cpu_caps(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
     fn get_cpu_telemetry(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
     fn get_cpu_diagnostics(&self) -> zbus::Result<String>;
@@ -131,7 +139,6 @@ struct AppMetadata {
     maintainer_name: String,
     maintainer_url: Option<String>,
     issues_url: Option<String>,
-    releases_url: Option<String>,
 }
 
 impl AppMetadata {
@@ -147,11 +154,6 @@ impl AppMetadata {
             .as_deref()
             .and_then(github_repo_from_url)
             .map(|(owner, repo)| format!("https://github.com/{owner}/{repo}/issues"));
-        let releases_url = repository_url
-            .as_deref()
-            .and_then(github_repo_from_url)
-            .map(|(owner, repo)| format!("https://github.com/{owner}/{repo}/releases/latest"));
-
         Self {
             binary_name: APP_BINARY_NAME.to_string(),
             version: package_value(env!("CARGO_PKG_VERSION"), "unknown"),
@@ -161,7 +163,6 @@ impl AppMetadata {
             maintainer_name,
             maintainer_url,
             issues_url,
-            releases_url,
         }
     }
 }
@@ -208,9 +209,215 @@ enum PendingSavedProfileAction {
     Create {
         name: String,
         settings: ProfileSettings,
+        reset_creation_draft: bool,
     },
     Update(NamedProfile),
     Delete(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct SavedProfileCreationDraft {
+    name: String,
+    settings: ProfileSettings,
+    charge_limit_value: u8,
+}
+
+impl Default for SavedProfileCreationDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            settings: ProfileSettings::default(),
+            charge_limit_value: 80,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayNavigationTarget {
+    Dashboard,
+    Cpu,
+    Gpu,
+    Battery,
+    Memory,
+    Storage,
+    Cooling,
+    Lighting,
+    Settings,
+    Diagnostics,
+}
+
+const TRAY_NAVIGATION_TARGETS: [TrayNavigationTarget; 10] = [
+    TrayNavigationTarget::Dashboard,
+    TrayNavigationTarget::Cpu,
+    TrayNavigationTarget::Gpu,
+    TrayNavigationTarget::Battery,
+    TrayNavigationTarget::Memory,
+    TrayNavigationTarget::Storage,
+    TrayNavigationTarget::Cooling,
+    TrayNavigationTarget::Lighting,
+    TrayNavigationTarget::Settings,
+    TrayNavigationTarget::Diagnostics,
+];
+
+impl TrayNavigationTarget {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Dashboard => "dashboard",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::Battery => "battery",
+            Self::Memory => "ram",
+            Self::Storage => "storage",
+            Self::Cooling => "fans",
+            Self::Lighting => "lighting",
+            Self::Settings => "settings",
+            Self::Diagnostics => "diagnostics",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dashboard",
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+            Self::Battery => "Battery",
+            Self::Memory => "Memory",
+            Self::Storage => "Storage",
+            Self::Cooling => "Cooling",
+            Self::Lighting => "Lighting",
+            Self::Settings => "Settings",
+            Self::Diagnostics => "Diagnostics",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        TRAY_NAVIGATION_TARGETS
+            .into_iter()
+            .find(|target| target.id() == id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayNavigationRequest {
+    Page(TrayNavigationTarget),
+    About,
+}
+
+fn queue_tray_navigation_request(state: &mut SharedUiState, page_id: &str) -> bool {
+    let Some(page) = TrayNavigationTarget::from_id(page_id) else {
+        return false;
+    };
+    state.pending_tray_navigation = Some(TrayNavigationRequest::Page(page));
+    state.show_window = true;
+    state.tray_window.window_shown();
+    true
+}
+
+fn queue_tray_about_request(state: &mut SharedUiState) {
+    state.pending_tray_navigation = Some(TrayNavigationRequest::About);
+    state.show_window = true;
+    state.tray_window.window_shown();
+}
+
+fn take_tray_navigation_request(state: &mut SharedUiState) -> Option<TrayNavigationRequest> {
+    state.pending_tray_navigation.take()
+}
+
+fn apply_tray_availability(shared: &Arc<Mutex<SharedUiState>>, availability: TrayAvailability) {
+    if let Ok(mut st) = shared.lock() {
+        let start_minimized_pending = st.tray_window.start_minimized_pending();
+        match st.tray_window.set_availability(availability) {
+            WindowEffect::Hide => st.hide_window = true,
+            WindowEffect::Restore => {
+                st.show_window = true;
+                st.pending_toast = Some((TRAY_UNAVAILABLE_MESSAGE.into(), true));
+            }
+            WindowEffect::None | WindowEffect::Quit => {}
+        }
+        if start_minimized_pending
+            && matches!(
+                availability,
+                TrayAvailability::WatcherUnavailable
+                    | TrayAvailability::HostUnavailable
+                    | TrayAvailability::HostDisconnected
+                    | TrayAvailability::RegistrationFailed
+            )
+            && st.pending_toast.is_none()
+        {
+            st.pending_toast = Some((TRAY_UNAVAILABLE_MESSAGE.into(), true));
+        }
+        if availability.is_usable()
+            && st
+                .pending_toast
+                .as_ref()
+                .is_some_and(|(message, _)| message == TRAY_UNAVAILABLE_MESSAGE)
+        {
+            st.pending_toast = None;
+        }
+        st.mark_render_dirty();
+    }
+}
+
+fn mark_window_interacted(shared: &Arc<Mutex<SharedUiState>>) {
+    if let Ok(mut st) = shared.lock() {
+        st.tray_window.user_interacted();
+    }
+}
+
+fn apply_window_effect(window: &impl IsA<gtk::Window>, effect: WindowEffect) {
+    let window: &gtk::Window = window.upcast_ref();
+    match effect {
+        WindowEffect::Hide => window.hide(),
+        WindowEffect::Restore => window.present(),
+        WindowEffect::None | WindowEffect::Quit => {}
+    }
+}
+
+fn handle_window_close(
+    window: &adw::ApplicationWindow,
+    shared: &Arc<Mutex<SharedUiState>>,
+    app: &adw::Application,
+) -> glib::Propagation {
+    let close_effect = shared
+        .lock()
+        .map(|mut st| {
+            let behavior = st.settings.ui.close_behavior;
+            let effect = st.tray_window.close(behavior);
+            if effect == WindowEffect::Hide {
+                st.hide_window = false;
+            }
+            effect
+        })
+        .unwrap_or(WindowEffect::Quit);
+
+    match close_effect {
+        WindowEffect::Hide => {
+            apply_window_effect(window, WindowEffect::Hide);
+            if let Ok(mut st) = shared.lock() {
+                if !st.settings.ui.close_to_tray_hint_shown {
+                    st.settings.ui.close_to_tray_hint_shown = true;
+                    st.pending_toast = Some((
+                        "rog-helper is still running in the tray.".to_string(),
+                        false,
+                    ));
+                    st.pending_config_save = Some(st.settings.clone());
+                }
+            }
+        }
+        WindowEffect::None => {
+            if let Ok(mut st) = shared.lock() {
+                st.pending_toast = Some((TRAY_UNAVAILABLE_MESSAGE.into(), true));
+            }
+        }
+        WindowEffect::Quit => {
+            if let Ok(mut st) = shared.lock() {
+                st.quit = true;
+            }
+            app.quit();
+        }
+        WindowEffect::Restore => unreachable!("close policy does not request restoration"),
+    }
+    glib::Propagation::Stop
 }
 
 #[derive(Debug)]
@@ -283,12 +490,14 @@ struct SharedUiState {
     pending_config_reset: bool,
     selected_saved_profile_id: Option<String>,
     saved_profile_draft: Option<NamedProfile>,
+    saved_profile_charge_limit_value: u8,
+    saved_profile_creation_draft: SavedProfileCreationDraft,
     pending_saved_profile_action: Option<PendingSavedProfileAction>,
     saved_profile_action_in_progress: bool,
-    tray_available: Option<bool>,
+    tray_window: TrayWindowLifecycle,
     show_window: bool,
-    show_about: bool,
-    show_gpu_page: bool,
+    hide_window: bool,
+    pending_tray_navigation: Option<TrayNavigationRequest>,
     quit: bool,
 }
 
@@ -371,12 +580,14 @@ impl Default for SharedUiState {
             pending_config_reset: false,
             selected_saved_profile_id: None,
             saved_profile_draft: None,
+            saved_profile_charge_limit_value: 80,
+            saved_profile_creation_draft: SavedProfileCreationDraft::default(),
             pending_saved_profile_action: None,
             saved_profile_action_in_progress: false,
-            tray_available: None,
+            tray_window: TrayWindowLifecycle::new(false),
             show_window: false,
-            show_about: false,
-            show_gpu_page: false,
+            hide_window: false,
+            pending_tray_navigation: None,
             quit: false,
         }
     }
@@ -772,6 +983,32 @@ struct LightingDraft {
     zone: Option<String>,
 }
 
+fn native_rgb_write_blocked(lighting: &LightingInfo) -> bool {
+    lighting.backend_kind == "native-aura-hid"
+        && (!lighting.supports_rgb || lighting.status == "physical_validation_required")
+}
+
+fn lighting_effect_controls_writable(lighting: &LightingInfo) -> bool {
+    lighting.can_set && !native_rgb_write_blocked(lighting)
+}
+
+fn lighting_apply_allowed(
+    can_set: bool,
+    has_visible_controls: bool,
+    dirty: bool,
+    valid_hex: bool,
+    applying: bool,
+    effect_controls_writable: bool,
+    brightness_dirty: bool,
+) -> bool {
+    can_set
+        && has_visible_controls
+        && dirty
+        && valid_hex
+        && !applying
+        && (effect_controls_writable || brightness_dirty)
+}
+
 impl LightingDraft {
     fn from_info(info: &LightingInfo) -> Self {
         Self {
@@ -801,21 +1038,29 @@ impl LightingDraft {
     }
 
     fn to_pending(&self, info: &LightingInfo) -> PendingLighting {
+        let effect_controls_writable = !native_rgb_write_blocked(info);
         PendingLighting {
             brightness: info.supports_brightness.then_some(self.brightness),
-            mode: info.supports_modes.then_some(self.mode.clone()),
-            rgb_hex: (info.supports_rgb && lighting_mode_supports_primary_colour(&self.mode))
-                .then_some(self.rgb_hex.clone()),
-            secondary_rgb_hex: (info.supports_rgb
+            mode: (effect_controls_writable && info.supports_modes).then_some(self.mode.clone()),
+            rgb_hex: (effect_controls_writable
+                && info.supports_rgb
+                && lighting_mode_supports_primary_colour(&self.mode))
+            .then_some(self.rgb_hex.clone()),
+            secondary_rgb_hex: (effect_controls_writable
+                && info.supports_rgb
                 && lighting_mode_supports_secondary_colour(&self.mode))
             .then_some(self.secondary_rgb_hex.clone()),
-            speed: (info.supports_speed && lighting_mode_supports_speed(&self.mode))
-                .then(|| self.speed.clone())
-                .flatten(),
-            direction: lighting_mode_supports_direction(&self.mode)
+            speed: (effect_controls_writable
+                && info.supports_speed
+                && lighting_mode_supports_speed(&self.mode))
+            .then(|| self.speed.clone())
+            .flatten(),
+            direction: (effect_controls_writable && lighting_mode_supports_direction(&self.mode))
                 .then(|| self.direction.clone())
                 .flatten(),
-            zone: info.supports_zones.then(|| self.zone.clone()).flatten(),
+            zone: (effect_controls_writable && info.supports_zones)
+                .then(|| self.zone.clone())
+                .flatten(),
         }
     }
 }
@@ -986,7 +1231,24 @@ impl Tray for RogTray {
     fn activate(&mut self, _x: i32, _y: i32) {
         if let Ok(mut st) = self.shared.lock() {
             st.show_window = true;
+            st.tray_window.window_shown();
         }
+    }
+
+    fn watcher_online(&self) {
+        apply_tray_availability(&self.shared, TrayAvailability::RegistrationPending);
+    }
+
+    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        apply_tray_availability(
+            &self.shared,
+            match reason {
+                ksni::OfflineReason::No => TrayAvailability::WatcherUnavailable,
+                ksni::OfflineReason::Error(_) => TrayAvailability::RegistrationFailed,
+                _ => TrayAvailability::RegistrationFailed,
+            },
+        );
+        true
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -1064,6 +1326,20 @@ impl Tray for RogTray {
             ]
         };
 
+        let navigation_submenu = TRAY_NAVIGATION_TARGETS
+            .into_iter()
+            .map(|target| StandardItem {
+                label: target.label().to_string(),
+                activate: Box::new(move |this: &mut RogTray| {
+                    if let Ok(mut st) = this.shared.lock() {
+                        queue_tray_navigation_request(&mut st, target.id());
+                    }
+                }),
+                ..Default::default()
+            })
+            .map(MenuItem::from)
+            .collect();
+
         vec![
             StandardItem {
                 label: summary,
@@ -1081,14 +1357,9 @@ impl Tray for RogTray {
                 ..Default::default()
             }
             .into(),
-            StandardItem {
-                label: "Open GPU Page".to_string(),
-                activate: Box::new(|this: &mut RogTray| {
-                    if let Ok(mut st) = this.shared.lock() {
-                        st.show_window = true;
-                        st.show_gpu_page = true;
-                    }
-                }),
+            SubMenu {
+                label: "Navigate".to_string(),
+                submenu: navigation_submenu,
                 ..Default::default()
             }
             .into(),
@@ -1139,8 +1410,7 @@ impl Tray for RogTray {
                 label: "About".to_string(),
                 activate: Box::new(|this: &mut RogTray| {
                     if let Ok(mut st) = this.shared.lock() {
-                        st.show_window = true;
-                        st.show_about = true;
+                        queue_tray_about_request(&mut st);
                     }
                 }),
                 ..Default::default()
@@ -1305,6 +1575,364 @@ async fn complete_display_apply<F>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IssueReportSaveError {
+    Cancelled,
+    Collector,
+    CollectorTimeout,
+    Create,
+    Write,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivateExportFileError {
+    Create,
+    Write,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SettingsBackupError {
+    Cancelled,
+    Serialization(String),
+    Create,
+    Write,
+}
+
+#[derive(Clone, Default)]
+struct ExportGate(Rc<std::cell::Cell<bool>>);
+
+impl ExportGate {
+    fn start(&self) -> Option<ExportLease> {
+        (!self.0.replace(true)).then(|| ExportLease(self.0.clone()))
+    }
+}
+
+struct ExportLease(Rc<std::cell::Cell<bool>>);
+
+impl Drop for ExportLease {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+struct RestoreExportButton(gtk::Button);
+
+impl Drop for RestoreExportButton {
+    fn drop(&mut self) {
+        self.0.set_sensitive(true);
+    }
+}
+
+async fn hold_export_lease<T>(
+    lease: ExportLease,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    let _lease = lease;
+    operation.await
+}
+
+async fn collect_issue_report(
+    command: &gio::Subprocess,
+    timeout: Duration,
+) -> Result<String, IssueReportSaveError> {
+    let result = glib::future_with_timeout(timeout, command.communicate_utf8_future(None)).await;
+    let report = match result {
+        Ok(Ok((Some(report), _)))
+            if command.is_successful() && report.starts_with("# ROG Helper Issue Report") =>
+        {
+            report
+        }
+        Err(_) => {
+            command.force_exit();
+            let _ = command.wait_future().await;
+            return Err(IssueReportSaveError::CollectorTimeout);
+        }
+        _ => return Err(IssueReportSaveError::Collector),
+    };
+    Ok(report.to_string())
+}
+
+type PrivateExportWriteAllResult =
+    Result<(Vec<u8>, usize, Option<glib::Error>), (Vec<u8>, glib::Error)>;
+
+fn classify_private_export_write(
+    result: PrivateExportWriteAllResult,
+) -> Result<(), PrivateExportFileError> {
+    match result {
+        Ok((_, _, None)) => Ok(()),
+        Ok((_, _, Some(_))) | Err(_) => Err(PrivateExportFileError::Write),
+    }
+}
+
+async fn write_private_export_stream(
+    stream: &gio::OutputStream,
+    contents: &[u8],
+) -> Result<(), PrivateExportFileError> {
+    classify_private_export_write(
+        stream
+            .write_all_future(contents.to_vec(), glib::Priority::DEFAULT)
+            .await,
+    )?;
+    stream
+        .close_future(glib::Priority::DEFAULT)
+        .await
+        .map_err(|_| PrivateExportFileError::Write)
+}
+
+async fn create_private_export_file(
+    destination: &gio::File,
+    contents: &[u8],
+) -> Result<(), PrivateExportFileError> {
+    let stream = destination
+        .create_future(gio::FileCreateFlags::PRIVATE, glib::Priority::DEFAULT)
+        .await
+        .map_err(|_| PrivateExportFileError::Create)?;
+    write_private_export_stream(stream.upcast_ref(), contents).await
+}
+
+async fn save_collected_issue_report(
+    destination: Option<&gio::File>,
+    report: impl std::future::Future<Output = Result<String, ()>>,
+) -> Result<(), IssueReportSaveError> {
+    let Some(destination) = destination else {
+        return Err(IssueReportSaveError::Cancelled);
+    };
+    let report = report.await.map_err(|()| IssueReportSaveError::Collector)?;
+    create_private_export_file(destination, report.as_bytes())
+        .await
+        .map_err(|error| match error {
+            PrivateExportFileError::Create => IssueReportSaveError::Create,
+            PrivateExportFileError::Write => IssueReportSaveError::Write,
+        })
+}
+
+async fn save_settings_backup(
+    destination: Option<&gio::File>,
+    config: &AppConfig,
+) -> Result<(), SettingsBackupError> {
+    let Some(destination) = destination else {
+        return Err(SettingsBackupError::Cancelled);
+    };
+    let contents = config_to_toml(config).map_err(SettingsBackupError::Serialization)?;
+    create_private_export_file(destination, contents.as_bytes())
+        .await
+        .map_err(|error| match error {
+            PrivateExportFileError::Create => SettingsBackupError::Create,
+            PrivateExportFileError::Write => SettingsBackupError::Write,
+        })
+}
+
+fn read_persisted_config(path: &Path) -> Result<AppConfig, String> {
+    let contents = fs::read_to_string(path)
+        .map_err(|error| format!("Could not read the saved configuration: {error}"))?;
+    let loaded = parse_config(&contents);
+    if loaded.source != rog_core::ConfigSource::File
+        || loaded.warnings.iter().any(|warning| {
+            !warning.starts_with("Migrated configuration version ")
+                && !(warning.starts_with("Configuration version ")
+                    && warning.contains("newer than supported version")
+                    && warning.contains("unknown fields are preserved"))
+        })
+    {
+        return Err("The saved configuration has invalid fields and was not exported.".into());
+    }
+    Ok(loaded.config)
+}
+
+const SETTINGS_BACKUP_DESCRIPTION: &str = "Exports the saved, persisted application configuration: startup and display preferences, dashboard options, saved control values, automation rules, named profiles, and their fan/lighting settings. Preserved future fields are included as stored and may contain sensitive data; inspect the file before sharing. Exporting does not apply settings. Restore is not supported.";
+
+async fn save_settings_backup_from_chooser(parent: Option<gtk::Window>, status: gtk::Label) {
+    status.set_text("Choose a new filename for the settings backup.");
+    let Some(parent) = parent else {
+        status.set_text("Could not open the save dialog.");
+        return;
+    };
+    let dialog = gtk::FileChooserNative::new(
+        Some("Export Settings"),
+        Some(&parent),
+        gtk::FileChooserAction::Save,
+        Some("Save"),
+        Some("Cancel"),
+    );
+    dialog.set_modal(true);
+    dialog.set_current_name("rog-helper-settings-backup.toml");
+    let response = dialog.run_future().await;
+    let destination = (response == gtk::ResponseType::Accept)
+        .then(|| dialog.file())
+        .flatten();
+    dialog.destroy();
+    let Some(destination) = destination else {
+        status.set_text("Settings backup cancelled.");
+        return;
+    };
+
+    status.set_text("Reading saved settings…");
+    let path = match config_path() {
+        Ok(path) => path,
+        Err(error) => {
+            status.set_text(&format!("Could not locate saved settings: {error}"));
+            return;
+        }
+    };
+    let config = match read_persisted_config(&path) {
+        Ok(config) => config,
+        Err(error) => {
+            status.set_text(&format!("Could not read saved settings: {error}"));
+            return;
+        }
+    };
+    status.set_text("Writing private backup…");
+    match save_settings_backup(Some(&destination), &config).await {
+        Ok(()) => status.set_text("Settings backup saved."),
+        Err(SettingsBackupError::Cancelled) => status.set_text("Settings backup cancelled."),
+        Err(SettingsBackupError::Serialization(error)) => {
+            status.set_text(&format!("Could not serialize the settings backup: {error}"));
+        }
+        Err(SettingsBackupError::Create) => status.set_text(
+            "Could not create a new backup file. Choose another filename; existing files are preserved.",
+        ),
+        Err(SettingsBackupError::Write) => status.set_text(
+            "Writing the backup failed; an incomplete new file may remain. Choose a different filename to retry.",
+        ),
+    }
+}
+
+async fn save_issue_report(parent: Option<gtk::Window>, status: gtk::Label) {
+    status.set_text("Choose a new filename for the redacted report.");
+    let Some(parent) = parent else {
+        status.set_text("Could not open the save dialog.");
+        return;
+    };
+    let dialog = gtk::FileChooserNative::new(
+        Some("Save redacted diagnostics"),
+        Some(&parent),
+        gtk::FileChooserAction::Save,
+        Some("Save"),
+        Some("Cancel"),
+    );
+    dialog.set_modal(true);
+    dialog.set_current_name("g-helper-issue-report.md");
+    let response = dialog.run_future().await;
+    let destination = (response == gtk::ResponseType::Accept)
+        .then(|| dialog.file())
+        .flatten();
+    dialog.destroy();
+    let Some(destination) = destination else {
+        status.set_text("Report export cancelled.");
+        return;
+    };
+
+    let report_command = std::env::current_exe()
+        .ok()
+        .map(|path| path.with_file_name("rog-helper"));
+    let Some(report_command) = report_command else {
+        status.set_text("Could not locate the diagnostics collector.");
+        return;
+    };
+    let command = match gio::Subprocess::newv(
+        &[
+            report_command.as_os_str(),
+            std::ffi::OsStr::new("issue-report"),
+        ],
+        gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
+    ) {
+        Ok(command) => command,
+        Err(_) => {
+            status.set_text("Could not start the diagnostics collector.");
+            return;
+        }
+    };
+    status.set_text("Collecting redacted report…");
+    let report = match collect_issue_report(&command, Duration::from_secs(20)).await {
+        Ok(report) => report,
+        Err(IssueReportSaveError::CollectorTimeout) => {
+            status.set_text("Diagnostics collection timed out; the collector was stopped.");
+            return;
+        }
+        Err(_) => {
+            status.set_text("Could not collect the redacted report.");
+            return;
+        }
+    };
+    status.set_text("Saving redacted report…");
+    match save_collected_issue_report(Some(&destination), std::future::ready(Ok(report))).await {
+        Ok(()) => status.set_text("Redacted report saved."),
+        Err(IssueReportSaveError::Collector) => {
+            status.set_text("Could not collect the redacted report.")
+        }
+        Err(IssueReportSaveError::CollectorTimeout) => {
+            status.set_text("Diagnostics collection timed out; the collector was stopped.")
+        }
+        Err(IssueReportSaveError::Create) => status.set_text(
+            "Could not create a new report file; choose another filename if it already exists.",
+        ),
+        Err(IssueReportSaveError::Write) => status
+            .set_text("The report could not be fully written; an incomplete new file may remain."),
+        Err(IssueReportSaveError::Cancelled) => {}
+    }
+}
+
+struct FanActionRows {
+    rows: [adw::ActionRow; 5],
+}
+
+const GPU_STATE_GROUP_TITLE: &str = "Dependencies &amp; Telemetry";
+const LIFECYCLE_GROUP_TITLE: &str = "Startup &amp; Tray";
+
+fn build_fan_action_rows(
+    panel: &gtk::Box,
+    fan_mode_combo: &gtk::ComboBoxText,
+    fan_sync_switch: &gtk::Switch,
+    fan_manual_box: &gtk::Box,
+    fans_boost_box: &gtk::Box,
+    fans_action_box: &gtk::Box,
+) -> FanActionRows {
+    let fan_mode_row = adw::ActionRow::builder()
+        .title("Mode")
+        .subtitle("Auto / BIOS Default is active.")
+        .build();
+    fan_mode_row.add_suffix(fan_mode_combo);
+    fan_mode_row.set_activatable(false);
+    let fan_sync_row = adw::ActionRow::builder()
+        .title("Sync Fans")
+        .subtitle("Use one setting for every controllable fan.")
+        .build();
+    fan_sync_row.add_suffix(fan_sync_switch);
+    fan_sync_row.set_activatable(false);
+    let fan_manual_row = adw::ActionRow::builder()
+        .title("Manual Speed")
+        .subtitle("Manual percentage control is unavailable until a writable backend is detected.")
+        .build();
+    fan_manual_row.add_suffix(fan_manual_box);
+    fan_manual_row.set_activatable(false);
+    let fan_boost_row = adw::ActionRow::builder()
+        .title("Full Speed Boost")
+        .subtitle("Boost is time-limited and restores Auto when the timer ends.")
+        .build();
+    fan_boost_row.add_suffix(fans_boost_box);
+    fan_boost_row.set_activatable(false);
+    let fan_auto_row = adw::ActionRow::builder()
+        .title("BIOS Default")
+        .subtitle("Return controllable fans to firmware/backend automatic mode.")
+        .build();
+    fan_auto_row.add_suffix(fans_action_box);
+    fan_auto_row.set_activatable(false);
+
+    let group = adw::PreferencesGroup::new();
+    let rows = [
+        fan_mode_row,
+        fan_sync_row,
+        fan_manual_row,
+        fan_boost_row,
+        fan_auto_row,
+    ];
+    for row in &rows {
+        group.add(row);
+    }
+    panel.append(&group);
+    FanActionRows { rows }
+}
+
 fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     register_app_icon_paths();
     warn_if_fan_icon_missing();
@@ -1316,11 +1944,17 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     if let Ok(mut st) = shared.lock() {
         st.update_state = initial_update_state(&app_metadata);
         st.settings = app_settings.clone();
+        st.tray_window = TrayWindowLifecycle::new(start_hidden);
         st.selected_saved_profile_id = app_settings
             .profiles
             .first()
             .map(|profile| profile.id.clone());
         st.saved_profile_draft = app_settings.profiles.first().cloned();
+        st.saved_profile_charge_limit_value = app_settings
+            .profiles
+            .first()
+            .and_then(|profile| profile.settings.battery_charge_limit)
+            .unwrap_or(80);
     }
     spawn_background(shared.clone(), app_metadata.clone());
 
@@ -1802,10 +2436,13 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let live_cpu_temp_card = MetricCard::new("CPU Temperature");
     let live_gpu_temp_card = MetricCard::new("GPU Temperature");
     let live_memory_card = MetricCard::new("Memory Usage");
+    let live_cpu_power_card = MetricCard::new("CPU Package Power");
+    let live_gpu_usage_card = MetricCard::new("GPU Utilization");
     let live_cpu_usage_sparkline = Sparkline::new((0.30, 0.64, 1.0));
     let live_cpu_temp_sparkline = Sparkline::new((0.24, 0.76, 0.67));
     let live_gpu_temp_sparkline = Sparkline::new((0.68, 0.48, 0.96));
     let live_memory_sparkline = Sparkline::new((0.93, 0.62, 0.25));
+    let live_gpu_usage_sparkline = Sparkline::new((0.30, 0.64, 1.0));
     for (card, sparkline) in [
         (&live_cpu_usage_card, &live_cpu_usage_sparkline),
         (&live_cpu_temp_card, &live_cpu_temp_sparkline),
@@ -1817,6 +2454,22 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         card.widget().append(sparkline.widget());
         live_performance_grid.insert(card.widget(), -1);
     }
+    live_cpu_power_card.add_css_class("dashboard-trend-card");
+    live_gpu_usage_card.add_css_class("dashboard-trend-card");
+    live_gpu_usage_sparkline.widget().set_content_height(42);
+    live_gpu_usage_sparkline
+        .widget()
+        .set_tooltip_text(Some("GPU utilization over the last 60 seconds"));
+    live_gpu_usage_sparkline
+        .widget()
+        .update_property(&[gtk::accessible::Property::Label(
+            "GPU utilization over the last 60 seconds",
+        )]);
+    live_gpu_usage_card
+        .widget()
+        .append(live_gpu_usage_sparkline.widget());
+    live_performance_grid.insert(live_cpu_power_card.widget(), -1);
+    live_performance_grid.insert(live_gpu_usage_card.widget(), -1);
     live_performance_body.append(&live_performance_grid);
 
     let (system_health_panel, system_health_body) =
@@ -2468,12 +3121,16 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let battery_power_card = MetricCard::new("Power");
     let battery_time_card = MetricCard::new("Time");
     let battery_source_card = MetricCard::new("Source");
+    let battery_design_capacity_card = MetricCard::new("Design Capacity");
+    let battery_full_capacity_card = MetricCard::new("Full-Charge Capacity");
     for card in [
         &battery_health_card,
         &battery_cycles_card,
         &battery_power_card,
         &battery_time_card,
         &battery_source_card,
+        &battery_design_capacity_card,
+        &battery_full_capacity_card,
     ] {
         card.add_css_class("metric-card-compact");
         battery_metrics.insert(card.widget(), -1);
@@ -2717,7 +3374,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     gpu_page.append(&gpu_clocks_group);
 
     let gpu_state_group = adw::PreferencesGroup::builder()
-        .title("Dependencies & Telemetry")
+        .title(GPU_STATE_GROUP_TITLE)
         .description(
             "Telemetry remains independent when optional ASUS control services are absent.",
         )
@@ -3137,6 +3794,32 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         });
     }
 
+    let save_diag_button = gtk::Button::with_label("Save redacted report…");
+    let save_diag_status = gtk::Label::new(None);
+    save_diag_status.set_xalign(1.0);
+    {
+        let gate = ExportGate::default();
+        let button = save_diag_button.downgrade();
+        let app = app.clone();
+        let status = save_diag_status.clone();
+        save_diag_button.connect_clicked(move |_| {
+            let Some(button) = button.upgrade() else {
+                return;
+            };
+            let Some(lease) = gate.start() else {
+                return;
+            };
+            button.set_sensitive(false);
+            let app = app.clone();
+            let status = status.clone();
+            let button_restore = RestoreExportButton(button);
+            glib::MainContext::default().spawn_local(async move {
+                let _button_restore = button_restore;
+                hold_export_lease(lease, save_issue_report(app.active_window(), status)).await;
+            });
+        });
+    }
+
     let diag_root = gtk::Box::new(gtk::Orientation::Vertical, 12);
     diag_root.set_margin_top(24);
     diag_root.set_margin_bottom(32);
@@ -3156,6 +3839,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         });
     }
     diag_root.append(&diag_setup_button);
+    diag_root.append(&save_diag_button);
+    diag_root.append(&save_diag_status);
     let diag_overview = gtk::FlowBox::new();
     diag_overview.set_selection_mode(gtk::SelectionMode::None);
     diag_overview.set_min_children_per_line(1);
@@ -3211,6 +3896,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
 
     let diag_report_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
     copy_diag_button.set_halign(gtk::Align::End);
+    save_diag_button.set_halign(gtk::Align::End);
     diag_report_box.append(&copy_diag_button);
     diag_report_box.append(&diag_scroller);
     let diag_report_expander = gtk::Expander::new(Some("Raw technical report"));
@@ -3277,7 +3963,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     about_page.append(&about_app_group);
 
     let lifecycle_group = adw::PreferencesGroup::builder()
-        .title("Startup & Tray")
+        .title(LIFECYCLE_GROUP_TITLE)
         .description("Window, tray, and login startup behavior.")
         .build();
 
@@ -3526,6 +4212,26 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     settings_page.append(&saved_profiles_group);
     let saved_profile_syncing = Rc::new(std::cell::Cell::new(false));
 
+    let backup_group = adw::PreferencesGroup::builder()
+        .title("Settings Backup")
+        .description(SETTINGS_BACKUP_DESCRIPTION)
+        .build();
+    let export_settings_button = gtk::Button::with_label("Export Settings…");
+    export_settings_button.add_css_class("suggested-action");
+    let export_settings_row = adw::ActionRow::builder()
+        .title("Create a private TOML backup")
+        .subtitle("A new file is created; an existing destination is never replaced.")
+        .build();
+    export_settings_row.add_suffix(&export_settings_button);
+    export_settings_row.set_activatable(false);
+    backup_group.add(&export_settings_row);
+    let export_settings_status = gtk::Label::new(None);
+    export_settings_status.set_xalign(0.0);
+    export_settings_status.set_wrap(true);
+    export_settings_status.add_css_class("dim-label");
+    backup_group.add(&export_settings_status);
+    settings_page.append(&backup_group);
+
     let automation_group = adw::PreferencesGroup::builder()
         .title("AC / Battery Automation")
         .description("After a stable power-source change, select a saved preset. Automation is opt-in; privileged, fan, lighting, and GPU actions are skipped.")
@@ -3630,7 +4336,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     };
     let shortcuts_group = adw::PreferencesGroup::builder()
         .title("Desktop Shortcuts")
-        .description(format!("Detected shortcut backend: {shortcut_backend}. ROG Helper does not register global keys or read keyboard events. Bind these semantic CLI commands in your desktop's shortcut settings.").as_str())
+        .description(format!("Detected shortcut backend: {shortcut_backend}. Your desktop manages these bindings. Bind these semantic CLI commands in your desktop's shortcut settings.").as_str())
         .build();
     for (title, command) in [
         ("Cycle performance profile", "rog-helper profile cycle"),
@@ -4103,8 +4809,16 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                         .is_some_and(|saved| saved != draft)
                 });
                 if dirty {
+                    let active = st
+                        .selected_saved_profile_id
+                        .as_ref()
+                        .and_then(|id| st.settings.profiles.iter().position(|profile| &profile.id == id))
+                        .map(|index| index as u32 + 1)
+                        .or(Some(0));
                     syncing.set(true);
-                    selector.set_active_id(st.selected_saved_profile_id.as_deref());
+                    if selector.active() != active {
+                        selector.set_active(active);
+                    }
                     syncing.set(false);
                     st.pending_toast = Some((
                         "Save profile changes before selecting another profile, or restore the edited fields.".into(),
@@ -4121,6 +4835,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                         .find(|profile| profile.id == id)
                         .cloned()
                 });
+                st.saved_profile_charge_limit_value = st
+                    .saved_profile_draft
+                    .as_ref()
+                    .and_then(|profile| profile.settings.battery_charge_limit)
+                    .unwrap_or(80);
                 st.mark_render_dirty();
             }
         });
@@ -4140,6 +4859,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 &platform,
                 &charge_enabled,
                 &charge_limit,
+                None,
             );
         });
     }
@@ -4158,6 +4878,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 &platform,
                 &charge_enabled,
                 &charge_limit,
+                None,
             );
         });
     }
@@ -4168,7 +4889,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         let platform = saved_profile_platform.clone();
         let charge_enabled = saved_profile_charge_enabled.clone();
         let charge_limit = saved_profile_charge_limit.clone();
-        saved_profile_charge_enabled.connect_state_set(move |_, _| {
+        saved_profile_charge_enabled.connect_state_set(move |_, active| {
             sync_saved_profile_form(
                 &shared,
                 &syncing,
@@ -4176,6 +4897,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 &platform,
                 &charge_enabled,
                 &charge_limit,
+                Some(active),
             );
             glib::Propagation::Proceed
         });
@@ -4195,6 +4917,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 &platform,
                 &charge_enabled,
                 &charge_limit,
+                None,
             );
         });
     }
@@ -4212,11 +4935,16 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 &charge_limit,
                 false,
             );
+            let reset_creation_draft = shared
+                .lock()
+                .ok()
+                .is_some_and(|st| st.selected_saved_profile_id.is_none());
             queue_saved_profile_action(
                 &shared,
                 PendingSavedProfileAction::Create {
                     name: name.text().trim().to_string(),
                     settings,
+                    reset_creation_draft,
                 },
             );
         });
@@ -4240,6 +4968,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 PendingSavedProfileAction::Create {
                     name: name.text().trim().to_string(),
                     settings,
+                    reset_creation_draft: false,
                 },
             );
         });
@@ -4311,6 +5040,32 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         });
     }
     {
+        let gate = ExportGate::default();
+        let button = export_settings_button.downgrade();
+        let app = app.clone();
+        let status = export_settings_status.clone();
+        export_settings_button.connect_clicked(move |_| {
+            let Some(button) = button.upgrade() else {
+                return;
+            };
+            let Some(lease) = gate.start() else {
+                return;
+            };
+            button.set_sensitive(false);
+            let button_restore = RestoreExportButton(button);
+            let app = app.clone();
+            let status = status.clone();
+            glib::MainContext::default().spawn_local(async move {
+                let _button_restore = button_restore;
+                hold_export_lease(
+                    lease,
+                    save_settings_backup_from_chooser(app.active_window(), status),
+                )
+                .await;
+            });
+        });
+    }
+    {
         let shared = shared.clone();
         let app = app.clone();
         quit_app_button.connect_clicked(move |_| {
@@ -4339,7 +5094,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     }
     {
         let shared = shared.clone();
-        let fallback_releases_url = app_metadata.releases_url.clone();
+        let repository_url = app_metadata.repository_url.clone();
         update_action_button.connect_clicked(move |_| {
             let release_page_url = {
                 let mut st = match shared.lock() {
@@ -4352,16 +5107,16 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 st.update_state.last_result_text =
                     format!("{UPDATE_SIGNATURE_REQUIRED_MESSAGE} Opening the latest release page for manual download.");
                 st.mark_render_dirty();
-                st.update_state
-                    .release_page_url
-                    .clone()
-                    .or_else(|| fallback_releases_url.clone())
+                st.update_state.release_page_url.clone()
             };
 
-            if let Some(url) = release_page_url {
+            if let Some(url) = release_page_url_for_update(
+                repository_url.as_deref(),
+                release_page_url.as_deref(),
+            ) {
                 open_uri_with_feedback(
                     &shared,
-                    &url,
+                    url.as_str(),
                     "Unable to open the latest release page right now.",
                 );
             } else if let Ok(mut st) = shared.lock() {
@@ -5043,27 +5798,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     fan_mode_combo.set_tooltip_text(Some(
         "Mode selection is unavailable because no writable fan-control endpoint was confirmed.",
     ));
-    let fan_mode_row = adw::ActionRow::builder()
-        .title("Mode")
-        .subtitle("Auto / BIOS Default is active.")
-        .build();
-    fan_mode_row.add_suffix(&fan_mode_combo);
-    fan_mode_row.set_activatable(false);
-    fans_controls.append(&fan_mode_row);
-
     let fan_sync_switch = gtk::Switch::new();
     fan_sync_switch.set_valign(gtk::Align::Center);
     fan_sync_switch.set_active(app_settings.controls.fan_sync_enabled);
     fan_sync_switch.set_tooltip_text(Some(
         "Sync fans is unavailable until more than one controllable fan is detected.",
     ));
-    let fan_sync_row = adw::ActionRow::builder()
-        .title("Sync Fans")
-        .subtitle("Use one setting for every controllable fan.")
-        .build();
-    fan_sync_row.add_suffix(&fan_sync_switch);
-    fan_sync_row.set_activatable(false);
-    fans_controls.append(&fan_sync_row);
     {
         let shared = shared.clone();
         fan_sync_switch.connect_state_set(move |_, enabled| {
@@ -5098,13 +5838,6 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     style_inline_control_box(&fan_manual_box);
     fan_manual_box.append(&fan_manual_scale);
     fan_manual_box.append(&fan_manual_apply);
-    let fan_manual_row = adw::ActionRow::builder()
-        .title("Manual Speed")
-        .subtitle("Manual percentage control is unavailable until a writable backend is detected.")
-        .build();
-    fan_manual_row.add_suffix(&fan_manual_box);
-    fan_manual_row.set_activatable(false);
-    fans_controls.append(&fan_manual_row);
     {
         let shared = shared.clone();
         let fan_manual_scale = fan_manual_scale.clone();
@@ -5166,13 +5899,6 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         ));
         fans_boost_box.append(button);
     }
-    let fan_boost_row = adw::ActionRow::builder()
-        .title("Full Speed Boost")
-        .subtitle("Boost is time-limited and restores Auto when the timer ends.")
-        .build();
-    fan_boost_row.add_suffix(&fans_boost_box);
-    fan_boost_row.set_activatable(false);
-    fans_controls.append(&fan_boost_row);
     for (button, duration_seconds) in [
         (fan_boost_5.clone(), 300_u64),
         (fan_boost_10.clone(), 600_u64),
@@ -5212,13 +5938,15 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     style_inline_control_box(&fans_action_box);
     fans_action_box.append(&fan_auto_button);
     fans_action_box.append(&fan_copy_diag_button);
-    let fan_auto_row = adw::ActionRow::builder()
-        .title("BIOS Default")
-        .subtitle("Return controllable fans to firmware/backend automatic mode.")
-        .build();
-    fan_auto_row.add_suffix(&fans_action_box);
-    fan_auto_row.set_activatable(false);
-    fans_controls.append(&fan_auto_row);
+    let fan_rows = build_fan_action_rows(
+        &fans_controls,
+        &fan_mode_combo,
+        &fan_sync_switch,
+        &fan_manual_box,
+        &fans_boost_box,
+        &fans_action_box,
+    );
+    let [fan_mode_row, fan_sync_row, fan_manual_row, fan_boost_row, _] = fan_rows.rows;
     {
         let shared = shared.clone();
         fan_auto_button.connect_clicked(move |_| {
@@ -5893,20 +6621,14 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     stack.add_titled_with_icon(&gpu, Some("gpu"), "GPU", ICON_GPU);
     stack.add_titled_with_icon(&battery, Some("battery"), "Battery", ICON_BATTERY);
     stack.add_titled_with_icon(&ram, Some("ram"), "Memory", ICON_RAM);
-    let storage_page = StoragePage::new(
-        {
-            let shared = shared.clone();
-            move || {
-                if let Ok(mut state) = shared.lock() {
-                    state.pending_storage_diagnostics = true;
-                }
+    let storage_page = StoragePage::new({
+        let shared = shared.clone();
+        move || {
+            if let Ok(mut state) = shared.lock() {
+                state.pending_storage_diagnostics = true;
             }
-        },
-        {
-            let shared = shared.clone();
-            move || mark_ui_render_dirty(&shared)
-        },
-    );
+        }
+    });
     stack.add_titled_with_icon(
         storage_page.widget(),
         Some("storage"),
@@ -5983,9 +6705,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         },
     ];
     let view = shell::build_shell(&stack, &connection_status, &navigation_items, APP_ICON_NAME);
-    if !app_settings.ui.setup_assistant_completed {
-        stack.set_visible_child_name("setup");
-    }
+    stack.set_visible_child_name("dashboard");
 
     let toast_overlay = adw::ToastOverlay::new();
     toast_overlay.set_child(Some(&view));
@@ -5998,6 +6718,22 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         .build();
     win.set_icon_name(Some(APP_ICON_NAME));
     win.set_content(Some(&toast_overlay));
+    shortcuts::install(&win, &shared);
+
+    let click_shared = shared.clone();
+    let interaction_click = gtk::GestureClick::new();
+    interaction_click.connect_pressed(move |_, _, _, _| {
+        mark_window_interacted(&click_shared);
+    });
+    win.add_controller(interaction_click);
+    let key_shared = shared.clone();
+    let interaction_key = gtk::EventControllerKey::new();
+    interaction_key.set_propagation_phase(gtk::PropagationPhase::Capture);
+    interaction_key.connect_key_pressed(move |_, _, _, _| {
+        mark_window_interacted(&key_shared);
+        glib::Propagation::Proceed
+    });
+    win.add_controller(interaction_key);
 
     {
         let stack = stack.clone();
@@ -6020,39 +6756,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         let app_clone = app.clone();
         win.connect_close_request(move |window| {
             let _keepalive = &app_keepalive;
-            let (close_behavior, tray_available) = shared
-                .lock()
-                .map(|st| (st.settings.ui.close_behavior, st.tray_available))
-                .unwrap_or((CloseBehavior::ExitApplication, Some(false)));
-
-            if close_behavior == CloseBehavior::MinimizeToTray && tray_available != Some(false) {
-                window.hide();
-                if let Ok(mut st) = shared.lock() {
-                    if !st.settings.ui.close_to_tray_hint_shown {
-                        st.settings.ui.close_to_tray_hint_shown = true;
-                        st.pending_toast = Some((
-                            "rog-helper is still running in the tray.".to_string(),
-                            false,
-                        ));
-                        st.pending_config_save = Some(st.settings.clone());
-                    }
-                }
-            } else if let Ok(mut st) = shared.lock() {
-                st.quit = true;
-                app_clone.quit();
-            } else {
-                app_clone.quit();
-            }
-
-            glib::Propagation::Stop
+            handle_window_close(window, &shared, &app_clone)
         });
     }
 
-    if start_hidden {
-        win.hide();
-    } else {
-        win.present();
-    }
+    win.present();
 
     {
         let stack = stack.clone();
@@ -6115,6 +6823,35 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             glib::ControlFlow::Continue
         });
     }
+    let mut rendered_saved_profiles = Vec::new();
+    let mut rendered_automation_profiles = [Vec::new(), Vec::new(), Vec::new()];
+    {
+        let shared = shared.clone();
+        let row = close_behavior_row.clone();
+        let previous = std::rc::Rc::new(std::cell::Cell::new(None::<TrayAvailability>));
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            let availability = shared
+                .lock()
+                .map(|state| state.tray_window.availability())
+                .unwrap_or(TrayAvailability::Unknown);
+            if previous.get() != Some(availability) {
+                row.set_subtitle(match availability {
+                    TrayAvailability::Unknown | TrayAvailability::RegistrationPending => {
+                        "Checking system tray availability."
+                    }
+                    TrayAvailability::Registered => "Choose what the window close button does.",
+                    TrayAvailability::WatcherUnavailable
+                    | TrayAvailability::HostUnavailable
+                    | TrayAvailability::HostDisconnected
+                    | TrayAvailability::RegistrationFailed => {
+                        "System tray unavailable. The main window will remain visible."
+                    }
+                });
+                previous.set(Some(availability));
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     glib::timeout_add_local(Duration::from_millis(250), move || {
         let (
             telemetry,
@@ -6166,10 +6903,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             display_action_in_progress,
             selected_saved_profile_id,
             saved_profile_draft,
+            saved_profile_charge_limit_value,
+            saved_profile_creation_draft,
             saved_profile_action_in_progress,
             show_window,
-            show_about,
-            show_gpu_page,
+            hide_window,
+            pending_tray_navigation,
             pending_toast,
             quit,
             render_revision,
@@ -6180,10 +6919,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             };
             let show_window = st.show_window;
             st.show_window = false;
-            let show_about = st.show_about;
-            st.show_about = false;
-            let show_gpu_page = st.show_gpu_page;
-            st.show_gpu_page = false;
+            if show_window {
+                st.tray_window.window_shown();
+            }
+            let hide_window = st.hide_window;
+            st.hide_window = false;
+            let pending_tray_navigation = take_tray_navigation_request(&mut st);
             let pending_toast = st.pending_toast.take();
             (
                 st.telemetry.clone(),
@@ -6235,26 +6976,29 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 st.display_action_in_progress,
                 st.selected_saved_profile_id.clone(),
                 st.saved_profile_draft.clone(),
+                st.saved_profile_charge_limit_value,
+                st.saved_profile_creation_draft.clone(),
                 st.saved_profile_action_in_progress,
                 show_window,
-                show_about,
-                show_gpu_page,
+                hide_window,
+                pending_tray_navigation,
                 pending_toast,
                 st.quit,
                 st.render_revision,
             )
         };
 
+        if let Some(request) = pending_tray_navigation {
+            let page_id = match request {
+                TrayNavigationRequest::Page(page) => page.id(),
+                TrayNavigationRequest::About => "about",
+            };
+            stack_clone.set_visible_child_name(page_id);
+        }
         if show_window {
-            win_clone.present();
-        }
-        if show_about {
-            stack_clone.set_visible_child_name("about");
-            win_clone.present();
-        }
-        if show_gpu_page {
-            stack_clone.set_visible_child_name("gpu");
-            win_clone.present();
+            apply_window_effect(&win_clone, WindowEffect::Restore);
+        } else if hide_window {
+            apply_window_effect(&win_clone, WindowEffect::Hide);
         }
         if let Some((msg, is_error)) = pending_toast {
             let toast = adw::Toast::new(&msg);
@@ -6414,7 +7158,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 .unwrap_or(0) as f64,
         );
         automation_syncing.set(true);
-        for (selector, selected) in [
+        for (index, (selector, selected)) in [
             (
                 &automation_ac_profile,
                 settings.automation.ac_profile_id.as_deref(),
@@ -6427,13 +7171,32 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 &automation_recovery_profile,
                 settings.automation.battery_recovery_profile_id.as_deref(),
             ),
-        ] {
-            selector.remove_all();
-            selector.append(Some("none"), "Choose a preset…");
-            for profile in &settings.profiles {
-                selector.append(Some(&profile.id), &profile.name);
-            }
-            selector.set_active_id(selected.or(Some("none")));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut items = vec![(Some("none".into()), "Choose a preset…".into())];
+            items.extend(
+                settings
+                    .profiles
+                    .iter()
+                    .map(|profile| (Some(profile.id.clone()), profile.name.clone())),
+            );
+            let active = selected
+                .and_then(|id| {
+                    settings
+                        .profiles
+                        .iter()
+                        .position(|profile| profile.id == id)
+                })
+                .map(|index| Some(index as u32 + 1))
+                .unwrap_or(Some(0));
+            sync_combo_box_text_items(
+                selector,
+                &mut rendered_automation_profiles[index],
+                &items,
+                active,
+            );
         }
         automation_syncing.set(false);
         let last_transition = automation_status
@@ -6504,25 +7267,42 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             automation_status.last_result, automation_status.retry_status, component_results
         ));
         automation_resume.set_sensitive(automation_can_resume(&automation_status.state));
+        let mut profile_items = vec![(None, "New profile".into())];
+        profile_items.extend(
+            settings
+                .profiles
+                .iter()
+                .map(|profile| (Some(profile.id.clone()), profile.name.clone())),
+        );
+        let profile_active = selected_saved_profile_id
+            .as_ref()
+            .and_then(|id| {
+                settings
+                    .profiles
+                    .iter()
+                    .position(|profile| &profile.id == id)
+            })
+            .map(|index| Some(index as u32 + 1))
+            .unwrap_or(Some(0));
         saved_profile_syncing.set(true);
-        saved_profile_select.remove_all();
-        for profile in &settings.profiles {
-            saved_profile_select.append(Some(&profile.id), &profile.name);
-        }
-        saved_profile_select.set_active_id(selected_saved_profile_id.as_deref());
+        sync_combo_box_text_items(
+            &saved_profile_select,
+            &mut rendered_saved_profiles,
+            &profile_items,
+            profile_active,
+        );
+        sync_saved_profile_editor_widgets(
+            &saved_profile_syncing,
+            &saved_profile_name,
+            &saved_profile_platform,
+            &saved_profile_charge_enabled,
+            &saved_profile_charge_limit,
+            saved_profile_draft
+                .as_ref()
+                .map(|profile| (profile, saved_profile_charge_limit_value)),
+            &saved_profile_creation_draft,
+        );
         if let Some(draft) = saved_profile_draft.as_ref() {
-            saved_profile_name.set_text(&draft.name);
-            saved_profile_platform.set_active_id(Some(match draft.settings.platform_profile {
-                Some(PerformanceProfile::Silent) => "silent",
-                Some(PerformanceProfile::Balanced) => "balanced",
-                Some(PerformanceProfile::Turbo) => "turbo",
-                _ => "unchanged",
-            }));
-            saved_profile_charge_enabled.set_active(draft.settings.battery_charge_limit.is_some());
-            saved_profile_charge_limit.set_sensitive(draft.settings.battery_charge_limit.is_some());
-            if let Some(limit) = draft.settings.battery_charge_limit {
-                saved_profile_charge_limit.set_value(limit as f64);
-            }
             let mut details = Vec::new();
             for (role, control) in &draft.settings.fan_controls {
                 let label = match role {
@@ -6588,10 +7368,6 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             };
             saved_profile_summary.set_text(&profile_summary);
         } else {
-            saved_profile_name.set_text("");
-            saved_profile_platform.set_active_id(Some("unchanged"));
-            saved_profile_charge_enabled.set_active(false);
-            saved_profile_charge_limit.set_sensitive(false);
             saved_profile_summary.set_text(
                 "No profile selected. Create a preset with a name; nothing is applied to hardware.",
             );
@@ -6645,9 +7421,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         live_gpu_temp_sparkline.set_samples(&gpu_temp_history);
         gpu_temp_graph.set_samples(&gpu_temp_history);
         gpu_usage_graph.set_samples(&gpu_usage_history);
-        gpu_history_group
-            .set_visible(!gpu_temp_history.is_empty() || !gpu_usage_history.is_empty());
+        gpu_history_group.set_visible(gpu_history_has_finite_samples(
+            &gpu_temp_history,
+            &gpu_usage_history,
+        ));
         live_memory_sparkline.set_samples(&memory_usage_history);
+        live_gpu_usage_sparkline.set_samples(&gpu_usage_history);
 
         connection_status.remove_css_class("connected");
         connection_status.remove_css_class("disconnected");
@@ -7386,12 +8165,18 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             cpu_card.set_subtitle(cpu.as_ref().map(cpu_dashboard_summary).as_deref());
 
             if let Some(v) = t.gpu_temp_c {
-                gpu_card.set_value(format!("{v:.1}"));
-                gpu_card.set_unit(Some("°C"));
-                gpu_temp_gauge.set_temp(Some(v));
                 gpu_page_temp_card.set_value(format!("{v:.1}"));
                 gpu_page_temp_card.set_unit(Some("°C"));
                 gpu_page_temp_card.set_status_chip(Some("Telemetry available"));
+            } else {
+                gpu_page_temp_card.set_value("—");
+                gpu_page_temp_card.set_unit(None);
+                gpu_page_temp_card.set_status_chip(Some("Telemetry unavailable"));
+            }
+            if let Some(v) = dashboard_fresh_sample(t.gpu_temp_c, daemon_error.is_none()) {
+                gpu_card.set_value(format!("{v:.1}"));
+                gpu_card.set_unit(Some("°C"));
+                gpu_temp_gauge.set_temp(Some(v));
                 gpu_card.set_status_chip(Some("Telemetry available"));
                 live_gpu_temp_card.set_value(format!("{v:.1}"));
                 live_gpu_temp_card.set_unit(Some("°C"));
@@ -7400,15 +8185,20 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 gpu_card.set_value("--");
                 gpu_card.set_unit(None);
                 gpu_temp_gauge.set_temp(None);
-                gpu_page_temp_card.set_value("—");
-                gpu_page_temp_card.set_unit(None);
-                gpu_page_temp_card.set_status_chip(Some("Telemetry unavailable"));
-                gpu_card.set_status_chip(Some("Telemetry unavailable"));
+                gpu_card.set_status_chip(Some(if daemon_error.is_some() {
+                    "Daemon offline"
+                } else {
+                    "Telemetry unavailable"
+                }));
                 live_gpu_temp_card.set_value("—");
                 live_gpu_temp_card.set_unit(None);
                 thermal_gpu.set_text("GPU  —");
             }
-            gpu_card.set_subtitle(Some(&gpu_dashboard_summary(&t, gpu_mode.as_deref())));
+            gpu_card.set_subtitle(Some(&gpu_dashboard_summary(
+                &t,
+                gpu_mode.as_deref(),
+                daemon_error.is_none(),
+            )));
             if let Some(value) = t.gpu_usage_percent {
                 gpu_page_usage_card.set_value(format!("{value:.0}"));
                 gpu_page_usage_card.set_unit(Some("%"));
@@ -7417,6 +8207,16 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 gpu_page_usage_card.set_value("—");
                 gpu_page_usage_card.set_unit(None);
                 gpu_page_usage_card.set_status_chip(Some("Unavailable"));
+            }
+            if let Some(value) = dashboard_fresh_sample(t.gpu_usage_percent, daemon_error.is_none())
+            {
+                live_gpu_usage_card.set_value(format!("{value:.0}"));
+                live_gpu_usage_card.set_unit(Some("%"));
+                live_gpu_usage_card.set_status_chip(Some("Reporting"));
+            } else {
+                live_gpu_usage_card.set_value("—");
+                live_gpu_usage_card.set_unit(None);
+                live_gpu_usage_card.set_status_chip(Some("Unavailable"));
             }
             match (t.gpu_vram_used_bytes, t.gpu_vram_total_bytes) {
                 (Some(used), Some(total)) if total > 0 => {
@@ -7656,6 +8456,23 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                     .unwrap_or_else(|| "—".to_string()),
             );
             battery_health_card.set_unit(t.battery_health_percent.map(|_| "%"));
+            if let Some((design, full_charge, unit)) =
+                battery_capacity_display(t.battery_capacity, daemon_error.is_none())
+            {
+                battery_design_capacity_card.set_value(design);
+                battery_design_capacity_card.set_unit(Some(unit));
+                battery_design_capacity_card.set_status_chip(Some("Reporting"));
+                battery_full_capacity_card.set_value(full_charge);
+                battery_full_capacity_card.set_unit(Some(unit));
+                battery_full_capacity_card.set_status_chip(Some("Reporting"));
+            } else {
+                battery_design_capacity_card.set_value("—");
+                battery_design_capacity_card.set_unit(None);
+                battery_design_capacity_card.set_status_chip(Some("Unavailable"));
+                battery_full_capacity_card.set_value("—");
+                battery_full_capacity_card.set_unit(None);
+                battery_full_capacity_card.set_status_chip(Some("Unavailable"));
+            }
             battery_cycles_card.set_value(
                 t.battery_cycle_count
                     .map(|v| v.to_string())
@@ -7811,6 +8628,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             batt_card.set_value("—");
             batt_card.set_unit(None);
             batt_card.set_subtitle(Some("Waiting for telemetry"));
+            battery_design_capacity_card.set_value("—");
+            battery_design_capacity_card.set_unit(None);
+            battery_design_capacity_card.set_status_chip(Some("Unavailable"));
+            battery_full_capacity_card.set_value("—");
+            battery_full_capacity_card.set_unit(None);
+            battery_full_capacity_card.set_status_chip(Some("Unavailable"));
             power_card.set_value("—");
             power_card.set_subtitle(Some("Waiting for telemetry"));
             fans_card.set_value("—");
@@ -7854,9 +8677,24 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             live_cpu_temp_card.set_unit(None);
             live_gpu_temp_card.set_value("—");
             live_gpu_temp_card.set_unit(None);
+            live_gpu_usage_card.set_value("—");
+            live_gpu_usage_card.set_unit(None);
+            live_gpu_usage_card.set_status_chip(Some("Unavailable"));
+            live_cpu_power_card.set_value("—");
+            live_cpu_power_card.set_unit(None);
+            live_cpu_power_card.set_status_chip(Some("Unavailable"));
             live_memory_card.set_value("—");
             live_memory_card.set_unit(None);
         }
+
+        render_cpu_package_power_cards(
+            &cpu_card_power,
+            &live_cpu_power_card,
+            cpu.as_ref(),
+            daemon_error.is_none(),
+            now_ms(),
+            cpu_caps.has_package_power,
+        );
 
         // CPU page + cards.
         if let Some(cpu_data) = cpu.as_ref() {
@@ -7877,17 +8715,6 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 cpu_card_usage.set_unit(None);
                 live_cpu_usage_card.set_value("—");
                 live_cpu_usage_card.set_unit(None);
-            }
-            if let Some(v) = cpu_data.package_power_w {
-                cpu_card_power.widget().set_visible(true);
-                cpu_card_power.set_value(format!("{v:.1}"));
-                cpu_card_power.set_unit(Some("W"));
-            } else {
-                cpu_card_power
-                    .widget()
-                    .set_visible(cpu_caps.has_package_power);
-                cpu_card_power.set_value("--");
-                cpu_card_power.set_unit(None);
             }
             if let Some(v) = cpu_data.avg_freq_mhz {
                 cpu_card_clock.set_value(format!("{:.2}", v / 1000.0));
@@ -8211,7 +9038,6 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         } else {
             cpu_card_temp.set_value("--");
             cpu_card_usage.set_value("--");
-            cpu_card_power.set_value("--");
             cpu_card_clock.set_value("--");
             cpu_card.set_status_chip(Some("Telemetry unavailable"));
             live_cpu_usage_card.set_value("—");
@@ -8660,7 +9486,9 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             lighting_current.set_text(&lighting_current_label(l));
             lighting_mode.set_text(&lighting_mode_label(l));
             lighting_rgb_current.set_text(&lighting_rgb_current_label(l));
-            lighting_rgb_capability.set_text(if l.supports_rgb {
+            lighting_rgb_capability.set_text(if native_rgb_write_blocked(l) {
+                "Detected · writes disabled"
+            } else if l.supports_rgb {
                 "Available"
             } else {
                 "Not available"
@@ -8669,7 +9497,9 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             lighting_per_key_capability.set_text(&lighting_topology_capability_text(l, false));
             lighting_device_group.set_title(&lighting_device_title(l));
             lighting_device_backend.set_text(&lighting_backend_label(l));
-            lighting_device_rgb.set_text(if l.supports_rgb {
+            lighting_device_rgb.set_text(if native_rgb_write_blocked(l) {
+                "Detected · writes disabled"
+            } else if l.supports_rgb {
                 "Supported"
             } else {
                 "Not supported"
@@ -8677,6 +9507,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             lighting_device_effects.set_text(&l.supported_modes.len().to_string());
             lighting_device_control.set_text(if l.authorization_required && l.can_set {
                 "Available · authentication on Apply"
+            } else if native_rgb_write_blocked(l) && l.can_set {
+                "Keyboard brightness only"
             } else if l.can_set {
                 "Available"
             } else {
@@ -8687,7 +9519,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
 
             brightness_scale.set_range(0.0, l.max_brightness as f64);
             let can_set = l.can_set;
-            let capability_title = if l.authorization_required {
+            let native_rgb_blocked = native_rgb_write_blocked(l);
+            let effect_controls_writable = lighting_effect_controls_writable(l);
+            let capability_title = if native_rgb_blocked {
+                lighting_readiness_message(l)
+            } else if l.authorization_required {
                 "Administrator authorization required when applying".to_string()
             } else if l.authorization == "denied" {
                 "Administrator authorization was denied".to_string()
@@ -8697,8 +9533,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 lighting_readiness_message(l)
             };
             lighting_capability_banner.set_title(&capability_title);
-            lighting_capability_banner
-                .set_revealed(!can_set || l.authorization_required || l.authorization == "denied");
+            lighting_capability_banner.set_revealed(
+                native_rgb_blocked
+                    || !can_set
+                    || l.authorization_required
+                    || l.authorization == "denied",
+            );
             brightness_row.set_visible(l.supports_brightness);
             brightness_scale.set_sensitive(can_set && l.supports_brightness);
             brightness_row.set_subtitle(&lighting_brightness_subtitle(
@@ -8718,7 +9558,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
 
             let modes = l.supported_modes.clone();
             mode_row.set_visible(l.supports_modes && !modes.is_empty());
-            mode_combo.set_sensitive(can_set && l.supports_modes && !modes.is_empty());
+            mode_combo
+                .set_sensitive(effect_controls_writable && l.supports_modes && !modes.is_empty());
             if !mode_combo.is_focus() {
                 let mut last = last_supported_modes.borrow_mut();
                 if *last != modes {
@@ -8738,22 +9579,23 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
 
             let show_primary_colour =
                 l.supports_rgb && lighting_mode_supports_primary_colour(&selected_mode);
-            rgb_button.set_sensitive(can_set && show_primary_colour);
-            rgb_hex_entry.set_sensitive(can_set && show_primary_colour);
+            rgb_button.set_sensitive(effect_controls_writable && show_primary_colour);
+            rgb_hex_entry.set_sensitive(effect_controls_writable && show_primary_colour);
             rgb_row.set_visible(show_primary_colour);
             quick_colour_row.set_visible(show_primary_colour);
+            quick_colour_row.set_sensitive(effect_controls_writable && show_primary_colour);
             secondary_rgb_row.set_visible(
                 l.supports_rgb && lighting_mode_supports_secondary_colour(&selected_mode),
             );
-            secondary_rgb_button.set_sensitive(can_set && l.supports_rgb);
-            secondary_rgb_hex_entry.set_sensitive(can_set && l.supports_rgb);
+            secondary_rgb_button.set_sensitive(effect_controls_writable && l.supports_rgb);
+            secondary_rgb_hex_entry.set_sensitive(effect_controls_writable && l.supports_rgb);
 
             let speeds = l.supported_speeds.clone();
             let show_speed = l.supports_speed
                 && !speeds.is_empty()
                 && lighting_mode_supports_speed(&selected_mode);
             speed_row.set_visible(show_speed);
-            speed_combo.set_sensitive(can_set && show_speed);
+            speed_combo.set_sensitive(effect_controls_writable && show_speed);
             if !speed_combo.is_focus() {
                 let mut last = last_supported_speeds.borrow_mut();
                 if *last != speeds {
@@ -8775,7 +9617,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             let show_direction =
                 !directions.is_empty() && lighting_mode_supports_direction(&selected_mode);
             direction_row.set_visible(show_direction);
-            direction_combo.set_sensitive(can_set && show_direction);
+            direction_combo.set_sensitive(effect_controls_writable && show_direction);
             if !direction_combo.is_focus() {
                 let mut last = last_supported_directions.borrow_mut();
                 if *last != directions {
@@ -8796,7 +9638,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             let zones = l.supported_zones.clone();
             let show_zones = l.supports_zones && !zones.is_empty();
             zone_row.set_visible(show_zones);
-            zone_combo.set_sensitive(can_set && show_zones);
+            zone_combo.set_sensitive(effect_controls_writable && show_zones);
             if !zone_combo.is_focus() {
                 let mut last = last_supported_zones.borrow_mut();
                 if *last != zones {
@@ -8846,17 +9688,26 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 lighting_preview.queue_draw();
             }
             let dirty = lighting_draft.borrow().as_ref() != lighting_baseline.borrow().as_ref();
-            let valid_hex = (!show_primary_colour
+            let valid_hex = (!effect_controls_writable
+                || !show_primary_colour
                 || rgb_hex_to_rgba(&rgb_hex_entry.text()).is_some())
-                && (!secondary_rgb_row.is_visible()
+                && (!effect_controls_writable
+                    || !secondary_rgb_row.is_visible()
                     || rgb_hex_to_rgba(&secondary_rgb_hex_entry.text()).is_some());
-            apply_lighting.set_sensitive(
-                can_set
-                    && has_visible_controls
-                    && dirty
-                    && valid_hex
-                    && !lighting_apply_in_progress,
-            );
+            let brightness_dirty = lighting_draft
+                .borrow()
+                .as_ref()
+                .zip(lighting_baseline.borrow().as_ref())
+                .is_some_and(|(draft, baseline)| draft.brightness != baseline.brightness);
+            apply_lighting.set_sensitive(lighting_apply_allowed(
+                can_set,
+                has_visible_controls,
+                dirty,
+                valid_hex,
+                lighting_apply_in_progress,
+                effect_controls_writable,
+                brightness_dirty,
+            ));
             reset_lighting.set_sensitive(dirty && !lighting_apply_in_progress);
             apply_lighting.set_label(if lighting_apply_in_progress {
                 "Applying…"
@@ -8877,7 +9728,15 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 "No pending changes".to_string()
             };
             lighting_pending_summary.set_text(&pending_summary);
-            lighting_rgb_note.set_visible(!l.supports_rgb);
+            if native_rgb_blocked {
+                lighting_rgb_note.set_text(
+                    "Native RGB control is unavailable pending physical hardware validation.",
+                );
+            } else if !l.supports_rgb {
+                lighting_rgb_note
+                    .set_text("RGB effects are not exposed by the current lighting backend.");
+            }
+            lighting_rgb_note.set_visible(!l.supports_rgb || native_rgb_blocked);
             rgb_row.set_subtitle(&lighting_rgb_subtitle(Some(l), &caps.kbd_backlight_access));
             let apply_subtitle = if lighting_apply_in_progress {
                 "Sending the staged command through the keyboard backend.".to_string()
@@ -8911,6 +9770,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             lighting_device_rgb.set_text("Unavailable");
             lighting_device_effects.set_text("0");
             lighting_device_control.set_text("Unavailable");
+            lighting_rgb_note
+                .set_text("RGB effects are not exposed by the current lighting backend.");
             brightness_scale.set_range(0.0, 3.0);
             if !brightness_scale.is_focus() {
                 brightness_scale.set_value(0.0);
@@ -9026,25 +9887,30 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                 summary: "rog-helper".to_string(),
             };
 
-            // If SNI is missing (common on GNOME without an extension), continue without a tray.
             let tray_handle = match tray.assume_sni_available(true).spawn().await {
-                Ok(h) => Some(h),
+                Ok(handle) => {
+                    apply_tray_availability(&shared, TrayAvailability::RegistrationPending);
+                    Some(handle)
+                }
                 Err(e) => {
                     warn!("tray unavailable: {e}");
+                    apply_tray_availability(&shared, TrayAvailability::RegistrationFailed);
                     None
                 }
             };
-            if let Ok(mut st) = shared.lock() {
-                st.tray_available = Some(tray_handle.is_some());
-                if tray_handle.is_none()
-                    && st.settings.ui.close_behavior == CloseBehavior::MinimizeToTray
+            let publish_shared = shared.clone();
+            let item_name_prefix = format!("org.kde.StatusNotifierItem-{}-", std::process::id());
+            tokio::spawn(async move {
+                let failed_shared = publish_shared.clone();
+                if let Err(error) = tray_lifecycle::monitor(item_name_prefix, move |availability| {
+                    apply_tray_availability(&publish_shared, availability);
+                })
+                .await
                 {
-                    st.show_window = true;
-                    st.pending_toast =
-                        Some(("Tray is unavailable; keeping the main window open.".to_string(), true));
+                    warn!("failed to monitor StatusNotifierWatcher: {error}");
+                    apply_tray_availability(&failed_shared, TrayAvailability::RegistrationFailed);
                 }
-                st.mark_render_dirty();
-            }
+            });
 
             match fetch_configuration().await {
                 Ok(config) => {
@@ -9087,6 +9953,9 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                                 st.pending_config_save = None;
                                 st.selected_saved_profile_id = None;
                                 st.saved_profile_draft = None;
+                                st.saved_profile_charge_limit_value = 80;
+                                st.saved_profile_creation_draft =
+                                    SavedProfileCreationDraft::default();
                                 st.pending_toast =
                                     Some(("Settings reset to defaults.".to_string(), false));
                                 st.mark_render_dirty();
@@ -9187,6 +10056,13 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                     .ok()
                     .and_then(|mut st| st.pending_saved_profile_action.take());
                 if let Some(action) = pending_saved_profile_action {
+                    let reset_creation_draft = matches!(
+                        &action,
+                        PendingSavedProfileAction::Create {
+                            reset_creation_draft: true,
+                            ..
+                        }
+                    );
                     let result = submit_saved_profile_action(action).await;
                     if let Ok(mut st) = shared.lock() {
                         st.saved_profile_action_in_progress = false;
@@ -9204,7 +10080,15 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                                     st.settings.profiles.push(profile.clone());
                                 }
                                 st.selected_saved_profile_id = Some(profile.id.clone());
+                                st.saved_profile_charge_limit_value = profile
+                                    .settings
+                                    .battery_charge_limit
+                                    .unwrap_or(80);
                                 st.saved_profile_draft = Some(profile);
+                                if reset_creation_draft {
+                                    st.saved_profile_creation_draft =
+                                        SavedProfileCreationDraft::default();
+                                }
                                 st.pending_toast = Some(("Saved profile updated. Hardware was not changed.".into(), false));
                                 let profiles = st.settings.profiles.clone();
                                 if let Some(pending) = st.pending_config_save.as_mut() {
@@ -9218,6 +10102,11 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                                 }
                                 st.selected_saved_profile_id = st.settings.profiles.first().map(|profile| profile.id.clone());
                                 st.saved_profile_draft = st.settings.profiles.first().cloned();
+                                st.saved_profile_charge_limit_value = st
+                                    .saved_profile_draft
+                                    .as_ref()
+                                    .and_then(|profile| profile.settings.battery_charge_limit)
+                                    .unwrap_or(80);
                                 st.pending_toast = Some(("Saved profile deleted. Hardware was not changed.".into(), false));
                                 let profiles = st.settings.profiles.clone();
                                 if let Some(pending) = st.pending_config_save.as_mut() {
@@ -9411,14 +10300,8 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                             }
                         }
                         Err(error) => {
-                            let previous_state = shared
-                                .lock()
-                                .ok()
-                                .map(|st| st.update_state.clone())
-                                .unwrap_or_default();
                             if let Ok(mut st) = shared.lock() {
-                                st.update_state =
-                                    update_check_failed_state(&app_metadata, &error, &previous_state);
+                                st.update_state = update_check_failed_state(&app_metadata, &error);
                                 st.update_check_in_progress = false;
                                 st.pending_toast =
                                     Some(("Unable to check for updates right now.".to_string(), true));
@@ -9548,6 +10431,12 @@ fn spawn_background(shared: Arc<Mutex<SharedUiState>>, app_metadata: AppMetadata
                     Err(e) => {
                         warn!("{e}");
                         if let Ok(mut st) = shared.lock() {
+                            push_history(&mut st.cpu_usage_history, None, 60);
+                            push_history(&mut st.cpu_temp_history, None, 60);
+                            push_history(&mut st.cpu_power_history, None, 60);
+                            push_history(&mut st.gpu_temp_history, None, 60);
+                            push_history(&mut st.gpu_usage_history, None, 60);
+                            push_history(&mut st.memory_usage_history, None, 60);
                             st.setup_status = SetupStatus::daemon_unavailable(e.clone());
                             st.daemon_error = Some(e);
                             st.mark_render_dirty();
@@ -9878,7 +10767,7 @@ async fn submit_saved_profile_action(
         .await
         .map_err(|error| format!("failed to connect to daemon proxy: {error}"))?;
     match action {
-        PendingSavedProfileAction::Create { name, settings } => {
+        PendingSavedProfileAction::Create { name, settings, .. } => {
             let settings_toml = profile_settings_to_toml(&settings)?;
             let id = proxy
                 .create_profile(&name, &settings_toml)
@@ -10054,6 +10943,44 @@ async fn fetch_storage_diagnostics() -> Result<StorageSnapshot, String> {
         .await
         .map(storage_ui::decode)
         .map_err(|error| format!("daemon GetStorageDiagnostics failed: {error}"))
+}
+
+async fn fetch_storage_plan(
+    request: &rog_core::StorageOperationRequest,
+) -> Result<rog_core::StorageOperationPlan, String> {
+    let conn = zbus::Connection::session()
+        .await
+        .map_err(|error| format!("session D-Bus unavailable: {error}"))?;
+    let proxy = Daemon1Proxy::new(&conn)
+        .await
+        .map_err(|error| format!("storage daemon proxy unavailable: {error}"))?;
+    let json = serde_json::to_string(request).map_err(|error| error.to_string())?;
+    let response = proxy
+        .plan_storage_operation(&json)
+        .await
+        .map_err(|error| format!("daemon PlanStorageOperation failed: {error}"))?;
+    serde_json::from_str(&response).map_err(|error| format!("invalid storage plan: {error}"))
+}
+
+async fn execute_storage_operation(
+    request: &rog_core::StorageOperationRequest,
+) -> Result<rog_core::StorageExecutionResult, String> {
+    let conn = zbus::Connection::session()
+        .await
+        .map_err(|error| format!("session D-Bus unavailable: {error}"))?;
+    let proxy = Daemon1Proxy::new(&conn)
+        .await
+        .map_err(|error| format!("storage daemon proxy unavailable: {error}"))?;
+    let json = serde_json::to_string(&rog_core::StorageExecutionRequest {
+        target: request.clone(),
+    })
+    .map_err(|error| error.to_string())?;
+    let response = proxy
+        .execute_storage_operation(&json)
+        .await
+        .map_err(|error| format!("daemon ExecuteStorageOperation failed: {error}"))?;
+    serde_json::from_str(&response)
+        .map_err(|error| format!("invalid storage execution result: {error}"))
 }
 
 async fn apply_lighting(p: PendingLighting) -> Result<(), String> {
@@ -10273,32 +11200,22 @@ async fn check_for_updates(app_metadata: &AppMetadata) -> Result<UpdateState, St
         .repository_url
         .as_deref()
         .ok_or_else(|| "Repository URL is not configured.".to_string())?;
-    let (owner, repo) = github_repo_from_url(repository_url)
+    let (owner, repo) = trusted_github_repository(repository_url)
         .ok_or_else(|| "Repository URL is not a supported GitHub repository.".to_string())?;
 
     let client = build_github_client(app_metadata)?;
-    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
-    let response = client
-        .get(url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|_| "Unable to reach GitHub right now.".to_string())?;
-
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err("No published GitHub releases were found for this project yet.".to_string());
+    let url = reqwest::Url::parse(&format!(
+        "https://api.github.com/repos/{owner}/{repo}/releases/latest"
+    ))
+    .map_err(|_| "The update checker could not build its GitHub request.".to_string())?;
+    let release = fetch_github_release(&client, url).await?;
+    let release_page_url =
+        release_page_url_for_update(Some(repository_url), Some(&release.html_url)).ok_or_else(
+            || "The repository URL is not a supported GitHub repository.".to_string(),
+        )?;
+    if release_page_url.as_str() != release.html_url {
+        warn!("GitHub returned an untrusted release URL; using the trusted releases page.");
     }
-    if !response.status().is_success() {
-        return Err(format!(
-            "GitHub returned {} while checking the latest release.",
-            response.status()
-        ));
-    }
-
-    let release = response
-        .json::<GithubReleaseResponse>()
-        .await
-        .map_err(|_| "GitHub returned an unexpected release response.".to_string())?;
 
     let last_checked_unix = now_unix_timestamp();
     let latest_version = release.tag_name.trim().to_string();
@@ -10353,7 +11270,7 @@ async fn check_for_updates(app_metadata: &AppMetadata) -> Result<UpdateState, St
         last_checked_unix: Some(last_checked_unix),
         release_notes_preview,
         release_notes_full,
-        release_page_url: Some(release.html_url),
+        release_page_url: Some(release_page_url.to_string()),
         update_action_label,
         update_action_subtitle,
     })
@@ -10361,10 +11278,11 @@ async fn check_for_updates(app_metadata: &AppMetadata) -> Result<UpdateState, St
 
 fn initial_update_state(app_metadata: &AppMetadata) -> UpdateState {
     let mut state = UpdateState {
-        release_page_url: app_metadata.releases_url.clone(),
+        release_page_url: fallback_release_page_url(app_metadata.repository_url.as_deref())
+            .map(|url| url.to_string()),
         ..UpdateState::default()
     };
-    if app_metadata.releases_url.is_none() {
+    if state.release_page_url.is_none() {
         state.status_text = "Repository URL is not configured.".to_string();
         state.last_result_text =
             "Manual update checks are unavailable because the repository URL is missing."
@@ -10374,19 +11292,13 @@ fn initial_update_state(app_metadata: &AppMetadata) -> UpdateState {
     state
 }
 
-fn update_check_failed_state(
-    app_metadata: &AppMetadata,
-    error: &str,
-    previous_state: &UpdateState,
-) -> UpdateState {
+fn update_check_failed_state(app_metadata: &AppMetadata, error: &str) -> UpdateState {
     UpdateState {
         status_text: "Could not check for updates".to_string(),
         last_result_text: friendly_update_error(error),
         last_checked_unix: Some(now_unix_timestamp()),
-        release_page_url: app_metadata
-            .releases_url
-            .clone()
-            .or_else(|| previous_state.release_page_url.clone()),
+        release_page_url: fallback_release_page_url(app_metadata.repository_url.as_deref())
+            .map(|url| url.to_string()),
         update_action_label: update_action_label().to_string(),
         update_action_subtitle: update_action_subtitle(),
         ..UpdateState::default()
@@ -10394,6 +11306,9 @@ fn update_check_failed_state(
 }
 
 const UPDATE_SIGNATURE_REQUIRED_MESSAGE: &str = "Automatic binary replacement is disabled until a signed release manifest can be verified with a pinned public key.";
+const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPDATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const UPDATE_METADATA_MAX_BYTES: usize = 1024 * 1024;
 
 fn update_action_label() -> &'static str {
     "Open Releases"
@@ -10406,10 +11321,137 @@ fn update_action_subtitle() -> String {
 }
 
 fn build_github_client(app_metadata: &AppMetadata) -> Result<reqwest::Client, String> {
+    build_github_client_with_timeouts(
+        &format!("rog-helper-ui/{}", app_metadata.version),
+        UPDATE_CONNECT_TIMEOUT,
+        UPDATE_REQUEST_TIMEOUT,
+    )
+}
+
+fn build_github_client_with_timeouts(
+    user_agent: &str,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent(format!("rog-helper-ui/{}", app_metadata.version))
+        .user_agent(user_agent)
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "The update checker could not initialize its GitHub client.".to_string())
+}
+
+async fn fetch_github_release(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+) -> Result<GithubReleaseResponse, String> {
+    let mut response = client
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|_| "Unable to reach GitHub right now.".to_string())?;
+
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err("No published GitHub releases were found for this project yet.".to_string());
+    }
+    if response.status().is_redirection() {
+        return Err("GitHub redirected the release check; redirects are not followed.".to_string());
+    }
+    if !response.status().is_success() {
+        return Err(format!(
+            "GitHub returned {} while checking the latest release.",
+            response.status()
+        ));
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "GitHub returned an unexpected release response.".to_string())?
+    {
+        if body.len().saturating_add(chunk.len()) > UPDATE_METADATA_MAX_BYTES {
+            return Err("GitHub returned release metadata that is too large.".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    serde_json::from_slice(&body)
+        .map_err(|_| "GitHub returned an unexpected release response.".to_string())
+}
+
+fn trusted_github_repository(repository_url: &str) -> Option<(String, String)> {
+    let (owner, repo) = github_repo_from_url(repository_url)?;
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    };
+    (valid_segment(&owner) && valid_segment(&repo)).then_some((owner, repo))
+}
+
+fn validated_release_page_url(repository_url: &str, candidate: &str) -> Option<reqwest::Url> {
+    let (owner, repo) = trusted_github_repository(repository_url)?;
+    let authority = candidate.split_once("://")?.1.split('/').next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let url = reqwest::Url::parse(candidate).ok()?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("github.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+
+    let segments: Vec<_> = url.path_segments()?.collect();
+    if segments.len() < 4
+        || segments[0] != owner
+        || segments[1] != repo
+        || segments[2] != "releases"
+    {
+        return None;
+    }
+    match segments.as_slice() {
+        [_, _, _, "latest"] => Some(url),
+        [_, _, _, "tag", tag]
+            if !tag.is_empty()
+                && *tag != "."
+                && *tag != ".."
+                && tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-+~".contains(&byte)) =>
+        {
+            Some(url)
+        }
+        _ => None,
+    }
+}
+
+fn fallback_release_page_url(repository_url: Option<&str>) -> Option<reqwest::Url> {
+    let (owner, repo) = trusted_github_repository(repository_url?)?;
+    reqwest::Url::parse(&format!(
+        "https://github.com/{owner}/{repo}/releases/latest"
+    ))
+    .ok()
+}
+
+fn release_page_url_for_update(
+    repository_url: Option<&str>,
+    candidate: Option<&str>,
+) -> Option<reqwest::Url> {
+    candidate
+        .and_then(|candidate| validated_release_page_url(repository_url?, candidate))
+        .or_else(|| fallback_release_page_url(repository_url))
 }
 
 fn package_value(value: &str, fallback: &str) -> String {
@@ -10714,6 +11756,7 @@ fn sync_saved_profile_form(
     platform: &gtk::ComboBoxText,
     charge_enabled: &gtk::Switch,
     charge_limit: &gtk::SpinButton,
+    requested_charge_enabled: Option<bool>,
 ) {
     if syncing.get() {
         return;
@@ -10724,18 +11767,112 @@ fn sync_saved_profile_form(
         Some("turbo") => Some(PerformanceProfile::Turbo),
         _ => None,
     };
-    let battery_charge_limit = charge_enabled
-        .is_active()
-        .then(|| charge_limit.value().round().clamp(40.0, 100.0) as u8);
+    let charge_enabled = requested_charge_enabled.unwrap_or_else(|| charge_enabled.is_active());
+    let charge_limit_value = charge_limit.value().round().clamp(40.0, 100.0) as u8;
+    let battery_charge_limit = charge_enabled.then_some(charge_limit_value);
+    let name = name.text().to_string();
     if let Ok(mut st) = shared.lock() {
+        let saved_charge_limit_value = st.saved_profile_charge_limit_value;
         if let Some(draft) = st.saved_profile_draft.as_mut() {
-            draft.name = name.text().to_string();
+            let changed = draft.name != name
+                || draft.settings.platform_profile != platform_profile
+                || draft.settings.battery_charge_limit != battery_charge_limit
+                || saved_charge_limit_value != charge_limit_value;
+            draft.name = name.clone();
             draft.settings.platform_profile = platform_profile;
             draft.settings.battery_charge_limit = battery_charge_limit;
-            st.mark_render_dirty();
+            st.saved_profile_charge_limit_value = charge_limit_value;
+            if changed {
+                st.mark_render_dirty();
+            }
+        } else if st.selected_saved_profile_id.is_none() {
+            let draft = &mut st.saved_profile_creation_draft;
+            let changed = draft.name != name
+                || draft.settings.platform_profile != platform_profile
+                || draft.settings.battery_charge_limit != battery_charge_limit
+                || draft.charge_limit_value != charge_limit_value;
+            draft.name = name;
+            draft.settings.platform_profile = platform_profile;
+            draft.settings.battery_charge_limit = battery_charge_limit;
+            draft.charge_limit_value = charge_limit_value;
+            if changed {
+                st.mark_render_dirty();
+            }
         }
     }
-    charge_limit.set_sensitive(charge_enabled.is_active());
+    charge_limit.set_sensitive(charge_enabled);
+}
+
+fn sync_saved_profile_editor_widgets(
+    syncing: &std::cell::Cell<bool>,
+    name: &gtk::Entry,
+    platform: &gtk::ComboBoxText,
+    charge_enabled: &gtk::Switch,
+    charge_limit: &gtk::SpinButton,
+    existing: Option<(&NamedProfile, u8)>,
+    creation: &SavedProfileCreationDraft,
+) {
+    let (target_name, target_platform, target_limit, target_value) =
+        if let Some((profile, value)) = existing {
+            (
+                profile.name.as_str(),
+                match profile.settings.platform_profile {
+                    Some(PerformanceProfile::Silent) => "silent",
+                    Some(PerformanceProfile::Balanced) => "balanced",
+                    Some(PerformanceProfile::Turbo) => "turbo",
+                    _ => "unchanged",
+                },
+                profile.settings.battery_charge_limit,
+                value,
+            )
+        } else {
+            (
+                creation.name.as_str(),
+                match creation.settings.platform_profile {
+                    Some(PerformanceProfile::Silent) => "silent",
+                    Some(PerformanceProfile::Balanced) => "balanced",
+                    Some(PerformanceProfile::Turbo) => "turbo",
+                    _ => "unchanged",
+                },
+                creation.settings.battery_charge_limit,
+                creation.charge_limit_value,
+            )
+        };
+    syncing.set(true);
+    if name.text().as_str() != target_name {
+        name.set_text(target_name);
+    }
+    if platform.active_id().as_deref() != Some(target_platform) {
+        platform.set_active_id(Some(target_platform));
+    }
+    if charge_enabled.is_active() != target_limit.is_some() {
+        charge_enabled.set_active(target_limit.is_some());
+    }
+    if charge_limit.value().round() as u8 != target_value {
+        charge_limit.set_value(target_value as f64);
+    }
+    if charge_limit.is_sensitive() != target_limit.is_some() {
+        charge_limit.set_sensitive(target_limit.is_some());
+    }
+    syncing.set(false);
+}
+
+fn sync_combo_box_text_items(
+    combo: &gtk::ComboBoxText,
+    rendered: &mut Vec<(Option<String>, String)>,
+    items: &[(Option<String>, String)],
+    active: Option<u32>,
+) {
+    if rendered != items {
+        combo.remove_all();
+        for (id, label) in items {
+            combo.append(id.as_deref(), label);
+        }
+        *rendered = items.to_vec();
+    }
+    if combo.active() != active {
+        combo.set_active(active);
+    }
 }
 
 fn saved_profile_form_settings(
@@ -11163,17 +12300,16 @@ fn power_source_label(source: PowerSource) -> &'static str {
 }
 
 fn push_history(buf: &mut Vec<f32>, value: Option<f32>, max_samples: usize) {
-    let Some(value) = value else {
-        return;
-    };
-    if !value.is_finite() {
-        return;
-    }
-    buf.push(value);
+    buf.push(value.filter(|value| value.is_finite()).unwrap_or(f32::NAN));
     if buf.len() > max_samples {
         let drop_n = buf.len() - max_samples;
         buf.drain(..drop_n);
     }
+}
+
+fn gpu_history_has_finite_samples(temperatures: &[f32], utilization: &[f32]) -> bool {
+    temperatures.iter().any(|sample| sample.is_finite())
+        || utilization.iter().any(|sample| sample.is_finite())
 }
 
 fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
@@ -11188,7 +12324,10 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
         t.gpu_temp_c = Some(v as f32);
     }
     if let Some(v) = dbus_decode::float(&map, dbus_keys::telemetry::GPU_USAGE_PERCENT) {
-        t.gpu_usage_percent = Some(v as f32);
+        let usage = v as f32;
+        if usage.is_finite() && (0.0..=100.0).contains(&usage) {
+            t.gpu_usage_percent = Some(usage);
+        }
     }
     t.gpu_vram_used_bytes = dbus_decode::unsigned(&map, dbus_keys::telemetry::GPU_VRAM_USED_BYTES);
     t.gpu_vram_total_bytes =
@@ -11292,6 +12431,7 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
     {
         t.battery_health_percent = Some(v as f32);
     }
+    t.battery_capacity = battery_capacity_from_dbus(&map);
 
     if let Some(v) = map
         .get("battery_cycle_count")
@@ -11451,6 +12591,20 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
     }
 
     t
+}
+
+fn battery_capacity_from_dbus(map: &HashMap<String, OwnedValue>) -> Option<BatteryCapacity> {
+    let unit = match dbus_decode::string(map, dbus_keys::telemetry::BATTERY_CAPACITY_UNIT)?.as_str()
+    {
+        "Wh" => BatteryCapacityUnit::WattHours,
+        "mAh" => BatteryCapacityUnit::MilliampHours,
+        _ => return None,
+    };
+    BatteryCapacity::new(
+        dbus_decode::float(map, dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN)? as f32,
+        dbus_decode::float(map, dbus_keys::telemetry::BATTERY_CAPACITY_FULL)? as f32,
+        unit,
+    )
 }
 
 fn cpu_telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> CpuTelemetry {
@@ -11821,6 +12975,10 @@ fn lighting_device_label(lighting: &LightingInfo) -> String {
 }
 
 fn lighting_preview_caption(lighting: &LightingInfo) -> String {
+    if native_rgb_write_blocked(lighting) {
+        return "Local preview only. Native RGB writes are disabled pending physical hardware validation."
+            .to_string();
+    }
     if lighting.supports_per_key {
         "Per-key RGB is reported. The preview shows the staged target colour, not an editable key map."
             .to_string()
@@ -11983,6 +13141,10 @@ fn lighting_quick_colour_button(name: &str, hex: &str) -> gtk::Button {
 }
 
 fn lighting_readiness_message(lighting: &LightingInfo) -> String {
+    if native_rgb_write_blocked(lighting) {
+        return "Native RGB control is unavailable pending physical hardware validation."
+            .to_string();
+    }
     if lighting.direct_writable {
         return "Lighting controls are available".to_string();
     }
@@ -13818,6 +14980,22 @@ fn format_cpu_freq_value(mhz: Option<u32>) -> String {
         .unwrap_or_else(|| "unavailable".to_string())
 }
 
+fn battery_capacity_display(
+    capacity: Option<BatteryCapacity>,
+    daemon_connected: bool,
+) -> Option<(String, String, &'static str)> {
+    if !daemon_connected {
+        return None;
+    }
+    let capacity = capacity?;
+    let capacity = BatteryCapacity::new(capacity.design, capacity.full_charge, capacity.unit)?;
+    Some((
+        format!("{:.1}", capacity.design),
+        format!("{:.1}", capacity.full_charge),
+        capacity.unit.label(),
+    ))
+}
+
 fn cpu_dashboard_summary(cpu: &CpuTelemetry) -> String {
     let mut parts = Vec::new();
     if let Some(usage) = cpu.usage_percent {
@@ -13833,9 +15011,59 @@ fn cpu_dashboard_summary(cpu: &CpuTelemetry) -> String {
     }
 }
 
-fn gpu_dashboard_summary(telemetry: &TelemetrySnapshot, mode: Option<&str>) -> String {
+fn dashboard_fresh_sample(value: Option<f32>, daemon_connected: bool) -> Option<f32> {
+    value.filter(|value| daemon_connected && value.is_finite())
+}
+
+fn cpu_package_power_w(cpu: &CpuTelemetry) -> Option<f32> {
+    cpu.package_power_w
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+fn render_cpu_package_power_cards(
+    cpu_page: &MetricCard,
+    dashboard: &MetricCard,
+    cpu: Option<&CpuTelemetry>,
+    daemon_connected: bool,
+    sample_now_ms: u64,
+    supported: bool,
+) {
+    let watts = cpu
+        .filter(|cpu| {
+            cpu.timestamp_ms > 0
+                && sample_now_ms.saturating_sub(cpu.timestamp_ms) <= FAN_SAMPLE_MAX_AGE_MS
+        })
+        .and_then(cpu_package_power_w)
+        .filter(|_| daemon_connected);
+    if let Some(watts) = watts {
+        cpu_page.widget().set_visible(true);
+        cpu_page.set_value(format!("{watts:.1}"));
+        cpu_page.set_unit(Some("W"));
+        cpu_page.set_status_chip(Some("Reporting"));
+        dashboard.set_value(format!("{watts:.1}"));
+        dashboard.set_unit(Some("W"));
+        dashboard.set_status_chip(Some("Reporting"));
+    } else {
+        cpu_page.widget().set_visible(supported);
+        cpu_page.set_value("--");
+        cpu_page.set_unit(None);
+        cpu_page.set_status_chip(Some("Unavailable"));
+        dashboard.set_value("—");
+        dashboard.set_unit(None);
+        dashboard.set_status_chip(Some("Unavailable"));
+    }
+}
+
+fn gpu_dashboard_summary(
+    telemetry: &TelemetrySnapshot,
+    mode: Option<&str>,
+    daemon_connected: bool,
+) -> String {
+    if !daemon_connected {
+        return "Daemon offline".to_string();
+    }
     let mut parts = Vec::new();
-    if let Some(usage) = telemetry.gpu_usage_percent {
+    if let Some(usage) = dashboard_fresh_sample(telemetry.gpu_usage_percent, daemon_connected) {
         parts.push(format!("{usage:.0}% load"));
     }
     if let (Some(used), Some(total)) = (
@@ -16089,6 +17317,757 @@ fn text_or_unknown(value: &str) -> &str {
 mod tests {
     use super::*;
 
+    struct TestDirectory(std::path::PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "rog-helper-issue-report-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).expect("temporary test directory");
+            Self(path)
+        }
+
+        fn file(&self, name: &str) -> gio::File {
+            gio::File::for_path(self.0.join(name))
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn tray_navigation_accepts_only_registered_user_pages() {
+        let expected = [
+            ("dashboard", TrayNavigationTarget::Dashboard),
+            ("cpu", TrayNavigationTarget::Cpu),
+            ("gpu", TrayNavigationTarget::Gpu),
+            ("battery", TrayNavigationTarget::Battery),
+            ("ram", TrayNavigationTarget::Memory),
+            ("storage", TrayNavigationTarget::Storage),
+            ("fans", TrayNavigationTarget::Cooling),
+            ("lighting", TrayNavigationTarget::Lighting),
+            ("settings", TrayNavigationTarget::Settings),
+            ("diagnostics", TrayNavigationTarget::Diagnostics),
+        ];
+
+        assert_eq!(TRAY_NAVIGATION_TARGETS, expected.map(|(_, page)| page));
+        for (id, page) in expected {
+            assert_eq!(TrayNavigationTarget::from_id(id), Some(page));
+            assert_eq!(page.id(), id);
+        }
+        assert_eq!(TrayNavigationTarget::from_id("setup"), None);
+        assert_eq!(TrayNavigationTarget::from_id("unknown"), None);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run explicitly under Xvfb or an active desktop session"]
+    fn fan_action_rows_are_nested_in_preferences_group() {
+        adw::init().expect("GTK display available");
+
+        let _gpu_state_group = adw::PreferencesGroup::builder()
+            .title(GPU_STATE_GROUP_TITLE)
+            .build();
+        let _lifecycle_group = adw::PreferencesGroup::builder()
+            .title(LIFECYCLE_GROUP_TITLE)
+            .build();
+
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        panel.add_css_class("fan-control-panel");
+        let title = gtk::Label::new(Some("Safe Controls"));
+        panel.append(&title);
+        let mode = gtk::ComboBoxText::new();
+        mode.set_sensitive(false);
+        let sync = gtk::Switch::new();
+        let manual_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 100.0, 5.0);
+        manual_scale.set_sensitive(false);
+        let manual_apply = gtk::Button::with_label("Apply");
+        manual_apply.set_sensitive(false);
+        let manual_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        manual_box.append(&manual_scale);
+        manual_box.append(&manual_apply);
+        let boost_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        for label in ["5 min", "10 min", "15 min", "Stop"] {
+            let button = gtk::Button::with_label(label);
+            button.set_sensitive(false);
+            boost_box.append(&button);
+        }
+        let return_auto = gtk::Button::with_label("Return to Auto");
+        let copy_diagnostics = gtk::Button::with_label("Copy fan diagnostics");
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        actions.append(&return_auto);
+        actions.append(&copy_diagnostics);
+        let fan_rows =
+            build_fan_action_rows(&panel, &mode, &sync, &manual_box, &boost_box, &actions);
+        let titles = [
+            "Mode",
+            "Sync Fans",
+            "Manual Speed",
+            "Full Speed Boost",
+            "BIOS Default",
+        ];
+
+        assert!(panel.is_visible());
+        assert!(title.is_visible());
+        let mut group = fan_rows.rows[0].parent().expect("row should have a parent");
+        while !group.is::<adw::PreferencesGroup>() {
+            group = group.parent().expect("row should be inside its group");
+        }
+        assert!(group.parent().is_some_and(|parent| parent.is::<gtk::Box>()));
+        for (row, expected_title) in fan_rows.rows.iter().zip(titles) {
+            assert!(row.is_visible());
+            assert!(!row.is_activatable());
+            assert_eq!(row.title().as_str(), expected_title);
+            let mut parent = row.parent();
+            let mut ancestors = Vec::new();
+            while let Some(widget) = parent {
+                ancestors.push(widget.type_().name().to_string());
+                parent = widget.parent();
+            }
+            assert!(
+                ancestors.iter().any(|name| name == "AdwPreferencesGroup"),
+                "{ancestors:?}"
+            );
+        }
+
+        assert!(!manual_apply.is_sensitive());
+        assert!(!mode.is_sensitive());
+        assert!(!manual_scale.is_sensitive());
+        assert!(manual_apply.is_visible());
+        assert!(mode.is_visible());
+        assert!(return_auto.is_visible());
+        assert!(copy_diagnostics.is_visible());
+        assert_eq!(return_auto.label().as_deref(), Some("Return to Auto"));
+        assert_eq!(
+            copy_diagnostics.label().as_deref(),
+            Some("Copy fan diagnostics")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run explicitly under Xvfb or an active desktop session"]
+    fn saved_profile_editor_retains_new_draft_across_refresh_and_navigation() {
+        adw::init().expect("GTK display available");
+
+        let shared = Arc::new(Mutex::new(SharedUiState::default()));
+        let syncing = Rc::new(std::cell::Cell::new(false));
+        let stack = gtk::Stack::new();
+        let editor = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let name = gtk::Entry::new();
+        let platform = gtk::ComboBoxText::new();
+        platform.append(Some("unchanged"), "Unchanged");
+        platform.append(Some("balanced"), "Balanced");
+        let charge_enabled = gtk::Switch::new();
+        let charge_limit = gtk::SpinButton::with_range(40.0, 100.0, 1.0);
+        charge_limit.set_value(80.0);
+        editor.append(&name);
+        editor.append(&platform);
+        editor.append(&charge_enabled);
+        editor.append(&charge_limit);
+        stack.add_named(&editor, Some("settings"));
+        stack.add_named(&gtk::Label::new(Some("Other page")), Some("other"));
+        let window = gtk::Window::new();
+        window.set_child(Some(&stack));
+        window.present();
+        while glib::MainContext::default().iteration(false) {}
+
+        let revision = shared.lock().unwrap().render_revision;
+        name.set_text("Quiet study 📚");
+        platform.set_active_id(Some("balanced"));
+        charge_limit.set_value(87.0);
+        sync_saved_profile_form(
+            &shared,
+            &syncing,
+            &name,
+            &platform,
+            &charge_enabled,
+            &charge_limit,
+            Some(true),
+        );
+        charge_enabled.set_active(true);
+        let creation = {
+            let state = shared.lock().unwrap();
+            state.saved_profile_creation_draft.clone()
+        };
+        for _ in 0..3 {
+            sync_saved_profile_editor_widgets(
+                &syncing,
+                &name,
+                &platform,
+                &charge_enabled,
+                &charge_limit,
+                None,
+                &creation,
+            );
+        }
+        name.grab_focus();
+        name.select_region(3, 8);
+        while glib::MainContext::default().iteration(false) {}
+        let selection = name.selection_bounds();
+        let position = name.position();
+        stack.set_visible_child_name("other");
+        stack.set_visible_child_name("settings");
+        sync_saved_profile_editor_widgets(
+            &syncing,
+            &name,
+            &platform,
+            &charge_enabled,
+            &charge_limit,
+            None,
+            &creation,
+        );
+        while glib::MainContext::default().iteration(false) {}
+
+        assert!(
+            shared.lock().unwrap().render_revision > revision,
+            "new-profile edits must reach shared state when no saved profile is selected"
+        );
+        assert_eq!(name.text(), "Quiet study 📚");
+        assert_eq!(platform.active_id().as_deref(), Some("balanced"));
+        assert!(charge_enabled.is_active());
+        assert_eq!(charge_limit.value(), 87.0);
+        assert_eq!(name.position(), position);
+        assert_eq!(name.selection_bounds(), selection);
+        drop(window);
+    }
+
+    #[test]
+    fn tray_navigation_request_is_consumed_once_without_hardware_actions() {
+        let mut state = SharedUiState {
+            pending_profile: Some("Balanced".to_string()),
+            pending_gpu_mode: Some("Hybrid".to_string()),
+            ..SharedUiState::default()
+        };
+        assert!(queue_tray_navigation_request(&mut state, "gpu"));
+        assert!(state.show_window);
+        assert_eq!(
+            take_tray_navigation_request(&mut state),
+            Some(TrayNavigationRequest::Page(TrayNavigationTarget::Gpu))
+        );
+        assert_eq!(take_tray_navigation_request(&mut state), None);
+        assert_eq!(state.pending_profile.as_deref(), Some("Balanced"));
+        assert_eq!(state.pending_gpu_mode.as_deref(), Some("Hybrid"));
+        assert!(!state.quit);
+
+        let mut invalid_state = SharedUiState::default();
+        assert!(!queue_tray_navigation_request(
+            &mut invalid_state,
+            "unknown"
+        ));
+        assert!(!invalid_state.show_window);
+        assert_eq!(take_tray_navigation_request(&mut invalid_state), None);
+    }
+
+    #[test]
+    fn tray_about_request_remains_separate_from_explicit_quit() {
+        let mut state = SharedUiState::default();
+        queue_tray_about_request(&mut state);
+        assert!(state.show_window);
+        assert_eq!(
+            take_tray_navigation_request(&mut state),
+            Some(TrayNavigationRequest::About)
+        );
+        assert_eq!(take_tray_navigation_request(&mut state), None);
+        assert!(!state.quit);
+    }
+
+    #[test]
+    fn issue_report_export_uses_exclusive_create_and_preserves_markdown() {
+        glib::MainContext::new().block_on(async {
+            let directory = TestDirectory::new();
+            let report = "# ROG Helper Issue Report\n\nredacted\n";
+            let new_file = directory.file("new.md");
+            save_collected_issue_report(Some(&new_file), std::future::ready(Ok(report.into())))
+                .await
+                .expect("new report file");
+            assert_eq!(
+                std::fs::read(new_file.path().expect("local file path")).unwrap(),
+                report.as_bytes()
+            );
+            #[cfg(unix)]
+            assert_eq!(
+                std::os::unix::fs::PermissionsExt::mode(
+                    &std::fs::metadata(new_file.path().unwrap())
+                        .unwrap()
+                        .permissions()
+                ) & 0o777,
+                0o600
+            );
+
+            let existing_file = directory.file("existing.md");
+            std::fs::write(
+                existing_file.path().expect("local file path"),
+                b"keep this file",
+            )
+            .unwrap();
+            assert_eq!(
+                save_collected_issue_report(
+                    Some(&existing_file),
+                    std::future::ready(Ok(report.into()))
+                )
+                .await,
+                Err(IssueReportSaveError::Create)
+            );
+            assert_eq!(
+                std::fs::read(existing_file.path().unwrap()).unwrap(),
+                b"keep this file"
+            );
+
+            let appeared_during_collection = directory.file("appeared.md");
+            let appearing_path = appeared_during_collection.path().unwrap();
+            assert_eq!(
+                save_collected_issue_report(Some(&appeared_during_collection), async move {
+                    std::fs::write(&appearing_path, b"created during collection").unwrap();
+                    Ok(report.into())
+                })
+                .await,
+                Err(IssueReportSaveError::Create)
+            );
+            assert_eq!(
+                std::fs::read(appeared_during_collection.path().unwrap()).unwrap(),
+                b"created during collection"
+            );
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+
+                let link_target = directory.0.join("symlink-target.md");
+                std::fs::write(&link_target, b"preserve symlink target").unwrap();
+                let existing_symlink_path = directory.0.join("existing-symlink.md");
+                symlink(&link_target, &existing_symlink_path).unwrap();
+                let existing_symlink = gio::File::for_path(&existing_symlink_path);
+                assert_eq!(
+                    save_collected_issue_report(
+                        Some(&existing_symlink),
+                        std::future::ready(Ok(report.into()))
+                    )
+                    .await,
+                    Err(IssueReportSaveError::Create)
+                );
+                assert!(std::fs::symlink_metadata(&existing_symlink_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert_eq!(
+                    std::fs::read(&link_target).unwrap(),
+                    b"preserve symlink target"
+                );
+
+                let dangling_target = directory.0.join("dangling-target.md");
+                let dangling_symlink_path = directory.0.join("dangling-symlink.md");
+                symlink(&dangling_target, &dangling_symlink_path).unwrap();
+                let dangling_symlink = gio::File::for_path(&dangling_symlink_path);
+                assert_eq!(
+                    save_collected_issue_report(
+                        Some(&dangling_symlink),
+                        std::future::ready(Ok(report.into()))
+                    )
+                    .await,
+                    Err(IssueReportSaveError::Create)
+                );
+                assert!(std::fs::symlink_metadata(&dangling_symlink_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert!(!dangling_target.exists());
+            }
+
+            let cancelled_file = directory.file("cancelled.md");
+            assert_eq!(
+                save_collected_issue_report(None, std::future::pending::<Result<String, ()>>())
+                    .await,
+                Err(IssueReportSaveError::Cancelled)
+            );
+            assert!(!cancelled_file.query_exists(None::<&gio::Cancellable>));
+
+            let failed_collection_file = directory.file("collector-failed.md");
+            assert_eq!(
+                save_collected_issue_report(
+                    Some(&failed_collection_file),
+                    std::future::ready(Err(()))
+                )
+                .await,
+                Err(IssueReportSaveError::Collector)
+            );
+            assert!(!failed_collection_file.query_exists(None::<&gio::Cancellable>));
+
+            let failed_write_file = directory.file("write-failed.md");
+            let stream = failed_write_file
+                .create_future(gio::FileCreateFlags::PRIVATE, glib::Priority::DEFAULT)
+                .await
+                .expect("create test stream");
+            stream
+                .close_future(glib::Priority::DEFAULT)
+                .await
+                .expect("close test stream");
+            assert_eq!(
+                write_private_export_stream(stream.upcast_ref(), report.as_bytes()).await,
+                Err(PrivateExportFileError::Write)
+            );
+            assert_eq!(
+                std::fs::read(failed_write_file.path().unwrap()).unwrap(),
+                b""
+            );
+
+            let concurrent_file = directory.file("concurrent.md");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let first_file = concurrent_file.clone();
+            let first_barrier = barrier.clone();
+            let first = std::thread::spawn(move || {
+                first_barrier.wait();
+                glib::MainContext::new().block_on(save_collected_issue_report(
+                    Some(&first_file),
+                    std::future::ready(Ok("# ROG Helper Issue Report\n\nfirst\n".into())),
+                ))
+            });
+            let second_file = concurrent_file.clone();
+            let second_barrier = barrier.clone();
+            let second = std::thread::spawn(move || {
+                second_barrier.wait();
+                glib::MainContext::new().block_on(save_collected_issue_report(
+                    Some(&second_file),
+                    std::future::ready(Ok("# ROG Helper Issue Report\n\nsecond\n".into())),
+                ))
+            });
+            barrier.wait();
+            let results = [first.join().unwrap(), second.join().unwrap()];
+            assert_eq!(
+                results.iter().filter(|result| **result == Ok(())).count(),
+                1
+            );
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|result| **result == Err(IssueReportSaveError::Create))
+                    .count(),
+                1
+            );
+            let saved = std::fs::read(concurrent_file.path().unwrap()).unwrap();
+            assert!(saved.ends_with(b"first\n") || saved.ends_with(b"second\n"));
+        });
+    }
+
+    #[test]
+    fn issue_report_export_gate_rejects_reentry_and_recovers_after_errors_and_cancellation() {
+        let gate = ExportGate::default();
+        let first = gate.start().expect("first export starts");
+        assert!(gate.start().is_none());
+        drop(first);
+        assert!(gate.start().is_some());
+
+        let context = glib::MainContext::new();
+        let outcomes: [Result<(), IssueReportSaveError>; 2] = [
+            Err(IssueReportSaveError::Collector),
+            Err(IssueReportSaveError::Cancelled),
+        ];
+        for outcome in outcomes {
+            let lease = gate.start().expect("export starts after prior lease drops");
+            let result = context.block_on(hold_export_lease(lease, std::future::ready(outcome)));
+            assert_eq!(result, outcome);
+            let lease = gate
+                .start()
+                .expect("lease recovers after operation returns");
+            drop(lease);
+        }
+
+        let lease = gate
+            .start()
+            .expect("export starts before task cancellation");
+        let pending = hold_export_lease(lease, std::future::pending::<()>());
+        drop(pending);
+        assert!(gate.start().is_some());
+    }
+
+    #[test]
+    fn issue_report_partial_write_error_is_reported() {
+        let error = glib::Error::new(gio::IOErrorEnum::Failed, "injected partial write");
+        assert_eq!(
+            classify_private_export_write(Ok((b"partial".to_vec(), 7, Some(error)))),
+            Err(PrivateExportFileError::Write)
+        );
+    }
+
+    #[test]
+    fn settings_backup_writes_the_supplied_persisted_configuration_and_preserves_future_fields() {
+        glib::MainContext::new().block_on(async {
+            let directory = TestDirectory::new();
+            let destination = directory.file("rog-helper-settings-backup.toml");
+            let mut persisted = AppConfig::default();
+            persisted.ui.close_behavior = CloseBehavior::ExitApplication;
+            persisted.dashboard.compact = true;
+            persisted.controls.preferred_charge_limit = Some(85);
+            persisted.controls.preferred_profile_id = Some("quiet".into());
+            persisted.automation.enabled = true;
+            persisted.automation.ac_profile_id = Some("quiet".into());
+            persisted.automation.battery_threshold_percent = Some(20);
+            persisted.automation.manual_override = true;
+            persisted.future_fields.insert(
+                "future_api_token".into(),
+                toml::Value::String("unknown fields are included as stored".into()),
+            );
+            let mut profile = NamedProfile::empty("quiet", "Quiet profile");
+            profile
+                .future_fields
+                .insert("future_profile_value".into(), toml::Value::Integer(9));
+            persisted.profiles.push(profile);
+            let before_export = persisted.clone();
+            let mut widget_draft = persisted.clone();
+            widget_draft.dashboard.compact = false;
+            widget_draft.ui.close_behavior = CloseBehavior::MinimizeToTray;
+            let config_path = directory.0.join("config.toml");
+            let persisted_bytes = config_to_toml(&persisted).unwrap();
+            std::fs::write(&config_path, &persisted_bytes).unwrap();
+
+            let saved_config = read_persisted_config(&config_path).expect("persisted config");
+            save_settings_backup(Some(&destination), &saved_config)
+                .await
+                .expect("private settings backup");
+
+            let path = destination.path().expect("local temporary path");
+            let contents = std::fs::read_to_string(&path).unwrap();
+            let round_trip: AppConfig = toml::from_str(&contents).expect("valid backup TOML");
+            assert_eq!(round_trip, persisted);
+            assert_eq!(persisted, before_export);
+            assert_eq!(
+                std::fs::read(&config_path).unwrap(),
+                persisted_bytes.as_bytes()
+            );
+            assert_ne!(round_trip.dashboard.compact, widget_draft.dashboard.compact);
+            assert!(contents.contains("future_api_token"));
+            assert!(contents.contains("future_profile_value"));
+            #[cfg(unix)]
+            assert_eq!(
+                std::os::unix::fs::PermissionsExt::mode(
+                    &std::fs::metadata(path).unwrap().permissions()
+                ) & 0o777,
+                0o600
+            );
+        });
+    }
+
+    #[test]
+    fn settings_backup_reads_valid_persisted_schema_and_rejects_malformed_files() {
+        let directory = TestDirectory::new();
+        let old_config = directory.0.join("old-config.toml");
+        std::fs::write(
+            &old_config,
+            "version = 2\nfuture_root = 'retain me'\n[ui]\nlaunch_on_login = true\nfuture_ui = 'retain too'\n",
+        )
+        .unwrap();
+        let loaded = read_persisted_config(&old_config).expect("supported older schema");
+        assert!(loaded.ui.launch_on_login);
+        assert_eq!(
+            loaded.future_fields["future_root"],
+            toml::Value::String("retain me".into())
+        );
+        assert_eq!(
+            loaded.ui.future_fields["future_ui"],
+            toml::Value::String("retain too".into())
+        );
+
+        let malformed = directory.0.join("malformed.toml");
+        std::fs::write(&malformed, "version = [not a version\n").unwrap();
+        assert!(read_persisted_config(&malformed).is_err());
+        assert!(read_persisted_config(&directory.0.join("missing.toml")).is_err());
+    }
+
+    #[test]
+    fn settings_backup_never_replaces_existing_or_concurrently_created_destinations() {
+        glib::MainContext::new().block_on(async {
+            let directory = TestDirectory::new();
+            let existing = directory.file("existing.toml");
+            std::fs::write(existing.path().unwrap(), b"keep existing bytes").unwrap();
+            assert!(matches!(
+                save_settings_backup(Some(&existing), &AppConfig::default()).await,
+                Err(SettingsBackupError::Create)
+            ));
+            assert_eq!(
+                std::fs::read(existing.path().unwrap()).unwrap(),
+                b"keep existing bytes"
+            );
+
+            let concurrent_file = directory.file("concurrent.toml");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let first_file = concurrent_file.clone();
+            let first_barrier = barrier.clone();
+            let first = std::thread::spawn(move || {
+                first_barrier.wait();
+                glib::MainContext::new().block_on(save_settings_backup(
+                    Some(&first_file),
+                    &AppConfig::default(),
+                ))
+            });
+            let second_file = concurrent_file.clone();
+            let second_barrier = barrier.clone();
+            let second = std::thread::spawn(move || {
+                second_barrier.wait();
+                glib::MainContext::new().block_on(save_settings_backup(
+                    Some(&second_file),
+                    &AppConfig::default(),
+                ))
+            });
+            barrier.wait();
+            let results = [first.join().unwrap(), second.join().unwrap()];
+            assert_eq!(
+                results.iter().filter(|result| **result == Ok(())).count(),
+                1
+            );
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|result| **result == Err(SettingsBackupError::Create))
+                    .count(),
+                1
+            );
+            toml::from_str::<AppConfig>(
+                &std::fs::read_to_string(concurrent_file.path().unwrap()).unwrap(),
+            )
+            .expect("the winning export is complete TOML");
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+
+                let target_path = directory.0.join("target.toml");
+                std::fs::write(&target_path, b"preserve symlink target").unwrap();
+                let link_path = directory.0.join("existing-link.toml");
+                symlink(&target_path, &link_path).unwrap();
+                let link = gio::File::for_path(&link_path);
+                assert!(matches!(
+                    save_settings_backup(Some(&link), &AppConfig::default()).await,
+                    Err(SettingsBackupError::Create)
+                ));
+                assert!(std::fs::symlink_metadata(&link_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert_eq!(
+                    std::fs::read(&target_path).unwrap(),
+                    b"preserve symlink target"
+                );
+
+                let dangling_path = directory.0.join("dangling-link.toml");
+                let dangling_target = directory.0.join("missing-target.toml");
+                symlink(&dangling_target, &dangling_path).unwrap();
+                let dangling = gio::File::for_path(&dangling_path);
+                assert!(matches!(
+                    save_settings_backup(Some(&dangling), &AppConfig::default()).await,
+                    Err(SettingsBackupError::Create)
+                ));
+                assert!(std::fs::symlink_metadata(&dangling_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert!(!dangling_target.exists());
+            }
+        });
+    }
+
+    #[test]
+    fn settings_backup_cancellation_configuration_and_serialization_failures_create_nothing() {
+        glib::MainContext::new().block_on(async {
+            let directory = TestDirectory::new();
+            let config = AppConfig::default();
+            assert_eq!(
+                save_settings_backup(None, &config).await,
+                Err(SettingsBackupError::Cancelled)
+            );
+
+            let config_failure = directory.file("config-failure.toml");
+            assert!(read_persisted_config(&directory.0.join("missing-config.toml")).is_err());
+            assert!(!config_failure.query_exists(None::<&gio::Cancellable>));
+
+            let invalid_file = directory.file("invalid.toml");
+            let mut invalid = AppConfig::default();
+            invalid.controls.preferred_charge_limit = Some(39);
+            assert!(matches!(
+                save_settings_backup(Some(&invalid_file), &invalid).await,
+                Err(SettingsBackupError::Serialization(_))
+            ));
+            assert!(!invalid_file.query_exists(None::<&gio::Cancellable>));
+        });
+    }
+
+    #[test]
+    fn settings_backup_export_gate_rejects_reentry_and_recovers_after_cancellation() {
+        let gate = ExportGate::default();
+        let first = gate.start().expect("first backup starts");
+        assert!(gate.start().is_none());
+        drop(first);
+        let second = gate.start().expect("backup can start after cancellation");
+        drop(second);
+        assert!(gate.start().is_some());
+    }
+
+    #[test]
+    fn settings_backup_copy_discloses_preserved_future_fields_and_inert_export() {
+        assert!(SETTINGS_BACKUP_DESCRIPTION.contains("automation rules"));
+        assert!(SETTINGS_BACKUP_DESCRIPTION.contains("fan/lighting settings"));
+        assert!(SETTINGS_BACKUP_DESCRIPTION
+            .contains("future fields are included as stored and may contain sensitive data"));
+        assert!(SETTINGS_BACKUP_DESCRIPTION.contains("inspect the file before sharing"));
+        assert!(SETTINGS_BACKUP_DESCRIPTION.contains("Exporting does not apply settings"));
+        assert!(SETTINGS_BACKUP_DESCRIPTION.contains("Restore is not supported"));
+    }
+
+    #[test]
+    fn settings_backup_partial_write_error_leaves_incomplete_new_file_visible() {
+        glib::MainContext::new().block_on(async {
+            let directory = TestDirectory::new();
+            let file = directory.file("incomplete.toml");
+            let stream = file
+                .create_future(gio::FileCreateFlags::PRIVATE, glib::Priority::DEFAULT)
+                .await
+                .expect("exclusive private file");
+            stream
+                .write_all_future(b"partial".to_vec(), glib::Priority::DEFAULT)
+                .await
+                .expect("write partial fixture");
+            stream
+                .close_future(glib::Priority::DEFAULT)
+                .await
+                .expect("close fixture");
+            assert_eq!(
+                write_private_export_stream(stream.upcast_ref(), b"remainder").await,
+                Err(PrivateExportFileError::Write)
+            );
+            assert_eq!(std::fs::read(file.path().unwrap()).unwrap(), b"partial");
+
+            let error = glib::Error::new(gio::IOErrorEnum::Failed, "injected partial write");
+            assert_eq!(
+                classify_private_export_write(Ok((b"partial".to_vec(), 7, Some(error)))),
+                Err(PrivateExportFileError::Write)
+            );
+        });
+    }
+
+    #[test]
+    fn issue_report_collector_timeout_stops_and_reaps_subprocess() {
+        glib::MainContext::new().block_on(async {
+            let sleep = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|path| path.join("sleep"))
+                .find(|path| path.is_file())
+                .expect("POSIX sleep is available in the test environment");
+            let command = gio::Subprocess::newv(
+                &[sleep.as_os_str(), std::ffi::OsStr::new("30")],
+                gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_SILENCE,
+            )
+            .expect("start timeout fixture");
+            assert_eq!(
+                collect_issue_report(&command, Duration::from_millis(50)).await,
+                Err(IssueReportSaveError::CollectorTimeout)
+            );
+            assert!(command.has_exited() || command.has_signaled());
+        });
+    }
+
     #[test]
     fn cooling_layout_breakpoints_keep_controls_readable() {
         assert_eq!(fan_layout(719), FanLayout::Narrow);
@@ -17065,6 +19044,88 @@ mod tests {
     }
 
     #[test]
+    fn native_physical_validation_gate_preserves_brightness_and_other_backends() {
+        let mut map = HashMap::new();
+        map.insert(
+            dbus_keys::lighting::BACKEND_KIND.to_string(),
+            ov("native-aura-hid".to_string()),
+        );
+        map.insert(
+            dbus_keys::lighting::STATUS.to_string(),
+            ov("physical_validation_required".to_string()),
+        );
+        map.insert(
+            dbus_keys::lighting::CAN_SET.to_string(),
+            OwnedValue::from(true),
+        );
+        map.insert(
+            dbus_keys::lighting::SUPPORTS_BRIGHTNESS.to_string(),
+            OwnedValue::from(true),
+        );
+        map.insert(
+            dbus_keys::lighting::SUPPORTS_MODES.to_string(),
+            OwnedValue::from(true),
+        );
+        map.insert(
+            dbus_keys::lighting::SUPPORTS_RGB.to_string(),
+            OwnedValue::from(true),
+        );
+        let native = lighting_from_dbus(map).expect("native lighting state should decode");
+        let draft = LightingDraft {
+            brightness: 2,
+            mode: "Static".to_string(),
+            rgb_hex: "#FF0000".to_string(),
+            secondary_rgb_hex: "#0000FF".to_string(),
+            speed: None,
+            direction: None,
+            zone: None,
+        };
+
+        assert!(native_rgb_write_blocked(&native));
+        assert!(!lighting_effect_controls_writable(&native));
+        assert!(native.supports_brightness && native.can_set);
+        let pending = draft.to_pending(&native);
+        assert_eq!(pending.brightness, Some(2));
+        assert_eq!(pending.mode, None);
+        assert_eq!(pending.rgb_hex, None);
+        assert!(lighting_readiness_message(&native)
+            .contains("Native RGB control is unavailable pending physical hardware validation."));
+        assert!(lighting_preview_caption(&native).contains("Local preview only"));
+        assert!(lighting_apply_allowed(
+            true, true, true, true, false, false, true
+        ));
+        assert!(!lighting_apply_allowed(
+            true, true, true, true, false, false, false
+        ));
+
+        let mut asusd_map = HashMap::new();
+        asusd_map.insert(
+            dbus_keys::lighting::BACKEND_KIND.to_string(),
+            ov("asusd-aura".to_string()),
+        );
+        asusd_map.insert(
+            dbus_keys::lighting::STATUS.to_string(),
+            ov("physical_validation_required".to_string()),
+        );
+        asusd_map.insert(
+            dbus_keys::lighting::CAN_SET.to_string(),
+            OwnedValue::from(true),
+        );
+        asusd_map.insert(
+            dbus_keys::lighting::SUPPORTS_MODES.to_string(),
+            OwnedValue::from(true),
+        );
+        asusd_map.insert(
+            dbus_keys::lighting::SUPPORTS_RGB.to_string(),
+            OwnedValue::from(true),
+        );
+        let asusd = lighting_from_dbus(asusd_map).expect("asusd lighting state should decode");
+        assert!(!native_rgb_write_blocked(&asusd));
+        assert!(lighting_effect_controls_writable(&asusd));
+        assert_eq!(draft.to_pending(&asusd).mode.as_deref(), Some("Static"));
+    }
+
+    #[test]
     fn lighting_draft_stale_poll_preserves_every_staged_control() {
         let baseline = LightingDraft {
             brightness: 1,
@@ -17249,7 +19310,80 @@ mod tests {
         assert_eq!(telemetry.gpu_usage_percent, None);
         assert_eq!(telemetry.gpu_vram_total_bytes, None);
         assert_eq!(telemetry.power_source, None);
+        assert_eq!(telemetry.battery_capacity, None);
         assert!(telemetry.fan_rows.is_empty());
+    }
+
+    #[test]
+    fn battery_capacity_dbus_and_ui_preserve_units_and_reject_unavailable_pairs() {
+        let mut map = HashMap::new();
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN.to_string(),
+            OwnedValue::from(90.0_f64),
+        );
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL.to_string(),
+            OwnedValue::from(84.2_f64),
+        );
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT.to_string(),
+            ov("Wh".to_string()),
+        );
+
+        let telemetry = telemetry_from_dbus(map.clone());
+        assert_eq!(
+            telemetry.battery_capacity,
+            BatteryCapacity::new(90.0, 84.2, BatteryCapacityUnit::WattHours)
+        );
+        assert_eq!(
+            battery_capacity_display(telemetry.battery_capacity, true),
+            Some(("90.0".into(), "84.2".into(), "Wh"))
+        );
+        assert_eq!(
+            battery_capacity_display(telemetry.battery_capacity, false),
+            None
+        );
+
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN.to_string(),
+            OwnedValue::from(5_800.0_f64),
+        );
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL.to_string(),
+            OwnedValue::from(5_400.0_f64),
+        );
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT.to_string(),
+            ov("mAh".to_string()),
+        );
+        let telemetry = telemetry_from_dbus(map.clone());
+        assert_eq!(
+            battery_capacity_display(telemetry.battery_capacity, true),
+            Some(("5800.0".into(), "5400.0".into(), "mAh"))
+        );
+
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT.to_string(),
+            ov("unsupported".to_string()),
+        );
+        assert_eq!(telemetry_from_dbus(map.clone()).battery_capacity, None);
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT.to_string(),
+            ov("Wh".to_string()),
+        );
+        map.remove(dbus_keys::telemetry::BATTERY_CAPACITY_FULL);
+        assert_eq!(telemetry_from_dbus(map.clone()).battery_capacity, None);
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL.to_string(),
+            OwnedValue::from(0.0_f64),
+        );
+        assert_eq!(telemetry_from_dbus(map.clone()).battery_capacity, None);
+        map.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL.to_string(),
+            OwnedValue::from(f64::INFINITY),
+        );
+        assert_eq!(telemetry_from_dbus(map).battery_capacity, None);
+        assert_eq!(telemetry_from_dbus(HashMap::new()).battery_capacity, None);
     }
 
     #[test]
@@ -17377,9 +19511,195 @@ mod tests {
             maintainer_name: "test".to_string(),
             maintainer_url: None,
             issues_url: None,
-            releases_url: Some(
-                "https://github.com/UdayaSri0/g-helper-linux/releases/latest".to_string(),
+        }
+    }
+
+    fn local_update_response(
+        status: &'static str,
+        headers: Vec<(&'static str, &'static str)>,
+        body: Vec<u8>,
+        chunked: bool,
+        delay: Duration,
+    ) -> (reqwest::Url, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = reqwest::Url::parse(&format!(
+            "http://{}/repos/test/repo/releases/latest",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+
+            let mut response = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+            for (name, value) in headers {
+                response.push_str(&format!("{name}: {value}\r\n"));
+            }
+            if chunked {
+                response.push_str("Transfer-Encoding: chunked\r\n\r\n");
+                let _ = stream.write_all(response.as_bytes());
+                for chunk in body.chunks(8192) {
+                    if write!(stream, "{:X}\r\n", chunk.len()).is_err()
+                        || stream.write_all(chunk).is_err()
+                        || stream.write_all(b"\r\n").is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+            } else {
+                response.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        (url, worker)
+    }
+
+    fn update_test_client(timeout: Duration) -> reqwest::Client {
+        build_github_client_with_timeouts("test", Duration::from_secs(1), timeout).unwrap()
+    }
+
+    #[test]
+    fn update_request_limits_are_explicit_and_bounded() {
+        assert_eq!(UPDATE_CONNECT_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(UPDATE_REQUEST_TIMEOUT, Duration::from_secs(20));
+        assert_eq!(UPDATE_METADATA_MAX_BYTES, 1024 * 1024);
+    }
+
+    #[test]
+    fn update_release_url_accepts_only_expected_github_release_pages() {
+        let repository = "https://github.com/UdayaSri0/g-helper-linux";
+        let valid = "https://github.com/UdayaSri0/g-helper-linux/releases/tag/v0.5.0";
+        assert_eq!(
+            validated_release_page_url(repository, valid)
+                .unwrap()
+                .as_str(),
+            valid
+        );
+
+        for invalid in [
+            "https://evil.example/UdayaSri0/g-helper-linux/releases/tag/v0.5.0",
+            "https://github.com.evil.example/UdayaSri0/g-helper-linux/releases/latest",
+            "javascript:alert(1)",
+            "http://github.com/UdayaSri0/g-helper-linux/releases/latest",
+            "https://github.com/other/repo/releases/latest",
+            "https://@github.com/UdayaSri0/g-helper-linux/releases/latest",
+            "https://user@github.com/UdayaSri0/g-helper-linux/releases/latest",
+            "https://user:pass@github.com/UdayaSri0/g-helper-linux/releases/latest",
+            "https://github.com:444/UdayaSri0/g-helper-linux/releases/latest",
+            "https://github.com/UdayaSri0/g-helper-linux/releases/tag/a%2Fb",
+            "https://github.com/UdayaSri0/g-helper-linux/releases/latest/extra",
+            "https://github.com/UdayaSri0/g-helper-linux/releases/latest?download=1",
+            "https://github.com/UdayaSri0/g-helper-linux/releases/latest#notes",
+        ] {
+            assert!(
+                validated_release_page_url(repository, invalid).is_none(),
+                "unexpectedly accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_release_url_uses_validated_repository_fallback_for_untrusted_metadata() {
+        let repository = "https://github.com/UdayaSri0/g-helper-linux";
+        let fallback = "https://github.com/UdayaSri0/g-helper-linux/releases/latest";
+        assert_eq!(
+            release_page_url_for_update(Some(repository), Some("https://evil.example/release"))
+                .unwrap()
+                .as_str(),
+            fallback
+        );
+        assert_eq!(
+            release_page_url_for_update(Some(repository), None)
+                .unwrap()
+                .as_str(),
+            fallback
+        );
+        assert!(release_page_url_for_update(Some("https://github.com/../repo"), None).is_none());
+    }
+
+    #[tokio::test]
+    async fn update_fetch_parses_valid_release_metadata_from_local_fixture() {
+        let body = br#"{"tag_name":"v0.5.0","html_url":"https://github.com/UdayaSri0/g-helper-linux/releases/tag/v0.5.0","body":"Release notes"}"#.to_vec();
+        let (url, worker) = local_update_response("200 OK", vec![], body, false, Duration::ZERO);
+        let release = fetch_github_release(&update_test_client(Duration::from_secs(1)), url)
+            .await
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(release.tag_name, "v0.5.0");
+        assert_eq!(
+            release.html_url,
+            "https://github.com/UdayaSri0/g-helper-linux/releases/tag/v0.5.0"
+        );
+        assert_eq!(release.body.as_deref(), Some("Release notes"));
+    }
+
+    #[tokio::test]
+    async fn update_fetch_rejects_oversized_fixed_and_chunked_responses() {
+        for chunked in [false, true] {
+            let body = vec![b'x'; UPDATE_METADATA_MAX_BYTES + 1];
+            let (url, worker) =
+                local_update_response("200 OK", vec![], body, chunked, Duration::ZERO);
+            let result =
+                fetch_github_release(&update_test_client(Duration::from_secs(2)), url).await;
+            worker.join().unwrap();
+            assert!(result.unwrap_err().contains("too large"));
+        }
+    }
+
+    #[tokio::test]
+    async fn update_fetch_times_out_without_following_redirects() {
+        let (url, worker) = local_update_response(
+            "200 OK",
+            vec![],
+            br#"{"tag_name":"v0.5.0","html_url":"https://github.com/UdayaSri0/g-helper-linux/releases/latest"}"#.to_vec(),
+            false,
+            Duration::from_millis(100),
+        );
+        let result =
+            fetch_github_release(&update_test_client(Duration::from_millis(20)), url).await;
+        worker.join().unwrap();
+        assert!(result.unwrap_err().contains("reach GitHub"));
+
+        let (url, worker) = local_update_response(
+            "302 Found",
+            vec![("Location", "http://127.0.0.1:9/release")],
+            vec![],
+            false,
+            Duration::ZERO,
+        );
+        let result = fetch_github_release(&update_test_client(Duration::from_secs(1)), url).await;
+        worker.join().unwrap();
+        assert!(result.unwrap_err().contains("redirect"));
+    }
+
+    #[tokio::test]
+    async fn update_fetch_rejects_malformed_json_and_http_failures() {
+        for (status, body, expected) in [
+            (
+                "200 OK",
+                b"not json".to_vec(),
+                "unexpected release response",
             ),
+            (
+                "500 Internal Server Error",
+                b"{}".to_vec(),
+                "GitHub returned 500",
+            ),
+        ] {
+            let (url, worker) = local_update_response(status, vec![], body, false, Duration::ZERO);
+            let result =
+                fetch_github_release(&update_test_client(Duration::from_secs(1)), url).await;
+            worker.join().unwrap();
+            assert!(result.unwrap_err().contains(expected));
         }
     }
 
@@ -17396,14 +19716,18 @@ mod tests {
             ..UpdateState::default()
         };
 
-        let failed =
-            update_check_failed_state(&metadata, "Unable to reach GitHub right now.", &previous);
+        let failed = update_check_failed_state(&metadata, "Unable to reach GitHub right now.");
 
         assert_eq!(failed.status_text, "Could not check for updates");
         assert_eq!(failed.update_action_label, update_action_label());
         assert!(failed.latest_version.is_none());
         assert!(failed.release_notes_full.is_none());
-        assert_eq!(failed.release_page_url, metadata.releases_url);
+        assert_eq!(
+            failed.release_page_url,
+            fallback_release_page_url(metadata.repository_url.as_deref())
+                .map(|url| url.to_string())
+        );
+        assert_ne!(failed.release_page_url, previous.release_page_url);
     }
 
     #[test]
@@ -17417,12 +19741,13 @@ mod tests {
         let metadata = update_test_metadata();
         let startup = initial_update_state(&metadata);
         assert_eq!(startup.update_action_label, update_action_label());
-        assert_eq!(startup.release_page_url, metadata.releases_url);
+        let fallback = fallback_release_page_url(metadata.repository_url.as_deref())
+            .map(|url| url.to_string());
+        assert_eq!(startup.release_page_url, fallback);
 
-        let offline =
-            update_check_failed_state(&metadata, "Unable to reach GitHub right now.", &startup);
+        let offline = update_check_failed_state(&metadata, "Unable to reach GitHub right now.");
         assert_eq!(offline.update_action_label, update_action_label());
-        assert_eq!(offline.release_page_url, metadata.releases_url);
+        assert_eq!(offline.release_page_url, fallback);
     }
 
     #[test]
@@ -17463,16 +19788,295 @@ mod tests {
         telemetry.gpu_temp_c = Some(46.0);
         telemetry.gpu_core_clock_mhz = Some(2100);
         assert_eq!(
-            gpu_dashboard_summary(&telemetry, None),
+            gpu_dashboard_summary(&telemetry, None, true),
             "Telemetry available"
         );
         telemetry.gpu_usage_percent = Some(32.0);
         telemetry.gpu_vram_used_bytes = Some(2 * 1024 * 1024 * 1024);
         telemetry.gpu_vram_total_bytes = Some(8 * 1024 * 1024 * 1024);
         assert_eq!(
-            gpu_dashboard_summary(&telemetry, Some("Hybrid")),
+            gpu_dashboard_summary(&telemetry, Some("Hybrid"), true),
             "32% load · 2.0 / 8.0 GiB VRAM · Mode Hybrid"
         );
+    }
+
+    #[test]
+    fn gpu_dashboard_utilization_does_not_require_temperature() {
+        let mut telemetry = TelemetrySnapshot::empty_now(0);
+        telemetry.gpu_usage_percent = Some(0.0);
+        assert_eq!(gpu_dashboard_summary(&telemetry, None, true), "0% load");
+        assert_eq!(
+            gpu_dashboard_summary(&TelemetrySnapshot::empty_now(0), None, true),
+            "Telemetry unavailable"
+        );
+        assert_eq!(
+            gpu_dashboard_summary(&telemetry, None, false),
+            "Daemon offline"
+        );
+    }
+
+    #[test]
+    fn gpu_history_visibility_tracks_finite_samples_through_expiry_and_recovery() {
+        let mut temperatures = Vec::new();
+        let mut utilization = Vec::new();
+        assert!(!gpu_history_has_finite_samples(&temperatures, &utilization));
+
+        temperatures.extend([f32::NAN, f32::INFINITY]);
+        utilization.extend([f32::NAN, f32::NEG_INFINITY]);
+        assert!(!gpu_history_has_finite_samples(&temperatures, &utilization));
+
+        utilization.push(42.0);
+        assert!(gpu_history_has_finite_samples(&temperatures, &utilization));
+        utilization.clear();
+        temperatures[0] = 51.0;
+        assert!(gpu_history_has_finite_samples(&temperatures, &utilization));
+
+        let mut rolling = vec![100.0];
+        push_history(&mut rolling, None, 2);
+        assert!(gpu_history_has_finite_samples(&[], &rolling));
+        push_history(&mut rolling, None, 2);
+        assert!(!gpu_history_has_finite_samples(&[], &rolling));
+        push_history(&mut rolling, Some(0.0), 2);
+        assert!(gpu_history_has_finite_samples(&[], &rolling));
+    }
+
+    #[test]
+    fn gpu_dashboard_summary_hides_cached_values_when_disconnected() {
+        let mut telemetry = TelemetrySnapshot::empty_now(0);
+        telemetry.gpu_vram_used_bytes = Some(2 * 1024 * 1024 * 1024);
+        telemetry.gpu_vram_total_bytes = Some(8 * 1024 * 1024 * 1024);
+        assert_eq!(
+            gpu_dashboard_summary(&telemetry, None, false),
+            "Daemon offline"
+        );
+
+        telemetry.gpu_vram_used_bytes = None;
+        telemetry.gpu_vram_total_bytes = None;
+        telemetry.gpu_temp_c = Some(51.0);
+        assert_eq!(dashboard_fresh_sample(telemetry.gpu_temp_c, false), None);
+        assert_eq!(
+            dashboard_fresh_sample(telemetry.gpu_temp_c, true),
+            Some(51.0)
+        );
+        assert_eq!(
+            gpu_dashboard_summary(&telemetry, None, false),
+            "Daemon offline"
+        );
+        assert_eq!(
+            gpu_dashboard_summary(&TelemetrySnapshot::empty_now(0), Some("Hybrid"), false),
+            "Daemon offline"
+        );
+        assert_eq!(
+            gpu_dashboard_summary(&telemetry, Some("Hybrid"), true),
+            "Mode Hybrid"
+        );
+    }
+
+    #[test]
+    fn gpu_utilization_decode_rejects_out_of_range_and_non_finite_values() {
+        for value in [-1.0, 100.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut map = HashMap::new();
+            map.insert(
+                dbus_keys::telemetry::GPU_USAGE_PERCENT.to_string(),
+                OwnedValue::from(value),
+            );
+            assert_eq!(telemetry_from_dbus(map).gpu_usage_percent, None);
+        }
+        for value in [0.0, 100.0] {
+            let mut map = HashMap::new();
+            map.insert(
+                dbus_keys::telemetry::GPU_USAGE_PERCENT.to_string(),
+                OwnedValue::from(value),
+            );
+            assert_eq!(
+                telemetry_from_dbus(map).gpu_usage_percent,
+                Some(value as f32)
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_cpu_package_power_preserves_zero_and_rejects_unavailable_values() {
+        let mut cpu = CpuTelemetry::empty_now(0);
+        assert_eq!(cpu_package_power_w(&cpu), None);
+        cpu.package_power_w = Some(0.0);
+        assert_eq!(cpu_package_power_w(&cpu), Some(0.0));
+        cpu.package_power_w = Some(17.25);
+        assert_eq!(cpu_package_power_w(&cpu), Some(17.25));
+        cpu.package_power_w = Some(-0.1);
+        assert_eq!(cpu_package_power_w(&cpu), None);
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            cpu.package_power_w = Some(value);
+            assert_eq!(cpu_package_power_w(&cpu), None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an active GTK display; run explicitly under native acceptance or Xvfb"]
+    fn cpu_package_power_gtk_cards_render_fresh_states_and_recover() {
+        adw::init().expect("GTK display available");
+
+        let dashboard_page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        dashboard_page.append(&gtk::Label::new(Some("Dashboard")));
+        let dashboard_power = MetricCard::new("CPU Package Power");
+        dashboard_page.append(dashboard_power.widget());
+        let cpu_page = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        cpu_page.append(&gtk::Label::new(Some("CPU")));
+        let cpu_power = MetricCard::new("CPU Package Power");
+        cpu_page.append(cpu_power.widget());
+        let pages = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        pages.append(&dashboard_page);
+        pages.append(&cpu_page);
+        let window = gtk::Window::new();
+        window.set_title(Some("CPU power acceptance"));
+        window.set_child(Some(&pages));
+        window.present();
+
+        let assert_state = |name: &str,
+                            cpu: Option<&CpuTelemetry>,
+                            connected: bool,
+                            sample_now_ms: u64,
+                            dashboard: (&str, Option<&str>, &str),
+                            cpu_page: (&str, Option<&str>, &str)| {
+            render_cpu_package_power_cards(
+                &cpu_power,
+                &dashboard_power,
+                cpu,
+                connected,
+                sample_now_ms,
+                true,
+            );
+            while glib::MainContext::default().iteration(false) {}
+            assert_eq!(
+                (
+                    dashboard_power.displayed_value(),
+                    dashboard_power.displayed_unit(),
+                    dashboard_power.displayed_status(),
+                ),
+                (
+                    dashboard.0.to_string(),
+                    dashboard.1.map(str::to_string),
+                    Some(dashboard.2.to_string()),
+                ),
+                "Dashboard state {name}"
+            );
+            assert_eq!(
+                (
+                    cpu_power.displayed_value(),
+                    cpu_power.displayed_unit(),
+                    cpu_power.displayed_status(),
+                ),
+                (
+                    cpu_page.0.to_string(),
+                    cpu_page.1.map(str::to_string),
+                    Some(cpu_page.2.to_string()),
+                ),
+                "CPU page state {name}"
+            );
+            println!(
+                "{name}: Dashboard {} {:?} [{}]; CPU page {} {:?} [{}]",
+                dashboard_power.displayed_value(),
+                dashboard_power.displayed_unit(),
+                dashboard_power.displayed_status().unwrap_or_default(),
+                cpu_power.displayed_value(),
+                cpu_power.displayed_unit(),
+                cpu_power.displayed_status().unwrap_or_default(),
+            );
+        };
+
+        let sample_now_ms = 10_000;
+        let mut sample = CpuTelemetry::empty_now(sample_now_ms);
+        sample.package_power_w = Some(25.5);
+        assert_state(
+            "positive",
+            Some(&sample),
+            true,
+            sample_now_ms,
+            ("25.5", Some("W"), "Reporting"),
+            ("25.5", Some("W"), "Reporting"),
+        );
+        sample.package_power_w = Some(0.0);
+        assert_state(
+            "genuine-zero",
+            Some(&sample),
+            true,
+            sample_now_ms,
+            ("0.0", Some("W"), "Reporting"),
+            ("0.0", Some("W"), "Reporting"),
+        );
+        assert_state(
+            "missing",
+            None,
+            true,
+            sample_now_ms,
+            ("—", None, "Unavailable"),
+            ("--", None, "Unavailable"),
+        );
+        sample.package_power_w = Some(f32::NAN);
+        assert_state(
+            "invalid-non-finite",
+            Some(&sample),
+            true,
+            sample_now_ms,
+            ("—", None, "Unavailable"),
+            ("--", None, "Unavailable"),
+        );
+        sample.package_power_w = Some(48.0);
+        sample.timestamp_ms = sample_now_ms - FAN_SAMPLE_MAX_AGE_MS - 1;
+        assert_state(
+            "stale-connected",
+            Some(&sample),
+            true,
+            sample_now_ms,
+            ("—", None, "Unavailable"),
+            ("--", None, "Unavailable"),
+        );
+        sample.timestamp_ms = sample_now_ms;
+        assert_state(
+            "disconnected-cached",
+            Some(&sample),
+            false,
+            sample_now_ms,
+            ("—", None, "Unavailable"),
+            ("--", None, "Unavailable"),
+        );
+        sample.package_power_w = Some(7.3);
+        assert_state(
+            "recovery",
+            Some(&sample),
+            true,
+            sample_now_ms,
+            ("7.3", Some("W"), "Reporting"),
+            ("7.3", Some("W"), "Reporting"),
+        );
+
+        window.close();
+        while glib::MainContext::default().iteration(false) {}
+    }
+
+    #[test]
+    fn dashboard_metric_sample_is_unavailable_during_disconnect_and_recovers() {
+        assert_eq!(dashboard_fresh_sample(Some(40.0), true), Some(40.0));
+        assert_eq!(dashboard_fresh_sample(Some(40.0), false), None);
+        assert_eq!(dashboard_fresh_sample(Some(f32::NAN), true), None);
+        assert_eq!(dashboard_fresh_sample(Some(0.0), true), Some(0.0));
+    }
+
+    #[test]
+    fn history_keeps_bounded_missing_gaps_and_later_recovery_samples() {
+        let mut history = vec![1.0];
+        push_history(&mut history, None, 3);
+        push_history(&mut history, Some(f32::NAN), 3);
+        push_history(&mut history, Some(2.0), 3);
+        assert_eq!(history.len(), 3);
+        assert!(history[0].is_nan());
+        assert!(history[1].is_nan());
+        assert_eq!(history[2], 2.0);
+        push_history(&mut history, None, 3);
+        assert_eq!(history.len(), 3);
+        assert!(history[0].is_nan());
+        assert_eq!(history[1], 2.0);
+        assert!(history[2].is_nan());
     }
 
     #[test]

@@ -2,7 +2,11 @@
 
 Storage Management provides a read-only physical-drive inventory, live block
 I/O, mounted-volume usage, attributed NVMe temperature, and optional SMART
-health in the GTK Storage page and `rog-helper storage` diagnostics. See
+health in the GTK Storage page and `rog-helper storage` diagnostics. Stage 3
+adds read-only operation previews with fresh target checks and blockers.
+Stage 4A contains a mount/unmount execution design, but its daemon endpoint
+and GTK controls are disabled until target identity can be bound at backend
+use. Physical hardware acceptance remains pending. See
 [Storage Management](docs/STORAGE_MANAGEMENT.md) for sources and limits.
 
 Linux-native control app for ASUS ROG laptops, built as a Rust workspace with a GTK/libadwaita UI, a user-session daemon, a provider layer for DBus/sysfs/procfs integration, and a diagnostics CLI.
@@ -60,7 +64,7 @@ High-level responsibilities:
 - `rog-providers`: DBus/sysfs/procfs integration layer
 - `rog-core`: shared domain model, validation, and policy types
 - `rog-cli`: diagnostics and probing tool
-- `rog-privileged`: on-demand root service with path-free CPU, verified fan, keyboard-brightness, battery-threshold, and allow-listed Aura-effect methods
+- `rog-privileged`: on-demand root service with path-free CPU, verified fan, keyboard-brightness, and battery-threshold methods; `SetAuraEffect` remains for API compatibility but rejects native writes pending physical validation
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the current runtime architecture.
 
@@ -123,6 +127,7 @@ Branding source of truth:
 Current source-backed features include:
 
 - Telemetry dashboard with CPU temperature, GPU temperature, battery, power source, fans, and warnings
+- The Dashboard reports CPU package power in watts and cached GPU utilisation; the GPU page charts real utilisation samples, and Battery shows design/full-charge capacity only when a valid measurement pair is available
 - CPU telemetry and generic Linux CPU controls
   - physical-core count and logical-thread count
   - per-logical-CPU / thread usage, frequency, policy, and online/offline state
@@ -152,15 +157,14 @@ Current source-backed features include:
 - Battery, power, health, and time estimates from `UPower` with sysfs fallback for additional details
 - RAM, swap, PSI, zram, zswap, and top memory process telemetry
 - Diagnostics UI and diagnostics CLI
+- New-file-only diagnostic Markdown export using a redacted report; the separate Settings backup exports persisted TOML and warns that unknown future fields may contain sensitive data
 - About page update/support section with manual GitHub release checks, release-note preview, source/support links, and issue-reporting action
 - Limited UI lifecycle preferences for close-to-tray behavior, launch-on-login autostart, and start-minimized-to-tray behavior
 - Official `rog-helper` logo wired into desktop packaging, launcher metadata, tray/window icon naming, and packaging scripts
 - Session DBus API for the UI and other local clients
 - Optional typed privileged fallback with separate CPU, fan, lighting, and battery PolicyKit actions; direct/asusd/supergfxd routes remain preferred
-- ASUS Aura lighting through an exact asusd 6.3.8-6.4.0 DBus adapter or the single allow-listed G615JMR target mapping (DMI prefix `G615JM`); sysfs remains brightness-only
-- Lighting UI 2.0 with capability-driven effects, validated hex colour fields and swatches, a
-  keyboard-shaped local preview, Current/Pending state, local Reset, and dirty-only Apply;
-  authentication is requested only when Apply needs the typed privileged route
+- Compatible asusd Aura RGB remains supported under its exact 6.3.8-6.4.0 DBus contract. The G615JMR native target remains discoverable for diagnostics, but native RGB writes are intentionally disabled pending supervised physical validation (#63); sysfs keyboard brightness is independent.
+- Lighting UI 2.0 retains diagnostics, local previews, and independently supported keyboard brightness. Native RGB/effect Apply is disabled pending supervised physical validation; previews do not confirm physical effects. Compatible asusd-backed RGB remains available where supported.
 - Named semantic presets with create, duplicate, rename, update, and confirmed delete; saving a
   preset changes configuration only and never applies hardware
 - Opt-in daemon-owned AC/Battery automation with stable-source debounce, optional lower/upper
@@ -175,6 +179,12 @@ Current source-backed features include:
   Wayland and automatic AC/Battery refresh switching remain unsupported
 - Desktop-owned shortcut support through semantic daemon-backed CLI actions for profile cycling,
   keyboard brightness, and automation pause/resume; ROG Helper does not capture global input
+- Application-local page/window shortcuts with in-app shortcut help, plus tray navigation to the
+  existing main and GPU pages
+- Read-only Storage topology and operation previews; the preview cannot execute an operation and
+  the storage execution gate remains disabled
+- Battery design and full-charge capacity details when a matching energy or charge measurement is
+  available; energy and charge units remain separate
 - `rog-helper privileged-status` reports both daemon/helper compatibility and the installed
   binary, D-Bus, systemd, PolicyKit, udev, Aura alias, descriptor, and protocol readiness
 
@@ -193,7 +203,7 @@ Important gaps in the current implementation:
 
 - Broader fan-control contracts and physical validation beyond the recognized ASUS WMI eight-point
   curve ABI
-- Broader Aura/RGB lighting validation across ASUS models and asusd versions; the native HID implementation is deliberately limited to the G615JMR target identity and has not yet been physically validated through ROG Helper
+- Native G615JMR Aura RGB writes are intentionally disabled pending supervised physical validation; discovery and diagnostics remain. Physical validation is NOT RUN and tracked by #63. Broader Aura/RGB validation across ASUS models and asusd versions remains incomplete.
 - Broader automatic preset application: the opt-in daemon policy currently applies only platform
   profiles and approved non-interactive battery limits; saved fan, lighting, and GPU fields are skipped
 - Supervised physical validation of persisted fan curves and the narrow Aura backend; saving a
@@ -278,18 +288,21 @@ See [docs/BUILD.md](docs/BUILD.md) for the current install paths and packaging c
 
 ## Debian / Ubuntu / Mint Installation
 
+The v0.5.0 URLs below are candidate guidance and are not available until the
+maintainer approves and publishes the release.
+
 Direct `.deb` install (run in a new, empty directory):
 
 ```bash
 set -eu
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper_0.4.0_amd64.deb
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-0.4.0-SHA256SUMS.txt
-asset=rog-helper_0.4.0_amd64.deb
-manifest=rog-helper-0.4.0-SHA256SUMS.txt
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper_0.5.0_amd64.deb
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-0.5.0-SHA256SUMS.txt
+asset=rog-helper_0.5.0_amd64.deb
+manifest=rog-helper-0.5.0-SHA256SUMS.txt
 test -s "$manifest" || { echo "Missing or empty checksum manifest: $manifest" >&2; exit 1; }
 test -s "$asset" || { echo "Missing or empty package: $asset" >&2; exit 1; }
-grep -E '^[[:xdigit:]]{64}  rog-helper_0\.4\.0_amd64\.deb$' "$manifest" > "$asset.sha256" || {
-    echo "Manifest has no v0.4.0 checksum entry for $asset" >&2
+grep -E '^[[:xdigit:]]{64}  rog-helper_0\.5\.0_amd64\.deb$' "$manifest" > "$asset.sha256" || {
+    echo "Manifest has no v0.5.0 checksum entry for $asset" >&2
     exit 1
 }
 test "$(wc -l < "$asset.sha256")" -eq 1 || { echo "Expected exactly one checksum entry for $asset" >&2; exit 1; }
@@ -330,14 +343,14 @@ Direct `.rpm` install (run in a new, empty directory):
 
 ```bash
 set -eu
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-0.4.0-1.x86_64.rpm
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-0.4.0-RPM-SHA256SUMS.txt
-asset=rog-helper-0.4.0-1.x86_64.rpm
-manifest=rog-helper-0.4.0-RPM-SHA256SUMS.txt
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-0.5.0-1.x86_64.rpm
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-0.5.0-RPM-SHA256SUMS.txt
+asset=rog-helper-0.5.0-1.x86_64.rpm
+manifest=rog-helper-0.5.0-RPM-SHA256SUMS.txt
 test -s "$manifest" || { echo "Missing or empty checksum manifest: $manifest" >&2; exit 1; }
 test -s "$asset" || { echo "Missing or empty package: $asset" >&2; exit 1; }
-grep -E '^[[:xdigit:]]{64}  rog-helper-0\.4\.0-1\.x86_64\.rpm$' "$manifest" > "$asset.sha256" || {
-    echo "Manifest has no v0.4.0 checksum entry for $asset" >&2
+grep -E '^[[:xdigit:]]{64}  rog-helper-0\.5\.0-1\.x86_64\.rpm$' "$manifest" > "$asset.sha256" || {
+    echo "Manifest has no v0.5.0 checksum entry for $asset" >&2
     exit 1
 }
 test "$(wc -l < "$asset.sha256")" -eq 1 || { echo "Expected exactly one checksum entry for $asset" >&2; exit 1; }
@@ -454,14 +467,14 @@ Download the AppImage and its manifest, then verify the exact file before first 
 
 ```bash
 set -eu
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-v0.4.0-x86_64.AppImage
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-0.4.0-SHA256SUMS.txt
-asset=rog-helper-v0.4.0-x86_64.AppImage
-manifest=rog-helper-0.4.0-SHA256SUMS.txt
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-v0.5.0-x86_64.AppImage
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-0.5.0-SHA256SUMS.txt
+asset=rog-helper-v0.5.0-x86_64.AppImage
+manifest=rog-helper-0.5.0-SHA256SUMS.txt
 test -s "$manifest" || { echo "Missing or empty checksum manifest: $manifest" >&2; exit 1; }
 test -s "$asset" || { echo "Missing or empty AppImage: $asset" >&2; exit 1; }
-grep -E '^[[:xdigit:]]{64}  rog-helper-v0\.4\.0-x86_64\.AppImage$' "$manifest" > "$asset.sha256" || {
-    echo "Manifest has no v0.4.0 checksum entry for $asset" >&2
+grep -E '^[[:xdigit:]]{64}  rog-helper-v0\.5\.0-x86_64\.AppImage$' "$manifest" > "$asset.sha256" || {
+    echo "Manifest has no v0.5.0 checksum entry for $asset" >&2
     exit 1
 }
 test "$(wc -l < "$asset.sha256")" -eq 1 || { echo "Expected exactly one checksum entry for $asset" >&2; exit 1; }

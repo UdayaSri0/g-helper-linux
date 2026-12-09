@@ -2,8 +2,19 @@
 
 Storage snapshots use the existing UI → session D-Bus → daemon → provider
 path. The daemon caches fast block I/O separately from slow SMART results;
-the privileged helper has no storage operation. See
+the root privileged helper has no storage operation. Stage 4A contains a
+session-daemon execution path with caller-bound PolicyKit, UDisks2, fresh
+validation, and authoritative mount-state readback. Its D-Bus execution gate
+and GTK controls remain disabled because UDisks2 does not accept an atomic
+expected target identity with Mount/Unmount. See
 [Storage Management](STORAGE_MANAGEMENT.md).
+
+Read-only topology is an additive part of each storage snapshot. The provider
+enumerates namespaces and partition children through sysfs and checks UDisks2
+ObjectManager metadata before marking geometry verified. The daemon keeps
+recently verified metadata only while namespace and partition geometry match
+fresh sysfs observations. Unknown or changed relationships remain uncertain;
+no topology data flows to the privileged helper.
 
 The GTK StoragePage owns a persistent master-detail widget tree. Its drive
 buttons are keyed by opaque provider IDs and reconcile only on inventory

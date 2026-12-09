@@ -12,7 +12,7 @@ optional bounded smartctl JSON fallback. See [Storage Management](STORAGE_MANAGE
 | Battery limit | verified `asusd` API | exactly one Battery `charge_control_end_threshold` | Direct write or typed battery-helper Apply with readback |
 | GPU mode | optional, archived-upstream `supergfxd` | none | Current switching uses this provider when available; upstream asusd has model-dependent firmware/MUX support, but this repository has not validated or implemented that contract. Do not recommend supergfxd as a universal GPU solution |
 | ASUS fan curves | exact ASUS WMI CPU/GPU/Mid ABI mapping plus approved physical-write record | typed fan helper enforcing the same record | Production write records are empty; telemetry and curve import remain read-only |
-| Native Aura | verified `asusd` Aura API | allow-listed G615JMR identity + descriptor + alias + typed lighting helper | No arbitrary HID path or packet API |
+| Native Aura | verified `asusd` Aura API remains independently writable | allow-listed G615JMR identity/descriptor/alias for discovery and diagnostics; native RGB writes rejected pending supervised physical validation | No arbitrary HID path or packet API; native device detection does not advertise writable RGB capability while validation is absent |
 
 Optional missing providers are setup guidance, not an overall application-health failure. Provider
 selection is reported independently from support, mapping verification, helper readiness, and the
@@ -45,7 +45,7 @@ File: `crates/rog-providers/src/asusd.rs`
     - `org.asuslinux.Daemon` / `/org/asuslinux` / `org.asuslinux.Platform`
 - Current limitations
   - only profile and charge-limit coverage are implemented
-  - Aura / RGB discovery and verified contract routing are implemented separately
+  - Aura / RGB discovery and verified contract diagnostics are implemented separately; native RGB writes remain disabled pending supervised physical validation
   - fan curve support is modeled in the daemon/API, but this provider does not write ASUS fan curves until an asusd curve interface is discoverable and tested
   - the custom-curve transaction uses the separately recognized ASUS WMI `hwmon` backend, not
     `asusd`, and remains policy-disabled without an approved production record
@@ -137,9 +137,11 @@ File: `crates/rog-providers/src/upower.rs`
   - `org.freedesktop.UPower`
   - `/org/freedesktop/UPower`
   - `org.freedesktop.UPower.Device` objects
+- Battery design/full-charge energy properties are reported in Wh when both values are available.
 - Current limitations
   - battery and line-power state are best-effort
   - telemetry depends on what the host `UPower` implementation exposes
+  - capacity values remain unavailable when the host does not report a valid design/full-charge pair
 
 ## `hwmon`
 
@@ -289,11 +291,13 @@ File: `crates/rog-providers/src/power_supply.rs`
   - `/sys/class/power_supply`
 - External services and paths
   - battery directories under `/sys/class/power_supply`
-  - fields such as `status`, `cycle_count`, `energy_full`, `energy_full_design`, `power_now`, `current_now`, and `voltage_now`
+  - fields such as `status`, `cycle_count`, `energy_full`, `energy_full_design`, `charge_full`, `charge_full_design`, `power_now`, `current_now`, and `voltage_now`
   - optional `charge_control_end_threshold` documented by the Linux power-supply ABI
 - Current limitations
   - telemetry chooses a deterministic present `type=Battery` device
   - depends on platform field naming and presence
+  - matching `energy_full_design` / `energy_full` values are converted from micro-Wh to Wh; matching `charge_full_design` / `charge_full` values are converted from micro-Ah to mAh; energy and charge values are never combined
+  - capacity remains unavailable when either value in the selected pair is missing, malformed, or non-positive
   - charge-limit writes require exactly one present battery exposing the standard attribute;
     ambiguous multiple targets are rejected
   - caller input is a percentage only, validated to 20..=100; the endpoint is internal and actual
@@ -399,8 +403,9 @@ See [DISPLAY_POWER_DISCOVERY.md](DISPLAY_POWER_DISCOVERY.md) for research and li
 The provider layer already covers a meaningful amount of real system integration, but it is still uneven:
 
 - profile, battery limit, GPU mode, sysfs keyboard brightness, CPU control, and multiple telemetry sources are implemented
-- Aura/RGB writes are backend-dependent and enabled only for the exact asusd 6.3.8-6.4.0
-  contract or the allow-listed G615JMR target identity; discovery without a match remains diagnostic-only
+- Compatible asusd Aura RGB remains writable under the exact 6.3.8-6.4.0 contract. Native G615JMR
+  Aura remains discoverable for diagnostics, but native RGB writes are disabled pending supervised
+  physical validation; #63 remains open.
 - ASUS WMI eight-point fan curves and Auto restore are implemented behind exact identity/layout
   checks; generic fan duty and RPM-target writes remain unsupported
 - the broader provider traits and a unified telemetry abstraction are not implemented end-to-end
