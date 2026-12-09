@@ -84,6 +84,25 @@ impl MetricCard {
         &self.root
     }
 
+    #[cfg(test)]
+    pub fn displayed_value(&self) -> String {
+        self.value_label.text().to_string()
+    }
+
+    #[cfg(test)]
+    pub fn displayed_unit(&self) -> Option<String> {
+        self.unit_label
+            .is_visible()
+            .then(|| self.unit_label.text().to_string())
+    }
+
+    #[cfg(test)]
+    pub fn displayed_status(&self) -> Option<String> {
+        self.chip_label
+            .is_visible()
+            .then(|| self.chip_label.text().to_string())
+    }
+
     pub fn add_css_class(&self, class: &str) {
         self.root.add_css_class(class);
     }
@@ -223,37 +242,28 @@ impl Sparkline {
         let draw_samples = samples.clone();
         area.set_draw_func(move |_, ctx, width, height| {
             let samples = draw_samples.borrow();
-            if samples.len() < 2 {
-                return;
-            }
             let width = width as f64;
             let height = height as f64;
             let bottom = height - 3.0;
-            let points = samples
-                .iter()
-                .enumerate()
-                .map(|(index, sample)| {
-                    let x = width * index as f64 / (samples.len() - 1) as f64;
-                    let y = bottom - (bottom - 3.0) * (*sample as f64 / 100.0).clamp(0.0, 1.0);
-                    (x, y)
-                })
-                .collect::<Vec<_>>();
+            let segments = sparkline_segments(&samples, width, height);
             let (red, green, blue) = color;
-            ctx.move_to(points[0].0, bottom);
-            for (x, y) in &points {
-                ctx.line_to(*x, *y);
+            for points in segments.into_iter().filter(|points| points.len() > 1) {
+                ctx.move_to(points[0].0, bottom);
+                for (x, y) in &points {
+                    ctx.line_to(*x, *y);
+                }
+                ctx.line_to(points[points.len() - 1].0, bottom);
+                ctx.close_path();
+                ctx.set_source_rgba(red, green, blue, 0.13);
+                ctx.fill().ok();
+                ctx.move_to(points[0].0, points[0].1);
+                for (x, y) in points.iter().skip(1) {
+                    ctx.line_to(*x, *y);
+                }
+                ctx.set_source_rgba(red, green, blue, 0.82);
+                ctx.set_line_width(2.0);
+                ctx.stroke().ok();
             }
-            ctx.line_to(points[points.len() - 1].0, bottom);
-            ctx.close_path();
-            ctx.set_source_rgba(red, green, blue, 0.13);
-            ctx.fill().ok();
-            ctx.move_to(points[0].0, points[0].1);
-            for (x, y) in points.iter().skip(1) {
-                ctx.line_to(*x, *y);
-            }
-            ctx.set_source_rgba(red, green, blue, 0.82);
-            ctx.set_line_width(2.0);
-            ctx.stroke().ok();
         });
         Self { area, samples }
     }
@@ -265,7 +275,7 @@ impl Sparkline {
     pub fn set_samples(&self, samples: &[f32]) {
         let changed = {
             let current = self.samples.borrow();
-            current.len() != samples.len() || current.last().copied() != samples.last().copied()
+            !history_samples_equal(&current, samples)
         };
         if changed {
             *self.samples.borrow_mut() = samples.to_vec();
@@ -274,6 +284,28 @@ impl Sparkline {
             }
         }
     }
+}
+
+fn sparkline_segments(samples: &[f32], width: f64, height: f64) -> Vec<Vec<(f64, f64)>> {
+    let mut segments = Vec::new();
+    let mut segment = Vec::new();
+    let bottom = height - 3.0;
+    let sample_count = samples.len();
+    for (index, sample) in samples.iter().enumerate() {
+        if !sample.is_finite() {
+            if !segment.is_empty() {
+                segments.push(std::mem::take(&mut segment));
+            }
+            continue;
+        }
+        let x = width * index as f64 / (sample_count.saturating_sub(1).max(1)) as f64;
+        let y = bottom - (bottom - 3.0) * (*sample as f64 / 100.0).clamp(0.0, 1.0);
+        segment.push((x, y));
+    }
+    if !segment.is_empty() {
+        segments.push(segment);
+    }
+    segments
 }
 
 impl HistoryGraph {
@@ -440,12 +472,28 @@ fn draw_history_graph(ctx: &Context, width: f64, height: f64, state: &HistoryGra
 
 #[cfg(test)]
 mod history_graph_tests {
-    use super::history_samples_equal;
+    use super::{history_samples_equal, sparkline_segments};
 
     #[test]
     fn rolling_history_detects_interior_changes_and_equal_gaps() {
-        assert!(!history_samples_equal(&[1.0, 2.0], &[1.0, 3.0]));
+        assert!(!history_samples_equal(&[1.0, 2.0, 3.0], &[2.0, 1.0, 3.0]));
+        assert!(history_samples_equal(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0]));
         assert!(history_samples_equal(&[1.0, f32::NAN], &[1.0, f32::NAN]));
         assert!(!history_samples_equal(&[1.0], &[1.0, 2.0]));
+    }
+
+    #[test]
+    fn sparkline_segments_skip_non_finite_samples_without_bridging_gaps() {
+        let segments =
+            sparkline_segments(&[0.0, f32::NAN, 50.0, f32::INFINITY, 100.0], 100.0, 60.0);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0], vec![(0.0, 57.0)]);
+        assert_eq!(segments[1], vec![(50.0, 30.0)]);
+        assert_eq!(segments[2], vec![(100.0, 3.0)]);
+    }
+
+    #[test]
+    fn sparkline_segments_are_empty_for_all_missing_samples() {
+        assert!(sparkline_segments(&[f32::NAN, f32::INFINITY], 100.0, 60.0).is_empty());
     }
 }

@@ -12,6 +12,22 @@ whose own timestamp has expired is labelled unavailable. Refresh SMART Details
 updates the Health & SMART tab using the existing read-only diagnostics API;
 opening Storage does not request authentication.
 
+Stage 4A mount/unmount controls are disabled pending atomic target identity
+verification. `ExecuteStorageOperation` returns a structured disabled result
+without contacting PolicyKit or UDisks2. Use the read-only preview to inspect
+current safety evidence; do not run the GUI as root or widen `/dev` permissions.
+
+If an experimental execution path previously left
+`~/.local/state/rog-helper/storage-operation.pending`, restarting the daemon
+does not clear it when the daemon uses the same home directory. At startup the
+daemon treats an existing or unreadable marker as unresolved; it cannot infer
+that the backend operation finished safely. First inspect the device and mount
+state through trusted read-only host tools, and ensure no UDisks2 operation
+remains in flight. Only
+then remove that marker manually. Do not delete it merely to make the status
+message disappear. A missing or cancelled authorization must make no backend
+request; an uncertain readback cannot be treated as success.
+
 This document covers common issues based on the current implementation.
 
 For one consolidated, read-only readiness report, open **Setup & Access** in the UI or run:
@@ -49,7 +65,10 @@ result for that operation; it is not the same as unsupported. Missing `asusd` af
 profiles, but a uniquely verified standard battery threshold may still provide charge-limit support.
 Missing `supergfxd` affects GPU switching only.
 
-For a consolidated issue attachment, use:
+For a consolidated issue attachment, choose **Save redacted report…** on the Diagnostics page, or use:
+
+The Diagnostics export creates a new file and will not replace an existing report; choose another
+filename if the destination already exists.
 
 ```bash
 rog-helper issue-report > issue-report.md
@@ -580,8 +599,10 @@ For the exact G615JMR target, first run the supervised sequence as a write-free 
 cargo run -p rog-cli -- lighting-test --safe-sequence
 ```
 
-It prints the planned effects and `NO HARDWARE WRITE PERFORMED`. Only while physically supervising
-the keyboard, and only after every readiness field passes, use the explicit confirmation:
+It prints the planned effects and `NO HARDWARE WRITE PERFORMED`. Native Aura RGB writes are now
+intentionally disabled pending supervised physical validation. The historical confirmation flag
+below does not override the gate; native requests are rejected before PolicyKit authorization or HID
+access. Do not use it to attempt a hardware write:
 
 ```bash
 cargo run -p rog-cli -- lighting-test --safe-sequence --confirm-g615jmr-physical-write

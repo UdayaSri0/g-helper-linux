@@ -1,8 +1,22 @@
 # Build
 
 Storage inventory requires no extra build dependency or installed SMART tool.
-Optional UDisks2 and smartctl access affect health detail at runtime. See
+Optional UDisks2 access affects topology verification and health detail at
+runtime; smartctl remains an optional health fallback. Existing drive
+monitoring continues without either service. See
 [Storage Management](STORAGE_MANAGEMENT.md).
+
+Enabling Stage 4A mount/unmount would need UDisks2 and PolicyKit at runtime.
+Execution is currently disabled pending a backend identity guarantee. Packaging must
+install the separate `io.github.roghelper.storage.mount` and
+`io.github.roghelper.storage.unmount` actions; these do not grant the root helper
+raw device access. The Flatpak sandbox and real-device behavior need separate
+acceptance, beyond a successful package manifest check.
+The current Flatpak manifest has no system-bus talk permission for UDisks2 or
+PolicyKit; enabling execution there needs a separate permission review.
+The earlier Stage 4A branch could not run the full Flatpak manifest check locally:
+`flatpak-builder` is missing. Locked Rust checks and synthetic tests do not
+verify live UDisks2 execution or an interactive PolicyKit agent.
 
 This document covers the current build, run, and validation workflow for the repository as implemented today.
 
@@ -171,18 +185,21 @@ Fedora install:
 sudo dnf install ./rog-helper-<version>-1.x86_64.rpm
 ```
 
-Portable tarball download and verification example (v0.4.0):
+The v0.5.0 artifact URLs below are candidate guidance and do not resolve until
+the maintainer approves and publishes the release.
+
+Portable tarball download and verification example (v0.5.0):
 
 ```bash
 set -eu
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-0.4.0-linux-x86_64.tar.xz
-curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.4.0/rog-helper-0.4.0-SHA256SUMS.txt
-asset=rog-helper-0.4.0-linux-x86_64.tar.xz
-manifest=rog-helper-0.4.0-SHA256SUMS.txt
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-0.5.0-linux-x86_64.tar.xz
+curl -fLO https://github.com/UdayaSri0/g-helper-linux/releases/download/v0.5.0/rog-helper-0.5.0-SHA256SUMS.txt
+asset=rog-helper-0.5.0-linux-x86_64.tar.xz
+manifest=rog-helper-0.5.0-SHA256SUMS.txt
 test -s "$manifest" || { echo "Missing or empty checksum manifest: $manifest" >&2; exit 1; }
 test -s "$asset" || { echo "Missing or empty tarball: $asset" >&2; exit 1; }
-grep -E '^[[:xdigit:]]{64}  rog-helper-0\.4\.0-linux-x86_64\.tar\.xz$' "$manifest" > "$asset.sha256" || {
-    echo "Manifest has no v0.4.0 checksum entry for $asset" >&2
+grep -E '^[[:xdigit:]]{64}  rog-helper-0\.5\.0-linux-x86_64\.tar\.xz$' "$manifest" > "$asset.sha256" || {
+    echo "Manifest has no v0.5.0 checksum entry for $asset" >&2
     exit 1
 }
 test "$(wc -l < "$asset.sha256")" -eq 1 || { echo "Expected exactly one checksum entry for $asset" >&2; exit 1; }
@@ -209,10 +226,10 @@ Notes:
   `/usr/local` prefix; privileged activation uses the fixed absolute
   `/usr/local/libexec/rog-helper-privileged` path and therefore must not be relocated casually
 - direct binary assets are primarily for advanced user-local installs and the UI's safe direct-binary update path
-- download the matching SHA256 manifest separately and verify the exact artifact entry before installing; `README.md` has complete v0.4.0 DEB/RPM/AppImage examples
+- download the matching SHA256 manifest separately and verify the exact artifact entry before installing; `README.md` has v0.5.0 DEB/RPM/AppImage examples
 - a manifest served beside the artifact detects mismatches but does not independently authenticate the publisher
 - a future APT repository can be staged locally with `packaging/scripts/stage-apt-repo.sh`, but no signed public repository is live yet
-- the release workflow only publishes from a tag named `v<workspace.package.version>`; the v0.4.1 candidate requires the approved tag `v0.4.1`
+- the release workflow only publishes from a tag named `v<workspace.package.version>`; the v0.5.0 candidate requires maintainer approval, the exact approved tag `v0.5.0`, and the release-publish environment's exact-tag policy to be updated for that tag
 
 ## Optional Desktop Launcher Install
 
@@ -342,7 +359,7 @@ This installs from the current repository checkout through the bundled
 Notes:
 
 - the `PKGBUILD` auto-detects the repository root when run from `packaging/arch`
-- the committed `.SRCINFO` is prepared against the proposed upstream `v0.4.1` tag
+- the committed `.SRCINFO` is prepared against the proposed upstream `v0.5.0` tag
 - the same packaging defaults to the upstream tagged Git source when moved into
   an AUR repository
 - the Arch package does not auto-enable the user service; enable it manually

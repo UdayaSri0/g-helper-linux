@@ -3,14 +3,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rog_core::{
-    StorageDevice, StorageHealth, StorageHistoryPoint, StorageIo, StorageState, StorageTemperature,
-    StorageVolume,
+    PartitionInfo, StorageAuthorization, StorageDevice, StorageHealth, StorageHistoryPoint,
+    StorageIo, StorageOperationCapability, StorageOperationIntent, StorageOperationPlan,
+    StorageOperationRequest, StorageProtectionState, StorageState, StorageTemperature,
+    StorageTopology, StorageVolume, UnallocatedExtent,
 };
 use sha2::{Digest, Sha256};
+use zbus::fdo::{ManagedObjects, ObjectManagerProxy};
+use zvariant::{OwnedObjectPath, OwnedValue};
 
 const HISTORY_LIMIT: usize = 60;
 const VOLUME_REFRESH: Duration = Duration::from_secs(15);
@@ -47,6 +52,7 @@ pub struct StorageProvider {
     sys_block: PathBuf,
     nvme_class: PathBuf,
     mountinfo: PathBuf,
+    swaps: PathBuf,
     dev_root: PathBuf,
     by_label: PathBuf,
     previous: HashMap<String, Previous>,
@@ -68,6 +74,7 @@ impl StorageProvider {
             sys_block: PathBuf::from("/sys/block"),
             nvme_class: PathBuf::from("/sys/class/nvme"),
             mountinfo: PathBuf::from("/proc/self/mountinfo"),
+            swaps: PathBuf::from("/proc/swaps"),
             dev_root: PathBuf::from("/dev"),
             by_label: PathBuf::from("/dev/disk/by-label"),
             previous: HashMap::new(),
@@ -177,6 +184,7 @@ impl StorageProvider {
             .volume_refresh
             .is_none_or(|last| now.duration_since(last) >= VOLUME_REFRESH);
         let mounts = parse_mountinfo(&fs::read_to_string(&self.mountinfo).unwrap_or_default());
+        let swaps = parse_swaps(&fs::read_to_string(&self.swaps).unwrap_or_default());
         let labels = read_labels(&self.by_label, &self.dev_root);
         let mut live = Vec::new();
         for Candidate {
@@ -258,6 +266,20 @@ impl StorageProvider {
             } else {
                 device.volumes = self.volume_cache.get(&id).cloned().unwrap_or_default();
             }
+            device.topologies = names
+                .iter()
+                .map(|name| {
+                    topology_for_namespace(
+                        &self.sys_block,
+                        name,
+                        &id,
+                        &mounts,
+                        &swaps,
+                        &labels,
+                        &device.volumes,
+                    )
+                })
+                .collect();
             if nvme {
                 device.temperatures = nvme_temperatures(&controller_path, sampled_at_ms);
             }
@@ -314,6 +336,808 @@ impl StorageProvider {
         }
         state
     }
+}
+
+fn topology_for_namespace(
+    sys_block: &Path,
+    name: &str,
+    drive_id: &str,
+    mounts: &HashMap<String, Vec<Mount>>,
+    swaps: &HashSet<String>,
+    labels: &HashMap<String, String>,
+    volumes: &[StorageVolume],
+) -> StorageTopology {
+    let disk = sys_block.join(name);
+    let capacity_bytes = read_u64(disk.join("size")).and_then(|n| n.checked_mul(512));
+    let logical_block_size = read_u64(disk.join("queue/logical_block_size"));
+    let physical_block_size = read_u64(disk.join("queue/physical_block_size"));
+    let mut result = StorageTopology {
+        namespace: name.into(),
+        capacity_bytes: capacity_bytes.unwrap_or(0),
+        status: "uncertain".into(),
+        logical_block_size,
+        physical_block_size,
+        read_only: read_u64(disk.join("ro")).map(|v| v != 0),
+        removable: read_u64(disk.join("removable")).map(|v| v != 0),
+        ..StorageTopology::default()
+    };
+    let Ok(entries) = fs::read_dir(&disk) else {
+        result.status = "unavailable".into();
+        return result;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.join("partition").is_file() {
+            continue;
+        }
+        let Some(part_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let (Some(number), Some(start), Some(size)) = (
+            read_u64(path.join("partition")).and_then(|n| u32::try_from(n).ok()),
+            read_u64(path.join("start")).and_then(|n| n.checked_mul(512)),
+            read_u64(path.join("size")).and_then(|n| n.checked_mul(512)),
+        ) else {
+            result.status = "unavailable".into();
+            result.partitions.clear();
+            return result;
+        };
+        let dev = read_trimmed(path.join("dev"));
+        let mount_points: Vec<String> = dev
+            .as_deref()
+            .and_then(|id| mounts.get(id))
+            .map(|rows| rows.iter().map(|m| m.point.clone()).collect())
+            .unwrap_or_default();
+        let protected_reason = if mount_points.iter().any(|m| is_system_mount(m)) {
+            Some("Mounted system filesystem")
+        } else if swaps.contains(part_name) {
+            Some("Active swap")
+        } else if fs::read_dir(path.join("holders"))
+            .ok()
+            .is_some_and(|mut d| d.next().is_some())
+        {
+            Some("Dependent block device")
+        } else {
+            None
+        };
+        let protection = if protected_reason.is_some() {
+            StorageProtectionState::Protected
+        } else {
+            StorageProtectionState::Uncertain
+        };
+        let volume = volumes.iter().find(|v| v.name == part_name);
+        result.partitions.push(PartitionInfo {
+            id: opaque_id(
+                &format!("{drive_id}\0{name}\0{number}\0{start}\0{size}"),
+                "partition",
+            ),
+            name: part_name.into(),
+            number,
+            start_bytes: start,
+            length_bytes: size,
+            filesystem: volume.and_then(|v| v.filesystem.clone()),
+            label: labels.get(part_name).cloned(),
+            mount_points,
+            protection,
+            protection_reason: protected_reason
+                .unwrap_or("Storage relationships require verification")
+                .into(),
+            ..PartitionInfo::default()
+        });
+    }
+    result.partitions.sort_by_key(|p| p.start_bytes);
+    result.protection = if result
+        .partitions
+        .iter()
+        .any(|p| p.protection == StorageProtectionState::Protected)
+        || read_trimmed(disk.join("dev"))
+            .as_deref()
+            .and_then(|id| mounts.get(id))
+            .is_some_and(|rows| rows.iter().any(|m| is_system_mount(&m.point)))
+        || swaps.contains(name)
+        || fs::read_dir(disk.join("holders"))
+            .ok()
+            .is_some_and(|mut entries| entries.next().is_some())
+    {
+        StorageProtectionState::Protected
+    } else {
+        StorageProtectionState::Uncertain
+    };
+    // Sysfs supplies geometry but no authoritative partition-table type; UDisks2 completes verification.
+    result
+}
+
+fn is_system_mount(mount: &str) -> bool {
+    mount == "/"
+        || mount == "/boot"
+        || mount.starts_with("/boot/")
+        || mount == "/usr"
+        || mount.starts_with("/usr/")
+        || mount == "/var"
+        || mount.starts_with("/var/")
+}
+
+fn parse_swaps(text: &str) -> HashSet<String> {
+    text.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let path = line.split_whitespace().next()?;
+            Path::new(path).file_name()?.to_str().map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Cross-checks sysfs geometry against UDisks2's read-only ObjectManager snapshot.
+pub async fn enrich_topology_from_udisks(state: &mut StorageState) {
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        let connection = zbus::Connection::system().await.ok()?;
+        let manager = ObjectManagerProxy::builder(&connection)
+            .destination("org.freedesktop.UDisks2")
+            .ok()?
+            .path("/org/freedesktop/UDisks2")
+            .ok()?
+            .build()
+            .await
+            .ok()?;
+        manager.get_managed_objects().await.ok()
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(objects) = result else {
+        for drive in &mut state.drives {
+            for topology in &mut drive.topologies {
+                topology.status = "unavailable".into();
+            }
+        }
+        return;
+    };
+    for drive in &mut state.drives {
+        for topology in &mut drive.topologies {
+            verify_udisks_topology(topology, &drive.id, &objects, Path::new("/sys/block"));
+        }
+    }
+}
+
+/// A fresh, read-only resolution for a single UDisks2 filesystem operation.
+#[derive(Debug, Clone)]
+pub struct ResolvedStorageTarget {
+    pub object_path: OwnedObjectPath,
+    pub device_number: u64,
+    pub mount_points: Vec<String>,
+    pub filesystem: String,
+}
+
+pub async fn resolve_storage_execution_target(
+    request: &StorageOperationRequest,
+) -> Result<ResolvedStorageTarget, String> {
+    resolve_storage_target(request, true).await
+}
+
+pub async fn readback_storage_execution_target(
+    request: &StorageOperationRequest,
+) -> Result<ResolvedStorageTarget, String> {
+    resolve_storage_target(request, false).await
+}
+
+async fn resolve_storage_target(
+    request: &StorageOperationRequest,
+    require_initial_mount_state: bool,
+) -> Result<ResolvedStorageTarget, String> {
+    if !matches!(
+        request.intent,
+        StorageOperationIntent::Mount | StorageOperationIntent::Unmount
+    ) {
+        return Err("Only mount and unmount can be resolved".into());
+    }
+    let mut state = StorageProvider::new().sample();
+    let objects = tokio::time::timeout(Duration::from_secs(2), async {
+        let connection = zbus::Connection::system().await.ok()?;
+        let manager = ObjectManagerProxy::builder(&connection)
+            .destination("org.freedesktop.UDisks2")
+            .ok()?
+            .path("/org/freedesktop/UDisks2")
+            .ok()?
+            .build()
+            .await
+            .ok()?;
+        manager.get_managed_objects().await.ok()
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or("UDisks2 inventory is unavailable")?;
+    for drive in &mut state.drives {
+        for topology in &mut drive.topologies {
+            verify_udisks_topology(topology, &drive.id, &objects, Path::new("/sys/block"));
+        }
+    }
+    let mountinfo =
+        fs::read_to_string("/proc/self/mountinfo").map_err(|_| "Mount evidence is unavailable")?;
+    let swaps = fs::read_to_string("/proc/swaps").map_err(|_| "Swap evidence is unavailable")?;
+    let swap_devices = active_swap_devices(&swaps, |path| {
+        let metadata = fs::metadata(path).ok()?;
+        metadata
+            .file_type()
+            .is_block_device()
+            .then_some(metadata.rdev())
+    })
+    .ok_or("Swap backing is ambiguous")?;
+    classify_storage_protection(
+        &mut state,
+        &mountinfo,
+        &swap_devices,
+        Path::new("/sys/block"),
+    );
+    resolve_storage_execution_target_from_evidence(
+        request,
+        &state,
+        &objects,
+        &mountinfo,
+        &swap_devices,
+        Path::new("/sys/block"),
+        require_initial_mount_state,
+    )
+}
+
+fn resolve_storage_execution_target_from_evidence(
+    request: &StorageOperationRequest,
+    state: &StorageState,
+    objects: &ManagedObjects,
+    mountinfo: &str,
+    swap_devices: &HashSet<u64>,
+    sys_block: &Path,
+    require_initial_mount_state: bool,
+) -> Result<ResolvedStorageTarget, String> {
+    if !matches!(
+        request.intent,
+        StorageOperationIntent::Mount | StorageOperationIntent::Unmount
+    ) {
+        return Err("Only mount and unmount can be resolved".into());
+    }
+    let mut drives = state
+        .drives
+        .iter()
+        .filter(|drive| drive.id == request.drive_id);
+    let drive = drives.next().ok_or("Drive identity changed")?;
+    if drives.next().is_some() {
+        return Err("Drive identity is ambiguous".into());
+    }
+    let mut topologies = drive
+        .topologies
+        .iter()
+        .filter(|topology| topology.namespace == request.namespace);
+    let topology = topologies.next().ok_or("Namespace changed")?;
+    if topologies.next().is_some() {
+        return Err("Namespace is ambiguous".into());
+    }
+    if topology.status != "verified"
+        || topology.capacity_bytes != request.expected_capacity_bytes
+        || topology.read_only != Some(false)
+        || topology.removable != Some(false)
+        || topology.protection != StorageProtectionState::PotentiallyManageable
+    {
+        return Err("Device geometry or protection is not verified".into());
+    }
+    let mut partitions = topology
+        .partitions
+        .iter()
+        .filter(|partition| Some(&partition.id) == request.partition_id.as_ref());
+    let partition = partitions.next().ok_or("Partition identity changed")?;
+    if partitions.next().is_some() {
+        return Err("Partition identity is ambiguous".into());
+    }
+    if Some(partition.start_bytes) != request.expected_start_bytes
+        || Some(partition.length_bytes) != request.expected_length_bytes
+        || partition.protection != StorageProtectionState::PotentiallyManageable
+    {
+        return Err("Partition geometry or protection changed".into());
+    }
+    let disk_path = sys_block.join(&topology.namespace);
+    let part_path = disk_path.join(&partition.name);
+    if !holders_empty(&disk_path) || !holders_empty(&part_path) {
+        return Err("Device has holders".into());
+    }
+    let device_number =
+        sys_device_number(&part_path).ok_or("Partition device number is unavailable")?;
+    if swap_devices.contains(&device_number)
+        || sys_device_number(&disk_path).is_some_and(|n| swap_devices.contains(&n))
+    {
+        return Err("Device is active swap".into());
+    }
+    let mounts = parse_mountinfo(mountinfo);
+    let dev =
+        read_trimmed(part_path.join("dev")).ok_or("Partition device number is unavailable")?;
+    let current_mounts = mounts.get(&dev).map_or_else(Vec::new, |rows| {
+        rows.iter().map(|row| row.point.clone()).collect()
+    });
+    if current_mounts != partition.mount_points {
+        return Err("Mount state changed".into());
+    }
+    if require_initial_mount_state
+        && (request.intent == StorageOperationIntent::Mount && !current_mounts.is_empty()
+            || request.intent == StorageOperationIntent::Unmount && current_mounts.is_empty())
+    {
+        return Err("Mount state does not match operation".into());
+    }
+    let filesystem = partition
+        .filesystem
+        .as_deref()
+        .filter(|fs| {
+            matches!(
+                *fs,
+                "ext2" | "ext3" | "ext4" | "vfat" | "exfat" | "ntfs" | "btrfs" | "xfs"
+            )
+        })
+        .ok_or("Filesystem is unsupported or unknown")?
+        .to_string();
+    const BLOCK: &str = "org.freedesktop.UDisks2.Block";
+    const PART: &str = "org.freedesktop.UDisks2.Partition";
+    const FS: &str = "org.freedesktop.UDisks2.Filesystem";
+    let disk_object = OwnedObjectPath::try_from(format!(
+        "/org/freedesktop/UDisks2/block_devices/{}",
+        topology.namespace
+    ))
+    .map_err(|_| "Invalid namespace")?;
+    let mut matches = objects.keys().filter(|path| {
+        property_path(objects, path, PART, "Table").as_ref() == Some(&disk_object)
+            && property_u64(objects, path, PART, "Number") == Some(u64::from(partition.number))
+    });
+    let object_path = matches
+        .next()
+        .ok_or("UDisks2 partition disappeared")?
+        .clone();
+    if matches.next().is_some() {
+        return Err("UDisks2 partition is ambiguous".into());
+    }
+    let udisks_mounts: Vec<Vec<u8>> = property(objects, &object_path, FS, "MountPoints")
+        .ok_or("UDisks2 mount state is unavailable")?
+        .clone()
+        .try_into()
+        .map_err(|_| "UDisks2 mount state is invalid")?;
+    let udisks_mounts = udisks_mounts
+        .into_iter()
+        .map(|bytes| {
+            let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+            String::from_utf8(bytes.to_vec())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "UDisks2 mount path is invalid")?;
+    let configuration: Vec<zvariant::Structure<'_>> =
+        property(objects, &object_path, BLOCK, "Configuration")
+            .ok_or("UDisks2 configuration is unavailable")?
+            .clone()
+            .try_into()
+            .map_err(|_| "UDisks2 configuration is invalid")?;
+    if property_u64(objects, &object_path, BLOCK, "DeviceNumber") != Some(device_number)
+        || property_u64(objects, &object_path, PART, "Offset") != Some(partition.start_bytes)
+        || property_u64(objects, &object_path, PART, "Size") != Some(partition.length_bytes)
+        || property_string(objects, &object_path, BLOCK, "IdType").as_deref() != Some(&filesystem)
+        || udisks_mounts != current_mounts
+        || property(objects, &object_path, BLOCK, "HintSystem")
+            .is_none_or(|v| bool::try_from(v.clone()).unwrap_or(true))
+        || !configuration.is_empty()
+    {
+        return Err("UDisks2 filesystem or protection evidence is incomplete".into());
+    }
+    Ok(ResolvedStorageTarget {
+        object_path,
+        device_number,
+        mount_points: current_mounts,
+        filesystem,
+    })
+}
+
+/// Re-samples kernel and UDisks2 state for each preview; no result is an execution permit.
+pub async fn preview_storage_operation(request: &StorageOperationRequest) -> StorageOperationPlan {
+    let mut provider = StorageProvider::new();
+    let mut state = provider.sample();
+    enrich_topology_from_udisks(&mut state).await;
+    let evidence = fs::read_to_string("/proc/self/mountinfo")
+        .ok()
+        .zip(fs::read_to_string("/proc/swaps").ok())
+        .and_then(|(mountinfo, swaps)| {
+            active_swap_devices(&swaps, |path| {
+                let metadata = fs::metadata(path).ok()?;
+                metadata
+                    .file_type()
+                    .is_block_device()
+                    .then_some(metadata.rdev())
+            })
+            .map(|swap_devices| (mountinfo, swap_devices))
+        });
+    if let Some((mountinfo, swap_devices)) = &evidence {
+        classify_storage_protection(&mut state, mountinfo, swap_devices, Path::new("/sys/block"));
+    }
+    let mut plan = assess_storage_operation(request, &state);
+    if evidence.is_none() {
+        plan.blockers
+            .push("Mount or swap evidence is unavailable or ambiguous".into());
+        plan.capability = StorageOperationCapability::Blocked;
+    }
+    plan
+}
+
+fn classify_storage_protection(
+    state: &mut StorageState,
+    mountinfo: &str,
+    swap_devices: &HashSet<u64>,
+    sys_block: &Path,
+) {
+    let mounts = parse_mountinfo(mountinfo);
+    for drive in &mut state.drives {
+        for topology in &mut drive.topologies {
+            if topology.status != "verified"
+                || topology.protection == StorageProtectionState::Protected
+            {
+                continue;
+            }
+            let disk = sys_block.join(&topology.namespace);
+            let disk_dev = read_trimmed(disk.join("dev"));
+            let disk_clear = disk_dev
+                .as_deref()
+                .is_some_and(|dev| !mounts.contains_key(dev) && holders_empty(&disk))
+                && sys_device_number(&disk).is_some_and(|number| !swap_devices.contains(&number));
+            for partition in &mut topology.partitions {
+                let part = disk.join(&partition.name);
+                let part_dev = read_trimmed(part.join("dev"));
+                let fresh_mounts = part_dev.as_deref().map(|dev| {
+                    mounts.get(dev).map_or_else(Vec::new, |rows| {
+                        rows.iter().map(|row| row.point.clone()).collect::<Vec<_>>()
+                    })
+                });
+                if partition.protection == StorageProtectionState::Uncertain
+                    && fresh_mounts.as_ref() == Some(&partition.mount_points)
+                    && holders_empty(&part)
+                    && sys_device_number(&part)
+                        .is_some_and(|number| !swap_devices.contains(&number))
+                {
+                    partition.protection = StorageProtectionState::PotentiallyManageable;
+                    partition.protection_reason =
+                        "Fresh sysfs and UDisks2 evidence found no protection".into();
+                }
+            }
+            if disk_clear
+                && topology
+                    .partitions
+                    .iter()
+                    .all(|p| p.protection == StorageProtectionState::PotentiallyManageable)
+            {
+                topology.protection = StorageProtectionState::PotentiallyManageable;
+            }
+        }
+    }
+}
+
+fn active_swap_devices(
+    text: &str,
+    device_number: impl Fn(&Path) -> Option<u64>,
+) -> Option<HashSet<u64>> {
+    let mut devices = HashSet::new();
+    for line in text.lines().skip(1) {
+        let path = line.split_whitespace().next()?;
+        // shortcut: swap files lack a reliable physical parent here; block previews until attribution exists.
+        devices.insert(device_number(Path::new(path))?);
+    }
+    Some(devices)
+}
+
+fn holders_empty(path: &Path) -> bool {
+    fs::read_dir(path.join("holders"))
+        .ok()
+        .is_some_and(|mut entries| entries.next().is_none())
+}
+
+fn assess_storage_operation(
+    request: &StorageOperationRequest,
+    state: &StorageState,
+) -> StorageOperationPlan {
+    let mut plan = StorageOperationPlan {
+        intent: request.intent,
+        drive_id: request.drive_id.clone(),
+        namespace: request.namespace.clone(),
+        partition_id: request.partition_id.clone(),
+        capability: StorageOperationCapability::Blocked,
+        blockers: Vec::new(),
+        authorization: StorageAuthorization::NotApplicable,
+        summary: format!(
+            "Preview of {:?}; no operation can be executed",
+            request.intent
+        ),
+    };
+    if state.status != "available" {
+        plan.blockers
+            .push("Fresh storage inventory is unavailable".into());
+        return plan;
+    }
+    let mut drives = state.drives.iter().filter(|d| d.id == request.drive_id);
+    let Some(drive) = drives.next() else {
+        plan.blockers
+            .push("Drive identity changed or disappeared".into());
+        return plan;
+    };
+    if drives.next().is_some() {
+        plan.blockers.push("Drive identity is ambiguous".into());
+        return plan;
+    }
+    let mut topologies = drive
+        .topologies
+        .iter()
+        .filter(|t| t.namespace == request.namespace);
+    let Some(topology) = topologies.next() else {
+        plan.blockers
+            .push("Namespace changed or disappeared".into());
+        return plan;
+    };
+    if topologies.next().is_some() {
+        plan.blockers.push("Namespace is ambiguous".into());
+        return plan;
+    }
+    if topology.capacity_bytes != request.expected_capacity_bytes || topology.capacity_bytes == 0 {
+        plan.blockers.push("Device geometry changed".into());
+    }
+    if topology.status != "verified" {
+        plan.blockers
+            .push("Sysfs and UDisks2 topology is not verified".into());
+    }
+    if topology.read_only != Some(false) || topology.removable != Some(false) {
+        plan.blockers
+            .push("Device access or removability is uncertain".into());
+    }
+    if topology.protection != StorageProtectionState::PotentiallyManageable {
+        plan.blockers
+            .push("Device protection is not cleared".into());
+    }
+    match request.intent {
+        StorageOperationIntent::CreatePartition => {
+            if request.partition_id.is_some() {
+                plan.blockers
+                    .push("Creation target must be unallocated space".into());
+            }
+            let extent = request
+                .expected_start_bytes
+                .zip(request.expected_length_bytes);
+            if !extent.is_some_and(|(start, length)| {
+                length > 0
+                    && topology.unallocated_extents.iter().any(|gap| {
+                        start >= gap.start_bytes
+                            && start.checked_add(length).is_some_and(|end| {
+                                gap.start_bytes
+                                    .checked_add(gap.length_bytes)
+                                    .is_some_and(|gap_end| end <= gap_end)
+                            })
+                    })
+            }) {
+                plan.blockers
+                    .push("Requested extent is not verified unallocated space".into());
+            }
+        }
+        _ => {
+            let mut matches = topology
+                .partitions
+                .iter()
+                .filter(|p| Some(&p.id) == request.partition_id.as_ref());
+            let Some(partition) = matches.next() else {
+                plan.blockers
+                    .push("Partition identity changed or disappeared".into());
+                return plan;
+            };
+            if matches.next().is_some() {
+                plan.blockers.push("Partition identity is ambiguous".into());
+                return plan;
+            }
+            if Some(partition.start_bytes) != request.expected_start_bytes
+                || Some(partition.length_bytes) != request.expected_length_bytes
+            {
+                plan.blockers.push("Partition geometry changed".into());
+            }
+            if partition.protection != StorageProtectionState::PotentiallyManageable {
+                plan.blockers.push(format!(
+                    "Partition protection is not cleared: {}",
+                    partition.protection_reason
+                ));
+            }
+            if matches!(request.intent, StorageOperationIntent::Unmount)
+                && partition.mount_points.is_empty()
+            {
+                plan.blockers.push("Partition is not mounted".into());
+            }
+            if matches!(
+                request.intent,
+                StorageOperationIntent::Mount | StorageOperationIntent::RepairFilesystem
+            ) && partition.filesystem.is_none()
+            {
+                plan.blockers.push("Filesystem type is unknown".into());
+            }
+            if !matches!(request.intent, StorageOperationIntent::Unmount)
+                && !partition.mount_points.is_empty()
+            {
+                plan.blockers.push("Partition is mounted".into());
+            }
+        }
+    }
+    if plan.blockers.is_empty() {
+        plan.capability = StorageOperationCapability::PreviewOnly;
+        plan.authorization = StorageAuthorization::RequiredForExecution;
+    }
+    plan
+}
+
+fn property<'a>(
+    objects: &'a ManagedObjects,
+    path: &OwnedObjectPath,
+    interface: &str,
+    key: &str,
+) -> Option<&'a OwnedValue> {
+    objects
+        .get(path)?
+        .iter()
+        .find(|(name, _)| name.as_str() == interface)?
+        .1
+        .get(key)
+}
+
+fn property_u64(
+    objects: &ManagedObjects,
+    path: &OwnedObjectPath,
+    interface: &str,
+    key: &str,
+) -> Option<u64> {
+    let value = property(objects, path, interface, key)?.clone();
+    u64::try_from(value.clone())
+        .ok()
+        .or_else(|| u32::try_from(value).ok().map(u64::from))
+}
+
+fn property_string(
+    objects: &ManagedObjects,
+    path: &OwnedObjectPath,
+    interface: &str,
+    key: &str,
+) -> Option<String> {
+    String::try_from(property(objects, path, interface, key)?.clone()).ok()
+}
+
+fn property_path(
+    objects: &ManagedObjects,
+    path: &OwnedObjectPath,
+    interface: &str,
+    key: &str,
+) -> Option<OwnedObjectPath> {
+    OwnedObjectPath::try_from(property(objects, path, interface, key)?.clone()).ok()
+}
+
+fn sys_device_number(path: &Path) -> Option<u64> {
+    let dev = read_trimmed(path.join("dev"))?;
+    let (major, minor) = dev.split_once(':')?;
+    Some(libc::makedev(major.parse().ok()?, minor.parse().ok()?))
+}
+
+fn verify_udisks_topology(
+    topology: &mut StorageTopology,
+    drive_id: &str,
+    objects: &ManagedObjects,
+    sys_block: &Path,
+) {
+    const BLOCK: &str = "org.freedesktop.UDisks2.Block";
+    const TABLE: &str = "org.freedesktop.UDisks2.PartitionTable";
+    const PART: &str = "org.freedesktop.UDisks2.Partition";
+    let path = format!(
+        "/org/freedesktop/UDisks2/block_devices/{}",
+        topology.namespace
+    );
+    let Ok(disk_path) = OwnedObjectPath::try_from(path) else {
+        return;
+    };
+    let Some(table_type) = property_string(objects, &disk_path, TABLE, "Type") else {
+        return;
+    };
+    let Some(capacity) = property_u64(objects, &disk_path, BLOCK, "Size") else {
+        return;
+    };
+    if capacity != topology.capacity_bytes
+        || !matches!(table_type.as_str(), "gpt" | "dos")
+        || property_u64(objects, &disk_path, BLOCK, "DeviceNumber")
+            != sys_device_number(&sys_block.join(&topology.namespace))
+    {
+        return;
+    }
+    let mut partitions = topology.partitions.clone();
+    for partition in &mut partitions {
+        let mut matching = objects.iter().filter(|(path, _)| {
+            property_path(objects, path, PART, "Table").as_ref() == Some(&disk_path)
+                && property_u64(objects, path, PART, "Number") == Some(u64::from(partition.number))
+        });
+        let Some((part_path, _)) = matching.next() else {
+            return;
+        };
+        if matching.next().is_some()
+            || property_u64(objects, part_path, PART, "Offset") != Some(partition.start_bytes)
+            || property_u64(objects, part_path, PART, "Size") != Some(partition.length_bytes)
+            || property_u64(objects, part_path, BLOCK, "DeviceNumber")
+                != sys_device_number(&sys_block.join(&topology.namespace).join(&partition.name))
+        {
+            return;
+        }
+        partition.partition_type = property_string(objects, part_path, PART, "Type");
+        if let Some(uuid) =
+            property_string(objects, part_path, PART, "UUID").filter(|s| !s.is_empty())
+        {
+            partition.id = opaque_id(
+                &format!(
+                    "{drive_id}\0{uuid}\0{}\0{}",
+                    partition.start_bytes, partition.length_bytes
+                ),
+                "partition",
+            );
+        }
+        if partition.partition_type.as_deref().is_some_and(|kind| {
+            ["0xef", "0xef00", "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"]
+                .iter()
+                .any(|efi| kind.eq_ignore_ascii_case(efi))
+        }) {
+            partition.protection = StorageProtectionState::Protected;
+            partition.protection_reason = "EFI system partition".into();
+        }
+        if partition.filesystem.is_none() {
+            partition.filesystem = property_string(objects, part_path, BLOCK, "IdType");
+        }
+    }
+    // Reject extra UDisks partitions absent from sysfs, including a mid-enumeration change.
+    let reported = objects
+        .keys()
+        .filter(|path| property_path(objects, path, PART, "Table").as_ref() == Some(&disk_path))
+        .count();
+    if reported != partitions.len() {
+        return;
+    }
+    topology.partitions = partitions;
+    topology.table_type = Some(table_type);
+    topology.protection = if topology
+        .partitions
+        .iter()
+        .any(|p| p.protection == StorageProtectionState::Protected)
+    {
+        StorageProtectionState::Protected
+    } else {
+        StorageProtectionState::Uncertain
+    };
+    if let Some(gaps) = verified_gaps(topology) {
+        topology.unallocated_extents = gaps;
+        topology.status = "verified".into();
+    }
+}
+
+fn verified_gaps(topology: &StorageTopology) -> Option<Vec<UnallocatedExtent>> {
+    let logical = topology.logical_block_size?;
+    if !matches!(logical, 512 | 1024 | 2048 | 4096)
+        || topology.capacity_bytes == 0
+        || !matches!(topology.table_type.as_deref(), Some("gpt" | "dos"))
+    {
+        return None;
+    }
+    let mut end = 0_u64;
+    let mut gaps = Vec::new();
+    for partition in &topology.partitions {
+        let next = partition.start_bytes.checked_add(partition.length_bytes)?;
+        if partition.length_bytes == 0
+            || partition.start_bytes < end
+            || next > topology.capacity_bytes
+            || partition.start_bytes % logical != 0
+            || partition.length_bytes % logical != 0
+        {
+            return None;
+        }
+        if end != 0 && partition.start_bytes > end {
+            gaps.push(UnallocatedExtent {
+                start_bytes: end,
+                length_bytes: partition.start_bytes - end,
+            });
+        }
+        end = next;
+    }
+    // shortcut: table metadata makes edge gaps ambiguous; expose them after usable-LBA verification.
+    Some(gaps)
 }
 
 fn base_id(candidate: &Candidate) -> String {
@@ -685,9 +1509,11 @@ mod tests {
         provider.sys_block = sys_block;
         provider.nvme_class = nvme_class;
         provider.mountinfo = root.join("mountinfo");
+        provider.swaps = root.join("swaps");
         provider.dev_root = dev_root;
         provider.by_label = by_label;
         fs::write(&provider.mountinfo, "").unwrap();
+        fs::write(&provider.swaps, "Filename Type Size Used Priority\n").unwrap();
         (root, provider)
     }
 
@@ -890,6 +1716,631 @@ mod tests {
             .is_some_and(|io| io.read_bytes_per_sec > 0));
         fs::write(provider.sys_block.join("sdb/stat"), "1 0 1 0 1 0 1 0 0 1 0").unwrap();
         assert!(provider.sample().drives.remove(0).io.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn verified_geometry_reports_only_interior_unallocated_extents() {
+        let topology = StorageTopology {
+            capacity_bytes: 100 * 512,
+            logical_block_size: Some(512),
+            table_type: Some("gpt".into()),
+            partitions: vec![
+                PartitionInfo {
+                    start_bytes: 10 * 512,
+                    length_bytes: 20 * 512,
+                    ..PartitionInfo::default()
+                },
+                PartitionInfo {
+                    start_bytes: 40 * 512,
+                    length_bytes: 20 * 512,
+                    ..PartitionInfo::default()
+                },
+            ],
+            ..StorageTopology::default()
+        };
+        let gaps = verified_gaps(&topology).unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].start_bytes, 30 * 512);
+        assert_eq!(gaps[0].length_bytes, 10 * 512);
+        assert!(verified_gaps(&StorageTopology {
+            table_type: None,
+            ..topology.clone()
+        })
+        .is_none());
+        assert_eq!(
+            verified_gaps(&StorageTopology {
+                table_type: Some("dos".into()),
+                ..topology
+            })
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn overlapping_unaligned_and_overflowing_partitions_are_not_verified() {
+        let base = StorageTopology {
+            capacity_bytes: 100 * 512,
+            logical_block_size: Some(4096),
+            table_type: Some("gpt".into()),
+            partitions: vec![PartitionInfo {
+                start_bytes: 8 * 512,
+                length_bytes: 16 * 512,
+                ..PartitionInfo::default()
+            }],
+            ..StorageTopology::default()
+        };
+        assert!(verified_gaps(&base).is_some());
+        let mut invalid = base.clone();
+        invalid.partitions.push(PartitionInfo {
+            start_bytes: 16 * 512,
+            length_bytes: 16 * 512,
+            ..PartitionInfo::default()
+        });
+        assert!(verified_gaps(&invalid).is_none());
+        invalid.partitions[1].start_bytes = 25 * 512;
+        assert!(verified_gaps(&invalid).is_none());
+        invalid.partitions[1].start_bytes = u64::MAX - 7;
+        assert!(verified_gaps(&invalid).is_none());
+    }
+
+    #[test]
+    fn sysfs_child_relationship_and_system_protection_are_conservative() {
+        let (root, mut provider) = fixture();
+        disk(&provider, "sda", 100);
+        let partition = provider.sys_block.join("sda/sda1");
+        fs::create_dir_all(partition.join("holders")).unwrap();
+        fs::write(partition.join("partition"), "1").unwrap();
+        fs::write(partition.join("start"), "8").unwrap();
+        fs::write(partition.join("size"), "80").unwrap();
+        fs::write(partition.join("dev"), "8:1").unwrap();
+        fs::write(&provider.mountinfo, "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+        let drive = provider.sample().drives.remove(0);
+        assert_eq!(drive.topologies.len(), 1);
+        assert_eq!(drive.topologies[0].status, "uncertain");
+        assert!(drive.topologies[0].unallocated_extents.is_empty());
+        assert_eq!(
+            drive.topologies[0].partitions[0].protection,
+            StorageProtectionState::Protected
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn swap_and_holder_dependencies_are_protected() {
+        let (root, mut provider) = fixture();
+        disk(&provider, "sda", 100);
+        for (number, name) in [(1, "sda1"), (2, "sda2")] {
+            let partition = provider.sys_block.join("sda").join(name);
+            fs::create_dir_all(partition.join("holders")).unwrap();
+            fs::write(partition.join("partition"), number.to_string()).unwrap();
+            fs::write(partition.join("start"), (number * 16).to_string()).unwrap();
+            fs::write(partition.join("size"), "8").unwrap();
+        }
+        fs::write(provider.sys_block.join("sda/sda2/holders/dm-0"), "").unwrap();
+        fs::write(
+            &provider.swaps,
+            "Filename Type Size Used Priority\n/dev/sda1 partition 100 0 -2\n",
+        )
+        .unwrap();
+        let drive = provider.sample().drives.remove(0);
+        assert_eq!(drive.topologies[0].partitions.len(), 2);
+        assert!(drive.topologies[0]
+            .partitions
+            .iter()
+            .all(|p| p.protection == StorageProtectionState::Protected));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_udisks_objects_never_verify_geometry() {
+        let (root, mut provider) = fixture();
+        disk(&provider, "sda", 100);
+        let mut topology = provider.sample().drives.remove(0).topologies.remove(0);
+        verify_udisks_topology(
+            &mut topology,
+            "drive-test",
+            &ManagedObjects::new(),
+            &provider.sys_block,
+        );
+        assert_eq!(topology.status, "uncertain");
+        assert!(topology.table_type.is_none());
+        assert!(topology.unallocated_extents.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn udisks_snapshot_must_match_device_number_and_partition_geometry() {
+        use zbus::names::OwnedInterfaceName;
+
+        fn text_value(value: &str) -> OwnedValue {
+            OwnedValue::try_from(zvariant::Value::from(value)).unwrap()
+        }
+        fn interface(name: &str) -> OwnedInterfaceName {
+            OwnedInterfaceName::try_from(name).unwrap()
+        }
+
+        let (root, mut provider) = fixture();
+        disk(&provider, "sda", 100);
+        fs::write(provider.sys_block.join("sda/dev"), "8:0").unwrap();
+        fs::write(
+            provider.sys_block.join("sda/queue/logical_block_size"),
+            "512",
+        )
+        .unwrap();
+        let part = provider.sys_block.join("sda/sda1");
+        fs::create_dir_all(&part).unwrap();
+        fs::write(part.join("partition"), "1").unwrap();
+        fs::write(part.join("start"), "8").unwrap();
+        fs::write(part.join("size"), "40").unwrap();
+        fs::write(part.join("dev"), "8:1").unwrap();
+        let original = provider.sample().drives.remove(0).topologies.remove(0);
+        let disk_path =
+            OwnedObjectPath::try_from("/org/freedesktop/UDisks2/block_devices/sda").unwrap();
+        let part_path =
+            OwnedObjectPath::try_from("/org/freedesktop/UDisks2/block_devices/sda1").unwrap();
+        let mut objects = ManagedObjects::new();
+        for table_type in ["gpt", "dos"] {
+            objects.insert(
+                disk_path.clone(),
+                HashMap::from([
+                    (
+                        interface("org.freedesktop.UDisks2.Block"),
+                        HashMap::from([
+                            ("Size".into(), OwnedValue::from(100_u64 * 512)),
+                            ("DeviceNumber".into(), OwnedValue::from(libc::makedev(8, 0))),
+                        ]),
+                    ),
+                    (
+                        interface("org.freedesktop.UDisks2.PartitionTable"),
+                        HashMap::from([("Type".into(), text_value(table_type))]),
+                    ),
+                ]),
+            );
+            objects.insert(
+                part_path.clone(),
+                HashMap::from([
+                    (
+                        interface("org.freedesktop.UDisks2.Block"),
+                        HashMap::from([(
+                            "DeviceNumber".into(),
+                            OwnedValue::from(libc::makedev(8, 1)),
+                        )]),
+                    ),
+                    (
+                        interface("org.freedesktop.UDisks2.Partition"),
+                        HashMap::from([
+                            (
+                                "Table".into(),
+                                OwnedValue::try_from(zvariant::Value::from(disk_path.clone()))
+                                    .unwrap(),
+                            ),
+                            ("Number".into(), OwnedValue::from(1_u32)),
+                            ("Offset".into(), OwnedValue::from(8_u64 * 512)),
+                            ("Size".into(), OwnedValue::from(40_u64 * 512)),
+                            ("Type".into(), text_value("0x83")),
+                        ]),
+                    ),
+                ]),
+            );
+            let mut verified = original.clone();
+            verify_udisks_topology(&mut verified, "drive-test", &objects, &provider.sys_block);
+            assert_eq!(verified.status, "verified");
+            assert_eq!(verified.table_type.as_deref(), Some(table_type));
+            assert_eq!(
+                verified.partitions[0].partition_type.as_deref(),
+                Some("0x83")
+            );
+            let partition_interface = objects
+                .get_mut(&part_path)
+                .unwrap()
+                .get_mut(&interface("org.freedesktop.UDisks2.Partition"))
+                .unwrap();
+            partition_interface.insert("Offset".into(), OwnedValue::from(9_u64 * 512));
+            let mut mismatch = original.clone();
+            verify_udisks_topology(&mut mismatch, "drive-test", &objects, &provider.sys_block);
+            assert_eq!(mismatch.status, "uncertain");
+            assert!(mismatch.table_type.is_none());
+            assert!(mismatch.partitions[0].partition_type.is_none());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mounted_whole_disk_root_is_protected() {
+        let (root, mut provider) = fixture();
+        disk(&provider, "sda", 100);
+        fs::write(provider.sys_block.join("sda/dev"), "8:0").unwrap();
+        fs::write(&provider.mountinfo, "1 0 8:0 / / rw - ext4 /dev/sda rw\n").unwrap();
+        let topology = provider.sample().drives.remove(0).topologies.remove(0);
+        assert_eq!(topology.protection, StorageProtectionState::Protected);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod storage_preview_tests {
+    use super::*;
+
+    #[test]
+    fn swap_alias_uses_device_identity_and_unknown_backing_fails_closed() {
+        let swap =
+            "Filename Type Size Used Priority\n/dev/disk/by-uuid/alias partition 1024 0 -2\n";
+        let devices = active_swap_devices(swap, |path| {
+            (path == Path::new("/dev/disk/by-uuid/alias")).then_some(libc::makedev(8, 1))
+        })
+        .unwrap();
+        assert!(devices.contains(&libc::makedev(8, 1)));
+        assert!(active_swap_devices(swap, |_| None).is_none());
+    }
+
+    fn request() -> StorageOperationRequest {
+        StorageOperationRequest {
+            intent: StorageOperationIntent::DeletePartition,
+            drive_id: "drive-1".into(),
+            namespace: "sda".into(),
+            partition_id: Some("part-1".into()),
+            expected_capacity_bytes: 100_000,
+            expected_start_bytes: Some(4096),
+            expected_length_bytes: Some(8192),
+        }
+    }
+
+    fn snapshot() -> StorageState {
+        StorageState {
+            status: "available".into(),
+            drives: vec![StorageDevice {
+                id: "drive-1".into(),
+                topologies: vec![StorageTopology {
+                    namespace: "sda".into(),
+                    capacity_bytes: 100_000,
+                    status: "verified".into(),
+                    read_only: Some(false),
+                    removable: Some(false),
+                    protection: StorageProtectionState::PotentiallyManageable,
+                    partitions: vec![PartitionInfo {
+                        id: "part-1".into(),
+                        start_bytes: 4096,
+                        length_bytes: 8192,
+                        protection: StorageProtectionState::PotentiallyManageable,
+                        ..PartitionInfo::default()
+                    }],
+                    ..StorageTopology::default()
+                }],
+                ..StorageDevice::default()
+            }],
+            ..StorageState::default()
+        }
+    }
+
+    #[test]
+    fn preview_rejects_changed_identity_geometry_and_protection() {
+        let state = snapshot();
+        assert_eq!(
+            assess_storage_operation(&request(), &state).capability,
+            StorageOperationCapability::PreviewOnly
+        );
+        let mut changed = request();
+        changed.expected_start_bytes = Some(8192);
+        assert_eq!(
+            assess_storage_operation(&changed, &state).capability,
+            StorageOperationCapability::Blocked
+        );
+        changed = request();
+        changed.drive_id = "other".into();
+        assert_eq!(
+            assess_storage_operation(&changed, &state).capability,
+            StorageOperationCapability::Blocked
+        );
+        let mut protected = state.clone();
+        protected.drives[0].topologies[0].partitions[0].protection =
+            StorageProtectionState::Protected;
+        assert_eq!(
+            assess_storage_operation(&request(), &protected).capability,
+            StorageOperationCapability::Blocked
+        );
+        protected.drives[0].topologies[0].status = "uncertain".into();
+        assert_eq!(
+            assess_storage_operation(&request(), &protected).capability,
+            StorageOperationCapability::Blocked
+        );
+    }
+
+    #[test]
+    fn preview_checks_mount_intention_against_mount_state() {
+        let mut state = snapshot();
+        let mut mount = request();
+        mount.intent = StorageOperationIntent::Mount;
+        assert_eq!(
+            assess_storage_operation(&mount, &state).capability,
+            StorageOperationCapability::Blocked
+        );
+        state.drives[0].topologies[0].partitions[0].filesystem = Some("ext4".into());
+        assert_eq!(
+            assess_storage_operation(&mount, &state).capability,
+            StorageOperationCapability::PreviewOnly
+        );
+        state.drives[0].topologies[0].partitions[0]
+            .mount_points
+            .push("/media/test".into());
+        assert_eq!(
+            assess_storage_operation(&mount, &state).capability,
+            StorageOperationCapability::Blocked
+        );
+        mount.intent = StorageOperationIntent::Unmount;
+        assert_eq!(
+            assess_storage_operation(&mount, &state).capability,
+            StorageOperationCapability::PreviewOnly
+        );
+    }
+
+    #[test]
+    fn execution_resolution_rejects_other_intents_and_stale_identity() {
+        let request = request();
+        let state = snapshot();
+        let objects = ManagedObjects::new();
+        let swaps = HashSet::new();
+        let result = resolve_storage_execution_target_from_evidence(
+            &request,
+            &state,
+            &objects,
+            "",
+            &swaps,
+            Path::new("/nonexistent"),
+            true,
+        );
+        assert_eq!(
+            result.unwrap_err(),
+            "Only mount and unmount can be resolved"
+        );
+        let mut mount = request;
+        mount.intent = StorageOperationIntent::Mount;
+        mount.drive_id = "stale".into();
+        let result = resolve_storage_execution_target_from_evidence(
+            &mount,
+            &state,
+            &objects,
+            "",
+            &swaps,
+            Path::new("/nonexistent"),
+            true,
+        );
+        assert_eq!(result.unwrap_err(), "Drive identity changed");
+    }
+
+    #[test]
+    fn execution_resolution_checks_fresh_target_and_protection_evidence() {
+        use zbus::names::OwnedInterfaceName;
+        use zvariant::{Array, Signature, Value};
+
+        fn iface(name: &str) -> OwnedInterfaceName {
+            OwnedInterfaceName::try_from(name).unwrap()
+        }
+        fn string(value: &str) -> OwnedValue {
+            OwnedValue::try_from(Value::from(value)).unwrap()
+        }
+        fn empty_array(element: &str) -> OwnedValue {
+            let signature = Signature::try_from(element).unwrap();
+            OwnedValue::try_from(Value::Array(Array::new(&signature))).unwrap()
+        }
+        fn resolve(
+            request: &StorageOperationRequest,
+            state: &StorageState,
+            objects: &ManagedObjects,
+            mountinfo: &str,
+            swaps: &HashSet<u64>,
+            root: &Path,
+            pre_state: bool,
+        ) -> Result<ResolvedStorageTarget, String> {
+            resolve_storage_execution_target_from_evidence(
+                request, state, objects, mountinfo, swaps, root, pre_state,
+            )
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "rog-storage-execution-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sys_block = root.join("block");
+        let disk = sys_block.join("sda");
+        let part = disk.join("sda1");
+        fs::create_dir_all(part.join("holders")).unwrap();
+        fs::create_dir_all(disk.join("holders")).unwrap();
+        fs::write(disk.join("dev"), "8:0").unwrap();
+        fs::write(part.join("dev"), "8:1").unwrap();
+        let disk_object =
+            OwnedObjectPath::try_from("/org/freedesktop/UDisks2/block_devices/sda").unwrap();
+        let part_object =
+            OwnedObjectPath::try_from("/org/freedesktop/UDisks2/block_devices/sda1").unwrap();
+        let block = iface("org.freedesktop.UDisks2.Block");
+        let partition_iface = iface("org.freedesktop.UDisks2.Partition");
+        let filesystem_iface = iface("org.freedesktop.UDisks2.Filesystem");
+        let mut objects = ManagedObjects::new();
+        objects.insert(
+            part_object.clone(),
+            HashMap::from([
+                (
+                    block.clone(),
+                    HashMap::from([
+                        ("DeviceNumber".into(), OwnedValue::from(libc::makedev(8, 1))),
+                        ("IdType".into(), string("ext4")),
+                        ("HintSystem".into(), OwnedValue::from(false)),
+                        ("Configuration".into(), empty_array("(sa{sv})")),
+                    ]),
+                ),
+                (
+                    partition_iface.clone(),
+                    HashMap::from([
+                        (
+                            "Table".into(),
+                            OwnedValue::try_from(Value::from(disk_object.clone())).unwrap(),
+                        ),
+                        ("Number".into(), OwnedValue::from(1_u32)),
+                        ("Offset".into(), OwnedValue::from(4096_u64)),
+                        ("Size".into(), OwnedValue::from(8192_u64)),
+                    ]),
+                ),
+                (
+                    filesystem_iface.clone(),
+                    HashMap::from([("MountPoints".into(), empty_array("ay"))]),
+                ),
+            ]),
+        );
+        let mut state = snapshot();
+        state.drives[0].topologies[0].partitions[0].number = 1;
+        state.drives[0].topologies[0].partitions[0].name = "sda1".into();
+        state.drives[0].topologies[0].partitions[0].filesystem = Some("ext4".into());
+        let mut request = request();
+        request.intent = StorageOperationIntent::Mount;
+        let swaps = HashSet::new();
+        let mut classified = state.clone();
+        classified.drives[0].topologies[0].protection = StorageProtectionState::Uncertain;
+        classified.drives[0].topologies[0].partitions[0].protection =
+            StorageProtectionState::Uncertain;
+        classify_storage_protection(&mut classified, "", &swaps, &sys_block);
+        assert_eq!(
+            classified.drives[0].topologies[0].protection,
+            StorageProtectionState::PotentiallyManageable
+        );
+        assert_eq!(
+            classified.drives[0].topologies[0].partitions[0].protection,
+            StorageProtectionState::PotentiallyManageable
+        );
+        let target = resolve(&request, &state, &objects, "", &swaps, &sys_block, true).unwrap();
+        assert_eq!(target.object_path, part_object);
+        assert_eq!(target.device_number, libc::makedev(8, 1));
+        assert_eq!(target.filesystem, "ext4");
+
+        let mut uncertain = state.clone();
+        uncertain.drives[0].topologies[0].protection = StorageProtectionState::Uncertain;
+        assert!(resolve(&request, &uncertain, &objects, "", &swaps, &sys_block, true).is_err());
+        let mut uncertain = state.clone();
+        uncertain.drives[0].topologies[0].partitions[0].protection =
+            StorageProtectionState::Uncertain;
+        assert!(resolve(&request, &uncertain, &objects, "", &swaps, &sys_block, true).is_err());
+        let mut removed = state.clone();
+        removed.drives.clear();
+        assert!(resolve(&request, &removed, &objects, "", &swaps, &sys_block, true).is_err());
+        let mut replaced = state.clone();
+        replaced.drives[0].id = "replacement".into();
+        assert!(resolve(&request, &replaced, &objects, "", &swaps, &sys_block, true).is_err());
+        let mut changed_disk = state.clone();
+        changed_disk.drives[0].topologies[0].capacity_bytes += 512;
+        assert!(resolve(
+            &request,
+            &changed_disk,
+            &objects,
+            "",
+            &swaps,
+            &sys_block,
+            true
+        )
+        .is_err());
+
+        let mut changed = request.clone();
+        changed.expected_length_bytes = Some(8704);
+        assert!(resolve(&changed, &state, &objects, "", &swaps, &sys_block, true).is_err());
+        let mut protected = state.clone();
+        protected.drives[0].topologies[0].partitions[0].protection =
+            StorageProtectionState::Protected;
+        assert!(resolve(&request, &protected, &objects, "", &swaps, &sys_block, true).is_err());
+        assert!(resolve(
+            &request,
+            &state,
+            &objects,
+            "",
+            &HashSet::from([libc::makedev(8, 1)]),
+            &sys_block,
+            true
+        )
+        .is_err());
+        fs::write(part.join("holders/dm-0"), "").unwrap();
+        assert!(resolve(&request, &state, &objects, "", &swaps, &sys_block, true).is_err());
+        fs::remove_file(part.join("holders/dm-0")).unwrap();
+        let mut unsupported = state.clone();
+        unsupported.drives[0].topologies[0].partitions[0].filesystem = Some("crypto_LUKS".into());
+        assert!(resolve(
+            &request,
+            &unsupported,
+            &objects,
+            "",
+            &swaps,
+            &sys_block,
+            true
+        )
+        .is_err());
+        let original = objects.clone();
+        objects
+            .get_mut(&part_object)
+            .unwrap()
+            .remove(&filesystem_iface);
+        assert!(resolve(&request, &state, &objects, "", &swaps, &sys_block, true).is_err());
+        objects = original.clone();
+        objects
+            .get_mut(&part_object)
+            .unwrap()
+            .get_mut(&block)
+            .unwrap()
+            .remove("Configuration");
+        assert!(resolve(&request, &state, &objects, "", &swaps, &sys_block, true).is_err());
+        objects = original.clone();
+        objects
+            .get_mut(&part_object)
+            .unwrap()
+            .get_mut(&block)
+            .unwrap()
+            .remove("HintSystem");
+        assert!(resolve(&request, &state, &objects, "", &swaps, &sys_block, true).is_err());
+
+        let mounted = "20 1 8:1 / /media/test rw - ext4 /dev/sda1 rw\n";
+        let mut post = state.clone();
+        post.drives[0].topologies[0].partitions[0].mount_points = vec!["/media/test".into()];
+        let mut mounted_objects = original;
+        let paths = Value::from(vec![b"/media/test\0".to_vec()]);
+        mounted_objects
+            .get_mut(&part_object)
+            .unwrap()
+            .get_mut(&filesystem_iface)
+            .unwrap()
+            .insert("MountPoints".into(), OwnedValue::try_from(paths).unwrap());
+        assert!(resolve(
+            &request,
+            &post,
+            &mounted_objects,
+            mounted,
+            &swaps,
+            &sys_block,
+            true
+        )
+        .is_err());
+        let readback = resolve(
+            &request,
+            &post,
+            &mounted_objects,
+            mounted,
+            &swaps,
+            &sys_block,
+            false,
+        )
+        .unwrap();
+        assert_eq!(readback.mount_points, vec!["/media/test"]);
+        request.intent = StorageOperationIntent::Unmount;
+        assert!(resolve(
+            &request,
+            &post,
+            &mounted_objects,
+            mounted,
+            &swaps,
+            &sys_block,
+            true
+        )
+        .is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 }

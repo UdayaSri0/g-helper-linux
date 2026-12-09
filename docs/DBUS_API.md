@@ -8,6 +8,50 @@ methods retain API epoch 1. Volume rows keep physical partition `size_bytes`
 separate from optional filesystem `filesystem_size_bytes`, `used_bytes`, and
 `available_bytes`. See [Storage Management](STORAGE_MANAGEMENT.md).
 
+Stage 2 adds an optional `topologies` array to each drive in both read-only
+responses. Each row describes one verified block namespace with `namespace`,
+`capacity_bytes`, `table_type`, `status`, `logical_block_size`,
+`physical_block_size`, `read_only`, `removable`, `protection`, `partitions`, and
+`unallocated_extents`. Partition rows carry opaque `id`, `name`, `number`,
+`start_bytes`, `length_bytes`, optional `partition_type`, `filesystem`, `label`,
+`mount_points`, `protection`, and `protection_reason`. Extent rows contain
+`start_bytes` and `length_bytes`. Missing optional fields and an `uncertain`
+status must not be interpreted as safe geometry. The array is additive; older
+clients can continue reading `volumes` and telemetry.
+
+Stage 3 adds `PlanStorageOperation(request_json: s) -> plan_json: s` on the
+session daemon. The JSON request is `StorageOperationRequest` with `intent`,
+`drive_id`, `namespace`, optional `partition_id`, `expected_capacity_bytes`,
+and optional `expected_start_bytes` and `expected_length_bytes`. The intent is
+one of `create_partition`, `delete_partition`, `format_filesystem`,
+`resize_partition`, `repair_filesystem`, `mount`, or `unmount`. The JSON response
+is `StorageOperationPlan` with `intent`, `drive_id`, `namespace`, optional
+`partition_id`, `capability` (`blocked` or `preview_only`), `blockers`,
+`authorization` (`not_applicable` or `required_for_execution`), and `summary`.
+The daemon rejects malformed requests and requests longer than 4096 bytes.
+Planning refreshes target evidence and never authorizes or executes an action.
+`preview_only` is not permission to mutate storage. See
+[Storage Management](STORAGE_MANAGEMENT.md) for the safety boundary.
+
+Stage 4A adds `ExecuteStorageOperation(request_json: s) -> result_json: s`,
+but the daemon currently returns a structured disabled result for valid
+mount/unmount requests; it does not invoke PolicyKit or UDisks2. The GTK
+execution controls are insensitive. Read-only previews remain available.
+The request is a separate `StorageExecutionRequest` object containing `target`
+with the Stage 3 identity and expected geometry fields. Only `mount` and
+`unmount` are accepted. A client cannot submit a device path, UDisks2 object
+path, PolicyKit actor, or preview plan. The dormant execution design obtains
+the caller from the session D-Bus message, requires a process descriptor from
+the bus credentials, independently validates the target, requests the
+operation-specific PolicyKit action for that actor, then validates again
+before UDisks2 use. Missing process credentials fail closed.
+The response is `StorageExecutionResult`: `outcome` (`succeeded`, `failed`,
+`denied`, `cancelled`, or `uncertain`), `message`, and `mount_points`.
+`succeeded` would require fresh mount-state readback. Malformed, oversized,
+and unsupported requests fail before any backend call. The execution gate
+stays disabled because final validation cannot atomically bind the UDisks2
+target. See [Storage Management](STORAGE_MANAGEMENT.md) for restrictions.
+
 This document describes the current session-DBus API exported by `rog-helperd`.
 
 The implementation lives in `crates/rog-daemon/src/main.rs`. The UI client proxy lives in `crates/rog-ui/src/main.rs`.

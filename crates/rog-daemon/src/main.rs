@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,10 +45,11 @@ use tokio::time::interval;
 use tracing::{info, warn};
 use zbus::fdo;
 use zbus::zvariant::{OwnedValue, Value};
-use zbus::{connection, interface};
+use zbus::{connection, interface, message::Header, Connection};
 
 mod privileged_client;
 mod storage_dbus;
+mod storage_execution;
 
 fn choose_storage_health(
     cached: Option<rog_core::StorageHealth>,
@@ -101,6 +102,8 @@ struct SharedState {
     automation_retry: Mutex<AutomationRetryRuntime>,
     automation_write_gate: Mutex<()>,
     hardware_control_lock: tokio::sync::Mutex<()>,
+    storage_operation_lock: tokio::sync::Mutex<()>,
+    storage_operation_uncertain: AtomicBool,
     automation_generation: AtomicU64,
 }
 
@@ -858,6 +861,7 @@ fn apply_upower_status(telemetry: &mut TelemetrySnapshot, status: Option<UPowerS
     telemetry.battery_health_percent = status
         .battery_health_percent
         .or(telemetry.battery_health_percent);
+    telemetry.battery_capacity = status.battery_capacity.or(telemetry.battery_capacity);
     telemetry.battery_cycle_count = status.battery_cycle_count.or(telemetry.battery_cycle_count);
     telemetry.battery_charge_power_w = status
         .battery_charge_power_w
@@ -2508,6 +2512,86 @@ impl RogHelperDaemon {
         )
     }
 
+    /// Returns a fresh, read-only assessment; no storage action is authorized here.
+    async fn plan_storage_operation(&self, request_json: &str) -> fdo::Result<String> {
+        if request_json.len() > 4096 {
+            return Err(fdo::Error::InvalidArgs(
+                "storage request is too large".into(),
+            ));
+        }
+        let request: rog_core::StorageOperationRequest = serde_json::from_str(request_json)
+            .map_err(|error| {
+                fdo::Error::InvalidArgs(format!("invalid storage request: {error}"))
+            })?;
+        let plan = rog_providers::storage::preview_storage_operation(&request).await;
+        serde_json::to_string(&plan)
+            .map_err(|error| fdo::Error::Failed(format!("cannot encode storage plan: {error}")))
+    }
+
+    /// Executes only a freshly validated mount or unmount, independent of any preview.
+    async fn execute_storage_operation(
+        &self,
+        request_json: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] session_connection: &Connection,
+    ) -> fdo::Result<String> {
+        if request_json.len() > 4096 {
+            return Err(fdo::Error::InvalidArgs(
+                "storage request is too large".into(),
+            ));
+        }
+        let request: rog_core::StorageExecutionRequest = serde_json::from_str(request_json)
+            .map_err(|error| {
+                fdo::Error::InvalidArgs(format!("invalid storage request: {error}"))
+            })?;
+        if !matches!(
+            request.target.intent,
+            rog_core::StorageOperationIntent::Mount | rog_core::StorageOperationIntent::Unmount
+        ) {
+            return Err(fdo::Error::InvalidArgs(
+                "only mount and unmount can execute".into(),
+            ));
+        }
+        if !rog_core::STORAGE_EXECUTION_ENABLED {
+            return serde_json::to_string(&rog_core::StorageExecutionResult {
+                outcome: rog_core::StorageExecutionOutcome::Failed,
+                message: "Mount and unmount execution is disabled until target identity can be guaranteed at backend use".into(),
+                mount_points: Vec::new(),
+            })
+            .map_err(|error| fdo::Error::Failed(format!("cannot encode storage result: {error}")));
+        }
+        let result = if let Ok(_guard) = self.state.storage_operation_lock.try_lock() {
+            if self
+                .state
+                .storage_operation_uncertain
+                .swap(true, Ordering::SeqCst)
+            {
+                rog_core::StorageExecutionResult {
+                    outcome: rog_core::StorageExecutionOutcome::Uncertain,
+                    message: "A prior storage operation is unresolved; verify final device state and ensure the backend has stopped before restarting the daemon".into(),
+                    mount_points: Vec::new(),
+                }
+            } else {
+                let result =
+                    storage_execution::execute(&request.target, &header, session_connection).await;
+                if result.outcome != rog_core::StorageExecutionOutcome::Uncertain {
+                    self.state
+                        .storage_operation_uncertain
+                        .store(false, Ordering::SeqCst);
+                }
+                result
+            }
+        } else {
+            rog_core::StorageExecutionResult {
+                outcome: rog_core::StorageExecutionOutcome::Failed,
+                message: "Another storage operation is in progress".into(),
+                mount_points: Vec::new(),
+            }
+        };
+        serde_json::to_string(&result)
+            .map_err(|error| fdo::Error::Failed(format!("cannot encode storage result: {error}")))
+    }
+
     fn get_configuration(&self) -> String {
         config_to_toml(&self.read_config()).unwrap_or_else(|error| {
             warn!("failed to serialize in-memory configuration: {error}");
@@ -3274,6 +3358,7 @@ impl RogHelperDaemon {
                 || speed.is_some()
                 || direction.is_some();
             if has_effect_fields {
+                require_native_aura_rgb_write_policy()?;
                 let previous = self
                     .state
                     .native_lighting
@@ -3610,6 +3695,33 @@ impl RogHelperDaemon {
             .await
             .map_err(map_rog_error_to_fdo)
     }
+}
+
+fn same_raw_topology(
+    previous: &[rog_core::StorageTopology],
+    current: &[rog_core::StorageTopology],
+) -> bool {
+    previous.len() == current.len()
+        && previous.iter().zip(current).all(|(old, new)| {
+            old.namespace == new.namespace
+                && old.capacity_bytes == new.capacity_bytes
+                && old.logical_block_size == new.logical_block_size
+                && old.physical_block_size == new.physical_block_size
+                && old.read_only == new.read_only
+                && old.removable == new.removable
+                && old.protection == new.protection
+                && old.partitions.len() == new.partitions.len()
+                && old.partitions.iter().zip(&new.partitions).all(|(a, b)| {
+                    a.id == b.id
+                        && a.number == b.number
+                        && a.start_bytes == b.start_bytes
+                        && a.length_bytes == b.length_bytes
+                        && a.mount_points == b.mount_points
+                        && a.protection == b.protection
+                        && a.filesystem == b.filesystem
+                        && a.label == b.label
+                })
+        })
 }
 
 #[tokio::main]
@@ -4118,6 +4230,8 @@ async fn main() -> anyhow::Result<()> {
         automation_retry: Mutex::new(AutomationRetryRuntime::default()),
         automation_write_gate: Mutex::new(()),
         hardware_control_lock: tokio::sync::Mutex::new(()),
+        storage_operation_lock: tokio::sync::Mutex::new(()),
+        storage_operation_uncertain: AtomicBool::new(storage_execution::pending_marker_unresolved()),
         automation_generation: AtomicU64::new(0),
     });
 
@@ -4149,6 +4263,9 @@ async fn main() -> anyhow::Result<()> {
     let storage_state = shared.clone();
     tokio::spawn(async move {
         let mut provider = rog_providers::storage::StorageProvider::new();
+        let mut last_topology = HashMap::<String, Vec<rog_core::StorageTopology>>::new();
+        let mut last_raw_topology = HashMap::<String, Vec<rog_core::StorageTopology>>::new();
+        let mut last_topology_check = None::<Instant>;
         let mut ticker = interval(Duration::from_secs(1));
         loop {
             ticker.tick().await;
@@ -4165,6 +4282,46 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
             provider = next_provider;
+            let live_ids = sample
+                .drives
+                .iter()
+                .map(|drive| drive.id.as_str())
+                .collect::<std::collections::HashSet<_>>();
+            let mut changed_geometry = last_topology.len() != live_ids.len();
+            last_topology.retain(|id, _| live_ids.contains(id.as_str()));
+            last_raw_topology.retain(|id, _| live_ids.contains(id.as_str()));
+            let raw_topology = sample
+                .drives
+                .iter()
+                .map(|drive| (drive.id.clone(), drive.topologies.clone()))
+                .collect::<HashMap<_, _>>();
+            for drive in &mut sample.drives {
+                if let (Some(previous), Some(previous_raw)) = (
+                    last_topology.get(&drive.id),
+                    last_raw_topology.get(&drive.id),
+                ) {
+                    let same_geometry = same_raw_topology(previous_raw, &drive.topologies);
+                    if same_geometry {
+                        drive.topologies.clone_from(previous);
+                    } else {
+                        changed_geometry = true;
+                    }
+                } else {
+                    changed_geometry = true;
+                }
+            }
+            if changed_geometry
+                || last_topology_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
+            {
+                rog_providers::storage::enrich_topology_from_udisks(&mut sample).await;
+                last_topology = sample
+                    .drives
+                    .iter()
+                    .map(|drive| (drive.id.clone(), drive.topologies.clone()))
+                    .collect();
+                last_raw_topology = raw_topology;
+                last_topology_check = Some(Instant::now());
+            }
             let mut current = storage_state
                 .storage
                 .write()
@@ -4425,6 +4582,8 @@ async fn main() -> anyhow::Result<()> {
                     Ok(st) => {
                         telemetry.battery_health_percent =
                             telemetry.battery_health_percent.or(st.battery_health_percent);
+                        telemetry.battery_capacity =
+                            telemetry.battery_capacity.or(st.battery_capacity);
                         telemetry.battery_cycle_count =
                             telemetry.battery_cycle_count.or(st.battery_cycle_count);
                         telemetry.battery_charge_power_w =
@@ -4923,8 +5082,9 @@ fn apply_lighting_write_access(
     authorization: &str,
 ) {
     let helper_ready = lighting_helper_ready(status);
-    let native_rgb_privileged =
-        state.backend_kind == LightingBackendKind::NativeAuraHid && helper_ready;
+    let native_rgb_privileged = state.backend_kind == LightingBackendKind::NativeAuraHid
+        && rog_core::NATIVE_AURA_RGB_WRITES_ENABLED
+        && helper_ready;
     let direct_brightness =
         aura_brightness_writable || keyboard.is_some_and(KbdBacklightSysfs::can_set_brightness);
     let privileged_brightness = !aura_brightness_writable
@@ -4946,6 +5106,20 @@ fn apply_lighting_write_access(
     };
     state.writable |= privileged;
     state.capabilities.writable = state.writable;
+}
+
+fn mark_native_aura_unavailable(state: &mut LightingState, reason: &str) {
+    state.status = reason.to_string();
+}
+
+fn require_native_aura_rgb_write_policy() -> fdo::Result<()> {
+    if rog_core::NATIVE_AURA_RGB_WRITES_ENABLED {
+        Ok(())
+    } else {
+        Err(fdo::Error::NotSupported(
+            rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON.to_string(),
+        ))
+    }
 }
 
 fn lighting_access_with_privilege(
@@ -5438,8 +5612,15 @@ fn control_privilege_matrix(
         implementation_decision: "Prefer verified asusd API, then user-writable LED sysfs, then approved ASUS LED helper fallback.",
     }));
     let native_aura = caps.lighting_backend == "native-aura-hid";
-    let aura_ready =
+    let aura_write_ready =
         lighting.is_some_and(|value| value.native_write_readiness == "ready_for_supervised_write");
+    let aura_helper_ready = lighting.is_some_and(|value| {
+        value.helper_compatible
+            && value.helper_lighting_category_available
+            && value.polkit_available
+            && value.aura_alias_present
+            && value.aura_alias_matches_selected_device
+    });
     let aura_mapping_verified = lighting.is_some_and(|value| {
         value
             .native_aura_hid_devices
@@ -5456,8 +5637,10 @@ fn control_privilege_matrix(
         } else {
             "none"
         },
-        access: if native_aura {
+        access: if native_aura && aura_write_ready {
             "authorization_required"
+        } else if native_aura {
+            "unavailable"
         } else if caps.has_aura {
             "external-service"
         } else {
@@ -5473,16 +5656,18 @@ fn control_privilege_matrix(
             caps.has_aura
         },
         telemetry_available: false,
-        privileged_helper_ready: native_aura && aura_ready,
-        authorization_state: if native_aura && aura_ready {
+        privileged_helper_ready: native_aura && aura_helper_ready,
+        authorization_state: if native_aura && aura_write_ready {
             "required"
+        } else if native_aura {
+            "unavailable"
         } else if caps.has_aura && !native_aura {
             "external_service"
         } else {
             "unavailable"
         },
         can_apply: if native_aura {
-            aura_ready
+            aura_write_ready
         } else {
             caps.has_aura
         },
@@ -6600,6 +6785,22 @@ fn telemetry_to_dbus(t: &TelemetrySnapshot) -> HashMap<String, OwnedValue> {
             OwnedValue::from(v as f64),
         );
     }
+    if let Some(capacity) = t.battery_capacity.and_then(|capacity| {
+        rog_core::BatteryCapacity::new(capacity.design, capacity.full_charge, capacity.unit)
+    }) {
+        m.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN.to_string(),
+            OwnedValue::from(capacity.design as f64),
+        );
+        m.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL.to_string(),
+            OwnedValue::from(capacity.full_charge as f64),
+        );
+        m.insert(
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT.to_string(),
+            ov(capacity.unit.label()),
+        );
+    }
     if let Some(v) = t.battery_cycle_count {
         m.insert("battery_cycle_count".to_string(), OwnedValue::from(v));
     }
@@ -7641,24 +7842,35 @@ impl RogHelperDaemon {
                 .count();
             let (alias_present, alias_matches) = native_aura_alias_state(&self.native_aura_hid);
             if supported_count != 1 || !alias_present || !alias_matches {
-                state.writable = false;
-                state.capabilities.writable = false;
-                state.direct_writable = false;
-                state.privileged_writable = false;
-                state.authorization_required = false;
-                state.authorization = "unavailable".to_string();
-                state.status = native_aura_readiness_reason(
-                    supported_count,
-                    false,
-                    status.privileged_helper_compatible,
-                    status
-                        .privileged_categories_available
-                        .contains(&rog_core::PrivilegedCategory::Lighting),
-                    status.polkit_available,
-                    alias_present,
-                    alias_matches,
-                )
-                .to_string();
+                mark_native_aura_unavailable(
+                    state,
+                    native_aura_readiness_reason(
+                        supported_count,
+                        false,
+                        status.privileged_helper_compatible,
+                        status
+                            .privileged_categories_available
+                            .contains(&rog_core::PrivilegedCategory::Lighting),
+                        status.polkit_available,
+                        alias_present,
+                        alias_matches,
+                    ),
+                );
+                return;
+            }
+            let readiness = native_aura_readiness_reason(
+                supported_count,
+                false,
+                status.privileged_helper_compatible,
+                status
+                    .privileged_categories_available
+                    .contains(&rog_core::PrivilegedCategory::Lighting),
+                status.polkit_available,
+                alias_present,
+                alias_matches,
+            );
+            if readiness == rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON {
+                state.status = rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON.to_string();
                 return;
             }
         }
@@ -7938,7 +8150,7 @@ impl RogHelperDaemon {
             supports_brightness: false,
             supports_modes: true,
             supported_modes: caps.supported_modes.clone(),
-            supports_rgb: true,
+            supports_rgb: caps.supports_rgb,
             rgb: request.and_then(|request| request.primary_rgb),
             secondary_rgb: request.and_then(|request| request.secondary_rgb),
             supports_speed: true,
@@ -7954,18 +8166,13 @@ impl RogHelperDaemon {
             writable: false,
             direct_writable: false,
             privileged_writable: false,
-            authorization_required: true,
-            authorization: "not_checked".to_string(),
+            authorization_required: false,
+            authorization: "unavailable".to_string(),
             fallback_reason: Some(
-                "Verified native ASUS Aura HID provides RGB/effects; sysfs remains the brightness fallback. Hardware effect state has no reliable readback."
+                "Native Aura RGB writes are disabled pending supervised physical validation; sysfs keyboard brightness remains independent."
                     .to_string(),
             ),
-            status: if runtime.outcome.is_some() {
-                "write_accepted_no_readback"
-            } else {
-                "authorization_required"
-            }
-            .to_string(),
+            status: rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON.to_string(),
             last_error: None,
             last_apply_outcome: runtime.outcome,
         }
@@ -8099,7 +8306,7 @@ fn apply_native_hid_diagnostics_selection(
         diagnostics.supports_argb = false;
         diagnostics.supports_zones = false;
         diagnostics.supports_per_key = false;
-        diagnostics.supports_rgb = true;
+        diagnostics.supports_rgb = caps.supports_rgb;
         diagnostics.rgb_backend_detected = true;
         diagnostics.rgb_backend_name = Some("native-aura-hid".to_string());
         diagnostics.supports_modes = true;
@@ -8117,7 +8324,7 @@ fn apply_native_hid_diagnostics_selection(
         diagnostics.supported_zones.clear();
         diagnostics.active_backend = "native-aura-hid".to_string();
         diagnostics.fallback_reason = Some(
-            "Verified native Aura HID was selected for RGB/effects; sysfs remains the keyboard brightness fallback."
+            "Native Aura was detected and recognized; RGB writes are disabled pending supervised physical validation. Sysfs remains the keyboard brightness fallback."
                 .to_string(),
         );
         diagnostics.unavailable_reason = None;
@@ -8368,6 +8575,39 @@ fn lighting_state_to_dbus(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topology_cache_rejects_changed_mounts_geometry_and_disconnected_namespace() {
+        let original = rog_core::StorageTopology {
+            namespace: "nvme0n1".into(),
+            capacity_bytes: 8192,
+            partitions: vec![rog_core::PartitionInfo {
+                id: "partition".into(),
+                number: 1,
+                start_bytes: 4096,
+                length_bytes: 4096,
+                ..rog_core::PartitionInfo::default()
+            }],
+            ..rog_core::StorageTopology::default()
+        };
+        assert!(same_raw_topology(
+            std::slice::from_ref(&original),
+            std::slice::from_ref(&original)
+        ));
+        let mut changed = original.clone();
+        changed.partitions[0].mount_points.push("/boot".into());
+        assert!(!same_raw_topology(
+            std::slice::from_ref(&original),
+            &[changed]
+        ));
+        let mut changed = original.clone();
+        changed.partitions[0].start_bytes = 512;
+        assert!(!same_raw_topology(
+            std::slice::from_ref(&original),
+            &[changed]
+        ));
+        assert!(!same_raw_topology(std::slice::from_ref(&original), &[]));
+    }
 
     struct FakeAutomationBackend {
         profile: std::sync::Mutex<PerformanceProfile>,
@@ -9283,7 +9523,7 @@ mod tests {
     }
 
     #[test]
-    fn native_aura_matrix_uses_selected_backend_and_typed_helper() {
+    fn native_aura_matrix_keeps_writes_unavailable_pending_physical_validation() {
         let mut caps = DeviceCaps::unknown();
         caps.has_aura = true;
         caps.lighting_backend = "native-aura-hid".to_string();
@@ -9291,7 +9531,13 @@ mod tests {
         state.caps.kbd_backlight_access =
             FeatureAvailability::new(FeatureAccessState::Available, "native Aura is available");
         let mut lighting = LightingDiagnostics::unknown();
-        lighting.native_write_readiness = "ready_for_supervised_write".to_string();
+        lighting.native_write_readiness =
+            rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON.to_string();
+        lighting.helper_compatible = true;
+        lighting.helper_lighting_category_available = true;
+        lighting.polkit_available = true;
+        lighting.aura_alias_present = true;
+        lighting.aura_alias_matches_selected_device = true;
         lighting.native_aura_hid_devices = vec![rog_core::LightingHidDeviceDiagnostics {
             supported: true,
             ..Default::default()
@@ -9304,6 +9550,7 @@ mod tests {
 
         assert_eq!(value_as_str(row, "current_backend"), "native-aura-hid");
         assert_eq!(value_as_str(row, "existing_system_daemon"), "none");
+        assert_eq!(value_as_str(row, "access"), "unavailable");
         assert_eq!(
             row.get("privileged_fallback_appropriate")
                 .and_then(|value| bool::try_from(value).ok()),
@@ -9317,7 +9564,7 @@ mod tests {
         assert_eq!(
             row.get("can_apply")
                 .and_then(|value| bool::try_from(value).ok()),
-            Some(true)
+            Some(false)
         );
     }
 
@@ -9714,6 +9961,46 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_to_dbus_encodes_battery_capacity_as_a_valid_unit_pair() {
+        let mut telemetry = TelemetrySnapshot::empty_now(42);
+        telemetry.battery_capacity =
+            rog_core::BatteryCapacity::new(90.0, 84.2, rog_core::BatteryCapacityUnit::WattHours);
+
+        let map = telemetry_to_dbus(&telemetry);
+        assert_eq!(
+            map.get(dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN)
+                .and_then(|value| f64::try_from(value).ok()),
+            Some(90.0)
+        );
+        assert!(
+            (map.get(dbus_keys::telemetry::BATTERY_CAPACITY_FULL)
+                .and_then(|value| f64::try_from(value).ok())
+                .unwrap()
+                - 84.2)
+                .abs()
+                < 0.0001
+        );
+        assert_eq!(
+            value_as_str(&map, dbus_keys::telemetry::BATTERY_CAPACITY_UNIT),
+            "Wh"
+        );
+
+        telemetry.battery_capacity = Some(rog_core::BatteryCapacity {
+            design: 0.0,
+            full_charge: 84.2,
+            unit: rog_core::BatteryCapacityUnit::WattHours,
+        });
+        let invalid = telemetry_to_dbus(&telemetry);
+        for key in [
+            dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN,
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL,
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT,
+        ] {
+            assert!(!invalid.contains_key(key));
+        }
+    }
+
+    #[test]
     fn missing_fan_source_is_retained_briefly_as_stale_unknown() {
         let fan = |stable_id: &str, sampled_at_ms: u64| FanTelemetry {
             stable_id: stable_id.to_string(),
@@ -9760,6 +10047,9 @@ mod tests {
             dbus_keys::telemetry::GPU_VRAM_TOTAL_BYTES,
             dbus_keys::telemetry::GPU_POWER_W,
             dbus_keys::telemetry::POWER_SOURCE,
+            dbus_keys::telemetry::BATTERY_CAPACITY_DESIGN,
+            dbus_keys::telemetry::BATTERY_CAPACITY_FULL,
+            dbus_keys::telemetry::BATTERY_CAPACITY_UNIT,
         ] {
             assert!(
                 !map.contains_key(key),
@@ -10297,7 +10587,7 @@ mod tests {
             supports_brightness: false,
             supports_modes: true,
             supported_modes: g615jm_lighting_caps().supported_modes,
-            supports_rgb: true,
+            supports_rgb: false,
             rgb: None,
             secondary_rgb: None,
             supports_speed: true,
@@ -10333,7 +10623,7 @@ mod tests {
     }
 
     #[test]
-    fn native_rgb_is_editable_before_authorization_without_sysfs_brightness() {
+    fn native_rgb_stays_read_only_before_physical_validation() {
         let mut state = native_lighting_test_state();
         apply_lighting_write_access(
             &mut state,
@@ -10343,10 +10633,36 @@ mod tests {
             "not_checked",
         );
 
+        assert!(!state.writable);
+        assert!(!state.privileged_writable);
+        assert!(!state.authorization_required);
+        assert_eq!(state.authorization, "unavailable");
+    }
+
+    #[test]
+    fn native_identity_failure_preserves_independent_brightness_access() {
+        let mut state = native_lighting_test_state();
+        state.writable = true;
+        state.capabilities.writable = true;
+        state.direct_writable = true;
+        state.authorization = "not_required".to_string();
+
+        mark_native_aura_unavailable(&mut state, "aura_alias_mismatch");
+
         assert!(state.writable);
-        assert!(state.privileged_writable);
-        assert!(state.authorization_required);
-        assert_eq!(state.authorization, "not_checked");
+        assert!(state.capabilities.writable);
+        assert!(state.direct_writable);
+        assert_eq!(state.status, "aura_alias_mismatch");
+    }
+
+    #[test]
+    fn direct_native_aura_requests_reject_before_helper_dispatch() {
+        let error = require_native_aura_rgb_write_policy().unwrap_err();
+        assert!(matches!(
+            error,
+            fdo::Error::NotSupported(ref reason)
+                if reason == rog_core::NATIVE_AURA_WRITE_UNAVAILABLE_REASON
+        ));
     }
 
     #[test]
@@ -10420,6 +10736,7 @@ mod tests {
                     ac_online: Some(true),
                     battery_state: None,
                     battery_health_percent: None,
+                    battery_capacity: None,
                     battery_cycle_count: None,
                     battery_charge_power_w: None,
                     battery_discharge_power_w: None,
@@ -10438,6 +10755,30 @@ mod tests {
         assert_eq!(telemetry.battery_percent, Some(80.0));
         assert_eq!(telemetry.cpu_temp_c, Some(58.0));
         assert_eq!(telemetry.fans_rpm.get("fan1"), Some(&2300));
+    }
+
+    #[test]
+    fn battery_capacity_provider_fallback_is_atomic_and_dimension_safe() {
+        let sysfs = rog_core::BatteryCapacity::new(
+            5_800.0,
+            5_400.0,
+            rog_core::BatteryCapacityUnit::MilliampHours,
+        )
+        .unwrap();
+        let upower =
+            rog_core::BatteryCapacity::new(90.0, 84.2, rog_core::BatteryCapacityUnit::WattHours)
+                .unwrap();
+        let mut telemetry = TelemetrySnapshot::empty_now(10);
+        telemetry.battery_capacity = Some(sysfs);
+        let mut status = fake_upower_status();
+        status.battery_capacity = Some(upower);
+        apply_upower_status(&mut telemetry, Some(status));
+        assert_eq!(telemetry.battery_capacity, Some(upower));
+
+        telemetry.battery_capacity = Some(sysfs);
+        status.battery_capacity = None;
+        apply_upower_status(&mut telemetry, Some(status));
+        assert_eq!(telemetry.battery_capacity, Some(sysfs));
     }
 
     #[test]
@@ -10486,6 +10827,7 @@ mod tests {
             ac_online: Some(true),
             battery_state: None,
             battery_health_percent: None,
+            battery_capacity: None,
             battery_cycle_count: None,
             battery_charge_power_w: None,
             battery_discharge_power_w: None,

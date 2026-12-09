@@ -1,22 +1,36 @@
 # GUI Spec
 
-The Storage page adds dynamic physical-drive cards, selected-drive details,
+The Storage page shows every physical drive in a full-width dashboard, with
 live I/O and bounded histories, volume usage, attributed temperature, and
 optional SMART status. The Dashboard links to it with a compact summary.
 Unavailable data is labelled rather than inferred. See
 [Storage Management](STORAGE_MANAGEMENT.md).
 
-The Storage page uses persistent drive rows and a two-column master-detail
-layout, switching to a stacked layout below 900 px. Its Overview, Performance,
-Health & SMART, and Partitions & Volumes tabs, graph widgets, selection,
-expanded technical details, and scroll container survive telemetry updates.
-Device rows are changed only when the physical inventory changes.
+The page has one vertical scroller. A compact header and four global summary
+metrics precede one persistent section per drive. Every section shows identity,
+quick metrics, independent read and write histories, SMART health, partitions
+and filesystem usage, plus expandable technical details. Wide layouts place
+charts and metrics side by side; narrow layouts reflow them without horizontal
+scrolling. Telemetry changes values in place, keeping scroll position and
+expanded details stable. Sections are added or removed only when the physical
+inventory changes. Volume filesystem capacity remains distinct from physical
+partition size; unsupported SMART attributes remain unavailable.
 
-The detail stack is vertically non-homogeneous and each tab begins at its top,
-so Overview does not reserve the height of Performance or a long SMART list.
-Overview shows compact drive metrics, paired I/O history, a SMART summary, and
-mounted filesystem usage. Volume filesystem capacity remains distinct from
-physical partition size; unsupported SMART attributes remain unavailable.
+Verified namespaces also show a proportional, read-only partition map in
+Partitions & Volumes. Segments identify filesystem, size, mount state, and
+protection classification through text as well as visual styling. Selecting a
+segment updates its details without replacing the drive dashboard during
+telemetry refresh. Uncertain topology shows its limitation instead of drawing
+invented unallocated space. Narrow layouts retain the same selection and
+details without a second horizontal page scroller.
+
+Stage 4A places mount and unmount controls separately from the read-only
+preview, but they are currently insensitive and explain that execution is
+disabled pending atomic target identity verification. The dormant flow has a
+fresh assessment, cancel-default confirmation, and status text for blocked,
+in-progress, denied, cancelled, failed, uncertain, and readback-confirmed
+outcomes. The preview never promises execution success. Formatting, resizing,
+partition deletion, and repair have no execution control.
 
 This document describes the current GUI implemented by `crates/rog-ui/src/main.rs` and its `shell`, `theme`, `widgets`, and `fan_widgets` modules. Planned features that are not yet in the UI are called out separately.
 
@@ -110,8 +124,8 @@ Purpose:
 Current content:
 
 - a responsive three-card hero row for CPU, GPU, and System State
-- CPU temperature, utilisation, average clock, semantic status, and a compact 60-second utilisation sparkline
-- GPU temperature, telemetry state, current mode when reported, and real core/memory clocks when available
+- CPU temperature, utilisation, package power in watts when reported, average clock, semantic status, and a compact 60-second utilisation sparkline
+- GPU temperature, telemetry state, current mode when reported, real core/memory clocks when available, and cached utilisation history from real samples
 - a System State summary for power source, battery state, daemon connection, available control count, and missing-service setup count
 - a compact Current System Mode strip for known power, profile, GPU mode, cooling mode, and battery state values; unknown controls show an em dash rather than dependency errors
 - compact Battery, Cooling, Memory, Power, and optional Storage cards; Storage opens the dedicated physical-drive page
@@ -239,6 +253,7 @@ Current content:
 - large charge card with state, source/AC context, time estimate, and progress bar
 - capability-gated battery charge-limit control
 - compact health, cycle, active power, time, and source cards
+- design and full-charge capacity cards when the provider reports a valid matching energy or charge pair; energy and charge units are never mixed
 
 The Dashboard retains a charge-limit quick control, while Battery is the full-control location. Both use the existing daemon action path.
 
@@ -314,6 +329,7 @@ Current content:
 - Automation: opt-in AC/Battery presets, optional battery threshold, daemon state/result, and explicit Resume after manual override
 - Internal Display Refresh Rate: session/backend diagnostics and manual X11 RandR rate selection for the currently active internal-panel mode; no Wayland or automatic AC/Battery switching
 - Desktop Shortcuts: semantic profile, keyboard-brightness, and automation CLI commands; desktop-owned bindings with no ROG Helper key capture or global-registration claim
+- Settings Backup: native Save chooser for a private new TOML file from persisted `AppConfig`; disclose that preserved unknown future fields may contain sensitive data, and that export does not apply settings or support restore
 - Reset: destructive-style button with confirmation that restores rog-helper defaults
 
 Current behavior:
@@ -344,6 +360,7 @@ Current content:
 - notes
 - fan telemetry mapping, including chosen display label, hwmon device, raw sysfs input path, and current RPM or unavailable state
 - warnings
+- save redacted issue report action alongside Diagnostics, separate from the collapsed raw report
 - collapsed raw technical report with copy diagnostics button
 
 ### About
