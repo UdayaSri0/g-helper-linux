@@ -125,6 +125,52 @@ impl HwmonTelemetryProvider {
         Ok(snapshot)
     }
 
+    /// Reads only temperatures whose hwmon device resolves to a stable device identity.
+    /// The key format is part of the exact hardware write-validation record.
+    pub fn read_safety_temperatures(&self) -> RogResult<BTreeMap<String, f32>> {
+        let mut readings = BTreeMap::new();
+        let mut ambiguous = std::collections::HashSet::new();
+        for (hwname, hwpath) in self.list_hwmon()? {
+            let Ok(device) = fs::canonicalize(hwpath.join("device")) else {
+                continue;
+            };
+            let Some(device_id) = device.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            let Ok(entries) = fs::read_dir(&hwpath) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
+                    continue;
+                };
+                if !file_name.starts_with("temp") || !file_name.ends_with("_input") {
+                    continue;
+                }
+                let key = format!("{hwname}:{device_id}:{file_name}");
+                let reading = fs::read_to_string(path)
+                    .ok()
+                    .and_then(|value| value.trim().parse::<i64>().ok())
+                    .map(|millidegrees| millidegrees as f32 / 1000.0)
+                    .filter(|value| value.is_finite() && (0.0..=150.0).contains(value));
+                let Some(reading) = reading else {
+                    readings.remove(&key);
+                    ambiguous.insert(key);
+                    continue;
+                };
+                if readings.insert(key.clone(), reading).is_some() {
+                    readings.remove(&key);
+                    ambiguous.insert(key);
+                }
+            }
+        }
+        for key in ambiguous {
+            readings.remove(&key);
+        }
+        Ok(readings)
+    }
+
     pub fn list_fans(&self) -> RogResult<Vec<FanInfo>> {
         let mut out = Vec::new();
         let hwmons = self.list_hwmon()?;
@@ -1502,6 +1548,45 @@ mod tests {
         assert_eq!(stable_hwmon_id(&hwmon0), stable_hwmon_id(&hwmon7));
         assert_eq!(stable_hwmon_id(&hwmon0.join("fan1_input")), "PNP0C0B:00");
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safety_temperature_identity_survives_hwmon_renumbering_and_rejects_invalid_values() {
+        let root = temp_hwmon_root("safety-temperature");
+        let device = root.join("devices/coretemp.0");
+        let hwmon0 = root.join("hwmon0");
+        fs::create_dir_all(&device).unwrap();
+        fs::create_dir_all(&hwmon0).unwrap();
+        fs::write(hwmon0.join("name"), "coretemp\n").unwrap();
+        fs::write(hwmon0.join("temp1_input"), "50000\n").unwrap();
+        symlink(&device, hwmon0.join("device")).unwrap();
+        let provider = HwmonTelemetryProvider::new(&root);
+        let expected_id = "coretemp:coretemp.0:temp1_input";
+        assert_eq!(
+            provider
+                .read_safety_temperatures()
+                .unwrap()
+                .get(expected_id),
+            Some(&50.0)
+        );
+
+        let hwmon8 = root.join("hwmon8");
+        fs::rename(&hwmon0, &hwmon8).unwrap();
+        assert_eq!(
+            provider
+                .read_safety_temperatures()
+                .unwrap()
+                .get(expected_id),
+            Some(&50.0)
+        );
+
+        fs::write(hwmon8.join("temp1_input"), "invalid\n").unwrap();
+        assert!(!provider
+            .read_safety_temperatures()
+            .unwrap()
+            .contains_key(expected_id));
         let _ = fs::remove_dir_all(root);
     }
 

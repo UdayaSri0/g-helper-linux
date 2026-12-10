@@ -349,6 +349,10 @@ pub struct FanWritePolicyDecision {
     pub terminal_temperature_c: Option<u8>,
     #[serde(default)]
     pub terminal_duty_percent: Option<u8>,
+    #[serde(default)]
+    pub minimum_active_rpm: Option<u32>,
+    #[serde(default)]
+    pub temperature_sensor_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -607,6 +611,8 @@ pub struct FanState {
     pub active_boost_until_ms: Option<u64>,
     pub active_curve_summary: Option<String>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub guardian_status: Option<crate::FanGuardianStatus>,
 }
 
 impl FanState {
@@ -629,6 +635,7 @@ impl FanState {
             active_boost_until_ms: None,
             active_curve_summary: None,
             warnings: Vec::new(),
+            guardian_status: None,
         }
     }
 }

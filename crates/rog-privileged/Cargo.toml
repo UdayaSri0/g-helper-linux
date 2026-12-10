@@ -10,6 +10,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+futures-util.workspace = true
 libc = "0.2"
 sha2 = "0.10"
 tokio.workspace = true

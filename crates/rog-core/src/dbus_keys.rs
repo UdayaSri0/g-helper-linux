@@ -365,9 +365,19 @@ pub mod fan_caps {
     pub const HIGH_TEMPERATURE_MINIMUM_DUTY_PERCENT: &str = "high_temperature_minimum_duty_percent";
     pub const TERMINAL_TEMPERATURE_C: &str = "terminal_temperature_c";
     pub const TERMINAL_DUTY_PERCENT: &str = "terminal_duty_percent";
+    pub const MINIMUM_ACTIVE_RPM: &str = "minimum_active_rpm";
+    pub const TEMPERATURE_SENSOR_ID: &str = "temperature_sensor_id";
     pub const WRITE_SUPPORT_STATE: &str = "write_support_state";
     pub const WRITE_SUPPORT_REASON: &str = "write_support_reason";
     pub const WRITE_SUPPORT_EXPLANATION: &str = "write_support_explanation";
+}
+
+pub mod fan_guardian {
+    pub const AVAILABLE: &str = "fan_guardian_available";
+    pub const STATE: &str = "fan_guardian_state";
+    pub const RECOVERY_ARMED: &str = "fan_guardian_recovery_armed";
+    pub const RECOVERY_ATTEMPTS: &str = "fan_guardian_recovery_attempts";
+    pub const LAST_RECOVERY_RESULT: &str = "fan_guardian_last_recovery_result";
 }
 
 pub mod fan_state {

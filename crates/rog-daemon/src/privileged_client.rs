@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use rog_core::{
-    AuthorizationState, CpuControlRequest, FanCurve, LightingApplyRequest, LightingDirection,
-    LightingMode, LightingSpeed, PrivilegedCapabilities, PrivilegedError, PrivilegedErrorCode,
-    PrivilegedStatus, POLKIT_ACTION_CPU_CONTROL, PRIVILEGED_API_VERSION, PRIVILEGED_DBUS_INTERFACE,
-    PRIVILEGED_DBUS_NAME, PRIVILEGED_DBUS_PATH,
+    AuthorizationState, CpuControlRequest, FanCurve, FanGuardianStatus, LightingApplyRequest,
+    LightingDirection, LightingMode, LightingSpeed, PrivilegedCapabilities, PrivilegedError,
+    PrivilegedErrorCode, PrivilegedStatus, POLKIT_ACTION_CPU_CONTROL, PRIVILEGED_API_VERSION,
+    PRIVILEGED_DBUS_INTERFACE, PRIVILEGED_DBUS_NAME, PRIVILEGED_DBUS_PATH,
 };
 use tokio::time::timeout;
 use zbus::{Connection, Proxy};
@@ -20,6 +20,34 @@ pub async fn probe() -> PrivilegedStatus {
         Ok(status) => status,
         Err(_) => PrivilegedStatus::unavailable(false, false),
     }
+}
+
+pub async fn get_fan_guardian_status() -> Option<FanGuardianStatus> {
+    timeout(PROBE_TIMEOUT, async {
+        let connection = Connection::system().await.ok()?;
+        let proxy = Proxy::new(
+            &connection,
+            PRIVILEGED_DBUS_NAME,
+            PRIVILEGED_DBUS_PATH,
+            PRIVILEGED_DBUS_INTERFACE,
+        )
+        .await
+        .ok()?;
+        let (available, state, recovery_armed, recovery_attempts, last_recovery_result) = proxy
+            .call::<_, _, (bool, String, bool, u64, String)>("GetFanGuardianStatus", &())
+            .await
+            .ok()?;
+        Some(FanGuardianStatus {
+            available,
+            state,
+            recovery_armed,
+            recovery_attempts: u8::try_from(recovery_attempts).unwrap_or(u8::MAX),
+            last_recovery_result,
+        })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn probe_inner() -> PrivilegedStatus {

@@ -355,6 +355,7 @@ than daemon startup failures.
 | `SetFanCurve` | `sa(yy)` | `()` | Semantic eight-point ASUS WMI curve; custom Apply requires a current `verified_write` hardware-policy decision |
 | `ResetFansToAuto` | none | `()` | Restores all narrowly mapped ASUS WMI fan channels to firmware Auto |
 | `RecoverFansIfArmed` | none | `()` | No-prompt fail-safe: checks `fans.recover`, acts solely on root-owned armed semantic IDs in an active local session, and can only restore Auto |
+| `GetFanGuardianStatus` | none | `(b s b t s)` | Non-authorizing helper-local guardian availability, state, marker presence, bounded recovery attempts, and last result; availability means code is present, not that telemetry or physical validation is ready |
 | `SetKeyboardBacklightBrightness` | `t` | `()` | Validated level for the internally discovered canonical ASUS WMI keyboard LED |
 | `SetAuraEffect` | `sssss` | `b` | High-level mode, primary RGB, secondary RGB, speed, and direction; returns `false` when an identical request for the same device generation is suppressed |
 | `SetBatteryChargeLimit` | `t` | `t` actual value | Validates 20..=100, discovers one exact Battery threshold internally, writes, and returns readback |
@@ -459,9 +460,9 @@ Fan policy diagnostics distinguish `curve_abi_detected`, `fan_curve_readable`, `
 `write_support_explanation` state why Apply is blocked. Consumers must default missing policy fields
 to fail-closed values. When an exact approved record matches, optional `minimum_duty_percent`,
 `minimum_temperature_c`, `maximum_temperature_c`, `high_temperature_c`,
-`high_temperature_minimum_duty_percent`, `terminal_temperature_c`, and `terminal_duty_percent` expose
-that record's curve envelope. They are absent when the policy is not physically validated; they are
-not generic ASUS defaults.
+`high_temperature_minimum_duty_percent`, `terminal_temperature_c`, `terminal_duty_percent`,
+`minimum_active_rpm`, and `temperature_sensor_id` expose that record's curve and guardian envelope.
+They are absent when the policy is not physically validated; they are not generic ASUS defaults.
 
 Each fan map includes:
 

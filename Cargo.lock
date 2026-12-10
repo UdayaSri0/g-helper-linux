@@ -1614,6 +1614,7 @@ name = "rog-privileged"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "libc",
  "rog-core",
  "rog-providers",

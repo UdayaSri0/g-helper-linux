@@ -5755,8 +5755,15 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     fan_last_action_label.set_xalign(0.0);
     fan_last_action_label.set_wrap(true);
     fan_last_action_label.add_css_class("fan-panel-note");
+    let fan_guardian_label = gtk::Label::new(Some(
+        "Thermal guardian status is unavailable; hardware safety state is unknown.",
+    ));
+    fan_guardian_label.set_xalign(0.0);
+    fan_guardian_label.set_wrap(true);
+    fan_guardian_label.add_css_class("fan-panel-note");
     mode_panel.append(&mode_title);
     mode_panel.append(&mode_hint);
+    mode_panel.append(&fan_guardian_label);
     mode_panel.append(&fan_last_action_label);
     hero.append(&mode_panel);
 
@@ -7970,6 +7977,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 fan.id == id && (fan.fan_write_policy.abi_detected || fan.curve_readback.is_some())
             })
         });
+        fan_guardian_label.set_text(&fan_guardian_summary(&fan_state, selected_fan));
         let selected_writable = selected_fan.is_some_and(fan_curve_apply_authorized);
         let selected_editable = selected_fan.is_some_and(fan_curve_draft_editable);
         let curve_apply_in_progress = curve_apply_pending.borrow().is_some();
@@ -15479,6 +15487,26 @@ fn fan_state_from_dbus(map: HashMap<String, OwnedValue>) -> FanState {
         .get("active_curve_summary")
         .and_then(|value| <&str>::try_from(value).ok())
         .map(|value| value.to_string());
+    let guardian_status = map
+        .get(dbus_keys::fan_guardian::STATE)
+        .and_then(|value| <&str>::try_from(value).ok())
+        .map(|state| rog_core::FanGuardianStatus {
+            available: dbus_decode::boolean(&map, dbus_keys::fan_guardian::AVAILABLE)
+                .unwrap_or(false),
+            state: state.to_string(),
+            recovery_armed: dbus_decode::boolean(&map, dbus_keys::fan_guardian::RECOVERY_ARMED)
+                .unwrap_or(false),
+            recovery_attempts: map
+                .get(dbus_keys::fan_guardian::RECOVERY_ATTEMPTS)
+                .and_then(u64_from_value)
+                .and_then(|value| u8::try_from(value).ok())
+                .unwrap_or(0),
+            last_recovery_result: map
+                .get(dbus_keys::fan_guardian::LAST_RECOVERY_RESULT)
+                .and_then(|value| <&str>::try_from(value).ok())
+                .unwrap_or("unknown")
+                .to_string(),
+        });
     let warnings = map
         .get("warnings")
         .cloned()
@@ -15494,6 +15522,7 @@ fn fan_state_from_dbus(map: HashMap<String, OwnedValue>) -> FanState {
         active_boost_fan_id,
         active_boost_until_ms,
         active_curve_summary,
+        guardian_status,
         warnings,
     }
 }
@@ -15643,6 +15672,11 @@ fn fan_write_policy_from_dbus(map: &HashMap<String, OwnedValue>) -> FanWritePoli
             .and_then(u64_from_value)
             .and_then(|value| u8::try_from(value).ok())
     };
+    let u32_value = |key| {
+        map.get(key)
+            .and_then(u64_from_value)
+            .and_then(|value| u32::try_from(value).ok())
+    };
     let state = match string(keys::WRITE_SUPPORT_STATE).as_str() {
         "unverified" => FanWriteSupportState::Unverified,
         "unsupported" => FanWriteSupportState::Unsupported,
@@ -15669,6 +15703,11 @@ fn fan_write_policy_from_dbus(map: &HashMap<String, OwnedValue>) -> FanWritePoli
         ),
         terminal_temperature_c: u8_value(keys::TERMINAL_TEMPERATURE_C),
         terminal_duty_percent: u8_value(keys::TERMINAL_DUTY_PERCENT),
+        minimum_active_rpm: u32_value(keys::MINIMUM_ACTIVE_RPM),
+        temperature_sensor_id: map
+            .get(keys::TEMPERATURE_SENSOR_ID)
+            .and_then(|value| <&str>::try_from(value).ok())
+            .map(str::to_string),
     }
 }
 
@@ -16802,6 +16841,58 @@ fn fan_mode_label_text(mode: FanControlMode) -> &'static str {
         FanControlMode::Unsupported => "Unsupported",
         FanControlMode::ReadOnly => "Read-only",
     }
+}
+
+fn fan_guardian_summary(state: &FanState, selected: Option<&FanInfo>) -> String {
+    let Some(guardian) = state.guardian_status.as_ref() else {
+        return "Thermal guardian status unavailable · hardware safety state unknown.".to_string();
+    };
+    if !guardian.available {
+        return "Thermal guardian unavailable · custom fan safety is not established.".to_string();
+    }
+    let control_state = match guardian.state.as_str() {
+        "firmware_auto" => "firmware Auto",
+        "custom_active" => "custom curve active; latest monitor check healthy",
+        "monitoring_degraded" => "monitoring degraded; recovery is pending",
+        "recovery_required" | "recovering" => "recovery in progress",
+        "recovery_failed" | "locked_out" => "recovery failed; custom writes locked out",
+        "applying" => "curve apply in progress",
+        "validation_required" => "validation required",
+        "custom_draft" => "local draft only",
+        _ => "state unknown",
+    };
+    let recovery_ready = selected
+        .map(|fan| fan.fan_write_policy.recovery_available)
+        .unwrap_or_else(|| {
+            state
+                .fans
+                .iter()
+                .any(|fan| fan.fan_write_policy.recovery_available)
+        });
+    let recovery = if recovery_ready {
+        "Auto recovery route available"
+    } else {
+        "Auto recovery route unavailable"
+    };
+    let validation = if selected.is_some_and(|fan| fan.fan_write_policy.custom_curve_authorized) {
+        "physical record present"
+    } else {
+        "physical validation required; custom Apply blocked"
+    };
+    let last_recovery = match guardian.last_recovery_result.as_str() {
+        "driver_reported_auto" => "Auto reported by driver; firmware response unverified",
+        "failed_marker_retained" => "recovery failed; marker retained",
+        "not_run" => "no recovery attempt reported",
+        _ => "last recovery result unknown",
+    };
+    format!(
+        "Thermal guardian: {control_state} · {} · {recovery} · {validation} · last recovery: {last_recovery}",
+        if guardian.recovery_armed {
+            "recovery marker armed"
+        } else {
+            "no recovery marker"
+        }
+    )
 }
 
 fn fan_banner_title(state: &FanState) -> String {
@@ -18256,6 +18347,25 @@ mod tests {
         assert!(!fan_curve_apply_enabled(true, false, true));
         assert!(!fan_curve_apply_enabled(true, true, false));
         assert!(fan_curve_apply_enabled(true, true, true));
+    }
+
+    #[test]
+    fn guardian_status_keeps_unknown_and_unverified_states_explicit() {
+        let mut state = FanState::from_fans(Vec::new());
+        state.guardian_status = Some(rog_core::FanGuardianStatus {
+            available: true,
+            state: "firmware_auto".to_string(),
+            recovery_armed: false,
+            recovery_attempts: 0,
+            last_recovery_result: "driver_reported_auto".to_string(),
+        });
+        let summary = fan_guardian_summary(&state, None);
+        assert!(summary.contains("firmware Auto"));
+        assert!(summary.contains("physical validation required"));
+        assert!(summary.contains("firmware response unverified"));
+        assert!(!summary.contains("safe"));
+        state.guardian_status = None;
+        assert!(fan_guardian_summary(&state, None).contains("state unknown"));
     }
 
     #[test]

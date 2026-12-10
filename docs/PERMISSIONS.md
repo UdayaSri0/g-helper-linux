@@ -37,8 +37,11 @@ For ASUS fan curves, helper readiness is not write approval. It reports that the
 advertises the fan operation category; custom Apply additionally requires an exact reviewed
 physical-validation record for the model, board, BIOS, kernel, driver, and semantic fan channel.
 With no matching record, the UI reports **Physical validation required** even when the helper is
-ready, and Apply remains disabled. A stale diagnostic snapshot may show helper readiness as false;
-refreshing diagnostics re-probes the non-authorizing capability list.
+ready, and Apply remains disabled. `helper_ready=false` means the fan readiness probe did not confirm
+the compatible helper, PolicyKit, and `fans` category; it does not identify which check failed and
+does not by itself prove that the physical-validation record is missing. Inspect the detailed
+privileged status and the per-fan policy reason separately. Refreshing diagnostics re-probes the
+non-authorizing capability list.
 
 Opening or refreshing Setup & Access performs only non-authorizing probes. It must not produce a
 PolicyKit dialog. Authentication is requested only by an explicit Apply action. A CPU authorization

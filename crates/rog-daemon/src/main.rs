@@ -4391,6 +4391,8 @@ async fn main() -> anyhow::Result<()> {
     let mut cached_nvidia = None;
     let mut nvidia_status = "nvidia-smi not checked yet".to_string();
     let mut nvidia_warning: Option<String> = None;
+    let mut next_fan_guardian_update_ms = 0;
+    let mut cached_fan_guardian_status = None;
     let mut suspend_gap_detector = SuspendGapDetector::default();
     let sleep_daemon = daemon.clone();
     tokio::spawn(async move {
@@ -4727,6 +4729,13 @@ async fn main() -> anyhow::Result<()> {
 
                 match hwmon.fan_state() {
                     Ok(mut fan_state) => {
+                        let guardian_now_ms = now_ms();
+                        if guardian_now_ms >= next_fan_guardian_update_ms {
+                            next_fan_guardian_update_ms = guardian_now_ms.saturating_add(5_000);
+                            cached_fan_guardian_status =
+                                privileged_client::get_fan_guardian_status().await;
+                        }
+                        fan_state.guardian_status = cached_fan_guardian_status.clone();
                         let mut current_mode = daemon.read_control_state().fan_mode;
                         if current_mode == FanControlMode::Curve {
                             let old_owned = daemon
@@ -6142,6 +6151,28 @@ fn fan_state_to_dbus(s: &FanState) -> HashMap<String, OwnedValue> {
     );
     m.insert("mode".to_string(), ov(s.mode.as_str().to_string()));
     m.insert("sync_enabled".to_string(), OwnedValue::from(s.sync_enabled));
+    if let Some(status) = &s.guardian_status {
+        m.insert(
+            dbus_keys::fan_guardian::AVAILABLE.to_string(),
+            OwnedValue::from(status.available),
+        );
+        m.insert(
+            dbus_keys::fan_guardian::STATE.to_string(),
+            ov(status.state.clone()),
+        );
+        m.insert(
+            dbus_keys::fan_guardian::RECOVERY_ARMED.to_string(),
+            OwnedValue::from(status.recovery_armed),
+        );
+        m.insert(
+            dbus_keys::fan_guardian::RECOVERY_ATTEMPTS.to_string(),
+            OwnedValue::from(u64::from(status.recovery_attempts)),
+        );
+        m.insert(
+            dbus_keys::fan_guardian::LAST_RECOVERY_RESULT.to_string(),
+            ov(status.last_recovery_result.clone()),
+        );
+    }
     if let Some(last_action) = &s.last_action {
         m.insert("last_action".to_string(), ov(last_action.clone()));
     }
@@ -6335,6 +6366,18 @@ fn insert_fan_write_policy(
         if let Some(value) = value {
             map.insert(key.to_string(), OwnedValue::from(u64::from(value)));
         }
+    }
+    if let Some(sensor_id) = policy.temperature_sensor_id.as_deref() {
+        map.insert(
+            keys::TEMPERATURE_SENSOR_ID.to_string(),
+            ov(sensor_id.to_string()),
+        );
+    }
+    if let Some(minimum_rpm) = policy.minimum_active_rpm {
+        map.insert(
+            keys::MINIMUM_ACTIVE_RPM.to_string(),
+            OwnedValue::from(u64::from(minimum_rpm)),
+        );
     }
     map.insert(
         keys::WRITE_SUPPORT_STATE.to_string(),
