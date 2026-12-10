@@ -21,3 +21,13 @@ Rules:
 - Required validation for Rust changes is `cargo fmt --all -- --check`, locked workspace build/test, and locked Clippy with warnings denied. Missing local tooling is a blocker, not a passing result.
 - Open a PR only after the relevant local checks and independent review pass. Use `Fixes #NUMBER` only for a complete fix; otherwise use `Refs #NUMBER` and leave the issue open.
 - Resume with `python3 scripts/issue-orchestrator.py --resume --list`; use `--apply` only after reviewing the dry-run plan.
+
+## Git checkpoints and GitHub backup
+
+- Before development, inspect the current branch, worktree, remotes, staged/unstaged/untracked changes, and recent commits. Fetch relevant remote branches and confirm the intended base.
+- Preserve user changes. Use a named feature/fix/security/documentation branch when work should not land directly on `Dev`; never develop directly on `main`.
+- Stage only task-related files and review the staged diff before each commit. Never use destructive resets, force pushes, shared-branch rebases, or overwrite another contributor's work.
+- Create meaningful Conventional Commit checkpoints after focused changes and relevant validation. Mark incomplete checkpoints clearly as work in progress.
+- Repository owners authorize automatic commits and pushes to appropriate development and feature branches. Push completed checkpoints, set upstream tracking when needed, then verify the remote branch and commit SHA. Do not push to `main`.
+- Open or update a draft PR targeting `Dev` for incomplete or safety-critical work when appropriate. Never merge, bypass branch protection, publish releases, or delete remote branches without explicit approval.
+- Report branch/base, commits and SHAs, remote/push status, PR and CI status, remaining worktree changes, and blockers. Do not commit secrets, credentials, private diagnostics, temporary build products, or unnecessary binaries.
