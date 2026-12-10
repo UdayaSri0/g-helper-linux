@@ -96,6 +96,7 @@ pub struct VerifiedFanWriteRecord {
     pub terminal_temperature_c: u8,
     pub terminal_duty_percent: u8,
     pub minimum_active_rpm: u32,
+    pub sensor_minimum_temperature_c: u8,
     pub temperature_sensor_id: &'static str,
     pub readback_semantics: &'static str,
     pub auto_restore_semantics: &'static str,
@@ -139,6 +140,7 @@ pub(crate) static TEST_FAN_WRITE_RECORDS: &[VerifiedFanWriteRecord] = &[Verified
     terminal_temperature_c: 95,
     terminal_duty_percent: 100,
     minimum_active_rpm: 1,
+    sensor_minimum_temperature_c: 5,
     temperature_sensor_id: "test:device:temp1_input",
     readback_semantics: "exact raw PWM readback",
     auto_restore_semantics: "pwm enable mode 2",
@@ -298,6 +300,7 @@ fn decision_with_minimum(
             .map(|value| value.high_temperature_minimum_duty_percent),
         terminal_duty_percent: record.map(|value| value.terminal_duty_percent),
         minimum_active_rpm: record.map(|value| value.minimum_active_rpm),
+        sensor_minimum_temperature_c: record.map(|value| value.sensor_minimum_temperature_c),
         temperature_sensor_id: record.map(|value| value.temperature_sensor_id.to_string()),
     }
 }
@@ -333,6 +336,8 @@ impl VerifiedFanWriteRecord {
             && self.high_temperature_c >= self.minimum_temperature_c
             && self.high_temperature_c <= self.maximum_temperature_c
             && self.high_temperature_c <= self.terminal_temperature_c
+            && (1..=150).contains(&self.sensor_minimum_temperature_c)
+            && self.sensor_minimum_temperature_c < self.high_temperature_c
             && self.high_temperature_minimum_duty_percent >= self.minimum_duty_percent
             && self.terminal_duty_percent >= self.high_temperature_minimum_duty_percent
             && (1..=30_000).contains(&self.minimum_active_rpm)
@@ -499,6 +504,12 @@ mod tests {
             ..record
         }];
         assert!(!evaluate(&paths, &malformed, context()).custom_curve_authorized);
+
+        let invalid_sensor_floor = [VerifiedFanWriteRecord {
+            sensor_minimum_temperature_c: 86,
+            ..record
+        }];
+        assert!(!evaluate(&paths, &invalid_sensor_floor, context()).custom_curve_authorized);
 
         let unapproved = [VerifiedFanWriteRecord {
             approved: false,

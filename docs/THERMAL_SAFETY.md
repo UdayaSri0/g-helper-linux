@@ -16,27 +16,46 @@ speed changed.
 
 The privileged helper remains resident while the marker exists. It monitors active channels once
 per second, using direct hwmon reads and the per-record terminal temperature and minimum RPM
-threshold. Missing, invalid, ambiguous, or unapproved telemetry enters a degraded state; after
-three consecutive samples the helper requests Auto recovery. A temperature at the record's terminal
-threshold or a recorded RPM floor violation while cooling is expected requests recovery immediately.
-Zero RPM below the record's cooling threshold is not treated as a stall. Recovery is retried at most
-three times during one helper run; unresolved failures retain the marker and lock out further custom
-curve operations. systemd restarts the helper after process failure, and startup tries marker-gated
-recovery again.
+threshold. Each approved record must also define a sensor-specific minimum plausible temperature;
+values outside that range are unavailable, not valid cooling. Missing, invalid, ambiguous, or
+unapproved telemetry enters a degraded state; after three consecutive samples the helper requests
+Auto recovery. A temperature at the record's terminal threshold or a recorded RPM floor violation
+while cooling is expected requests recovery immediately. Zero RPM below the record's cooling
+threshold is not treated as a stall. Recovery is retried at most three times during one helper run;
+unresolved failures retain the marker and lock out further custom curve operations. systemd restarts
+the helper after process failure, and startup tries marker-gated recovery again.
+
+The service enables `WatchdogSec=15s`; the helper notifies systemd only after a guardian cycle
+returns. A stuck synchronous sensor read or Auto recovery therefore stops notifications and lets
+systemd restart the helper. The guardian timer uses delayed missed-tick behavior, preventing a blocked
+cycle from causing immediate retry bursts. Restart rate is limited to five starts per five minutes,
+with a five-second delay. If that limit is reached, systemd stops restarting the helper; the `/run`
+marker remains available for same-boot service recovery. The watchdog proves guardian-cycle progress,
+not fan motion or firmware response.
 
 On logind `PrepareForSleep(true)`, the helper attempts marker-scoped Auto recovery without PolicyKit
 interaction. Curves are not reapplied after resume. If the signal subscription is unavailable, this
-pre-suspend guarantee is unavailable; `Restart=on-failure` is not a systemd watchdog.
+pre-suspend guarantee is unavailable.
 
 ## Known limits
 
 The hwmon ABI provides no portable sensor sample timestamp. The helper timestamps each successful
 direct read with its monotonic polling cycle and debounces consecutive read failures, but cannot
-detect a kernel sensor driver returning a stale value while reads continue to succeed. The record's
-minimum RPM threshold is required before an approved write can be used; the current machine has no
-such approved record. The exact CPU/GPU sensor identity must be included in a future hardware record
-before this guardian can authorize that machine; current role-level hwmon aggregation is not enough
-to establish that mapping.
+detect a kernel sensor driver returning a stale value while reads continue to succeed. Identical
+successive temperatures are legitimate and are not treated as stale. On this kernel, coretemp caches
+samples for one second and does not expose its thermal valid bit as a sysfs freshness signal. The
+guardian timestamp is collection time, not the physical sample time. Sensor-specific valid ranges
+and minimum RPM evidence are required before a write can be approved; the current machine has no
+approved record. Exact CPU/GPU sensor identity must be included in a future hardware record; current
+role-level hwmon aggregation is not enough to establish that mapping.
+
+The guardian loop is synchronous. A blocked kernel/sysfs operation prevents guardian progress and
+is detected by systemd's watchdog, but restart cannot cancel a blocked kernel operation in progress.
+Repeated helper crashes can reach systemd's start limit. Recovery retry counts are bounded per
+process run, not persisted across helper restarts; each startup retries only marker-recorded channels.
+No persistent recovery journal is used because firmware behavior after reboot, power loss, kernel
+panic, BIOS update, and dual-boot transitions is unestablished. `/run` markers do not survive reboot,
+so custom writes remain blocked pending supervised physical lifecycle validation.
 
 The recovery marker is runtime state under `/run`. It survives ordinary process restart and systemd
 service restart, but not reboot by design. ASUS WMI kernel readback reflects the driver's cached
@@ -76,13 +95,28 @@ References: [Ubuntu linux-source package](https://packages.ubuntu.com/stonking/l
 [G-Helper ASUS ACPI code (GPL-3.0)](https://github.com/seerge/g-helper/blob/main/app/AsusACPI.cs).
 The upstream projects were used for behavior research only; no code was copied.
 
-## Supervised validation gate
+## Supervised validation gates
 
 Issues [#64](https://github.com/UdayaSri0/g-helper-linux/issues/64) and
 [#65](https://github.com/UdayaSri0/g-helper-linux/issues/65) remain blocked on physical evidence.
-The required order is: verify the exact machine and kernel; record fresh baseline temperatures and
-RPM; verify the helper guardian and Auto readback; test Auto restoration under direct supervision;
-then, only after separate approval, test one conservative custom curve. Record actual fan RPM,
-temperatures, driver readback, profile transitions, interruption behavior, recovery result, and
-suspend/resume/reboot behavior. Maintainer review must precede any production write record. This
-documentation and simulated tests do not create or approve that record.
+Use these gates in order; each requires separate human approval and evidence review.
+
+1. **Candidate installation:** verify package hash, identity, exact rollback artifact, and rollback
+   command before any host change.
+2. **Read-only acceptance:** verify machine/BIOS/kernel identity, package/API versions, service
+   ownership, baseline CPU/GPU temperatures and fan RPM, curve readback, guardian status, and absence
+   of competing writers. Do not change fan state.
+3. **Supervised Auto restoration:** separately authorize only the recognized semantic ASUS firmware
+   Auto operation. Record driver readback and observed RPM/temperature before and after; a successful
+   sysfs write alone is not acceptance.
+4. **Conservative curve test:** only after Auto restoration succeeds and a human reviews the
+   machine-specific curve, thermal limits, independent supervision, and recovery plan, approve one
+   bounded test through the normal typed privileged path.
+5. **Lifecycle recovery:** under separate approval, observe interruption, helper restart, suspend and
+   resume, shutdown, reboot, and cold boot. Confirm firmware and recovery behavior.
+6. **Hardware approval record:** submit raw observations and package/kernel identities for
+   independent maintainer review. Only that review may consider changing the production allowlist.
+
+No physical test has been executed during software development. Simulated tests, watchdog operation,
+driver-cache readback, and successful privileged returns do not create physical validation evidence.
+The target-specific procedure is in [G615JMR supervised fan validation](G615JMR_SUPERVISED_VALIDATION.md).

@@ -6362,6 +6362,10 @@ fn insert_fan_write_policy(
         ),
         (keys::TERMINAL_TEMPERATURE_C, policy.terminal_temperature_c),
         (keys::TERMINAL_DUTY_PERCENT, policy.terminal_duty_percent),
+        (
+            keys::SENSOR_MINIMUM_TEMPERATURE_C,
+            policy.sensor_minimum_temperature_c,
+        ),
     ] {
         if let Some(value) = value {
             map.insert(key.to_string(), OwnedValue::from(u64::from(value)));
@@ -9844,6 +9848,7 @@ mod tests {
             high_temperature_minimum_duty_percent: Some(70),
             terminal_temperature_c: Some(95),
             terminal_duty_percent: Some(100),
+            sensor_minimum_temperature_c: Some(5),
             ..rog_core::FanWritePolicyDecision::default()
         };
 
@@ -9861,6 +9866,11 @@ mod tests {
             map.get(dbus_keys::fan_caps::RECOVERY_AVAILABLE)
                 .and_then(|value| bool::try_from(value).ok()),
             Some(true)
+        );
+        assert_eq!(
+            map.get(dbus_keys::fan_caps::SENSOR_MINIMUM_TEMPERATURE_C)
+                .and_then(|value| u64::try_from(value).ok()),
+            Some(5)
         );
         assert_eq!(
             map.get(dbus_keys::fan_caps::HIGH_TEMPERATURE_MINIMUM_DUTY_PERCENT)

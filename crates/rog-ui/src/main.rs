@@ -15704,6 +15704,7 @@ fn fan_write_policy_from_dbus(map: &HashMap<String, OwnedValue>) -> FanWritePoli
         terminal_temperature_c: u8_value(keys::TERMINAL_TEMPERATURE_C),
         terminal_duty_percent: u8_value(keys::TERMINAL_DUTY_PERCENT),
         minimum_active_rpm: u32_value(keys::MINIMUM_ACTIVE_RPM),
+        sensor_minimum_temperature_c: u8_value(keys::SENSOR_MINIMUM_TEMPERATURE_C),
         temperature_sensor_id: map
             .get(keys::TEMPERATURE_SENSOR_ID)
             .and_then(|value| <&str>::try_from(value).ok())
@@ -18602,6 +18603,10 @@ mod tests {
             ),
             (keys::RECOVERY_AVAILABLE.to_string(), OwnedValue::from(true)),
             (
+                keys::SENSOR_MINIMUM_TEMPERATURE_C.to_string(),
+                OwnedValue::from(5_u64),
+            ),
+            (
                 keys::HIGH_TEMPERATURE_C.to_string(),
                 OwnedValue::from(85_u64),
             ),
@@ -18628,6 +18633,7 @@ mod tests {
         assert!(!policy.custom_curve_authorized);
         assert!(policy.recovery_available);
         assert_eq!(policy.high_temperature_c, Some(85));
+        assert_eq!(policy.sensor_minimum_temperature_c, Some(5));
         assert_eq!(policy.high_temperature_minimum_duty_percent, Some(70));
         assert_eq!(policy.terminal_duty_percent, Some(100));
     }

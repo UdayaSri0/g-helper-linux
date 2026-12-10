@@ -366,6 +366,7 @@ pub mod fan_caps {
     pub const TERMINAL_TEMPERATURE_C: &str = "terminal_temperature_c";
     pub const TERMINAL_DUTY_PERCENT: &str = "terminal_duty_percent";
     pub const MINIMUM_ACTIVE_RPM: &str = "minimum_active_rpm";
+    pub const SENSOR_MINIMUM_TEMPERATURE_C: &str = "sensor_minimum_temperature_c";
     pub const TEMPERATURE_SENSOR_ID: &str = "temperature_sensor_id";
     pub const WRITE_SUPPORT_STATE: &str = "write_support_state";
     pub const WRITE_SUPPORT_REASON: &str = "write_support_reason";
