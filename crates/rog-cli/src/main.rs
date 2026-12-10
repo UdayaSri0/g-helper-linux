@@ -1701,7 +1701,7 @@ fn print_fan_write_policy(prefix: &str, policy: &rog_core::FanWritePolicyDecisio
     println!("{prefix}curve_abi_detected: {}", policy.abi_detected);
     println!("{prefix}curve_readable: {}", policy.curve_readable);
     println!("{prefix}backend_writable: {}", policy.backend_writable);
-    println!("{prefix}helper_ready: {}", policy.helper_ready);
+    println!("{prefix}helper_ready: {}", fan_helper_readiness_label());
     println!(
         "{prefix}physical_validation_recorded: {}",
         policy.physical_validation_recorded
@@ -1714,6 +1714,10 @@ fn print_fan_write_policy(prefix: &str, policy: &rog_core::FanWritePolicyDecisio
     println!("{prefix}write_support_state: {}", policy.state.as_str());
     println!("{prefix}write_support_reason: {}", policy.reason);
     println!("{prefix}write_support_explanation: {}", policy.explanation);
+}
+
+fn fan_helper_readiness_label() -> &'static str {
+    "not_checked (provider-only diagnostic)"
 }
 
 async fn cmd_lighting_diagnostics() -> anyhow::Result<()> {
@@ -2262,6 +2266,14 @@ fn lighting_access_from_backend_flags(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_only_fan_diagnostics_do_not_claim_helper_readiness() {
+        assert_eq!(
+            fan_helper_readiness_label(),
+            "not_checked (provider-only diagnostic)"
+        );
+    }
 
     #[test]
     fn profile_cycle_uses_discovered_order_and_wraps() {

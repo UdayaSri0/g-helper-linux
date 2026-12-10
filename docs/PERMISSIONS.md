@@ -43,6 +43,11 @@ does not by itself prove that the physical-validation record is missing. Inspect
 privileged status and the per-fan policy reason separately. Refreshing diagnostics re-probes the
 non-authorizing capability list.
 
+The CLI `fans`, `fan-caps`, and `hardware-report` commands query the hwmon provider directly and do
+not query the privileged helper. They report `helper_ready: not_checked (provider-only diagnostic)`;
+use `privileged-status` for the global helper/API/PolicyKit/category probe and the GUI/daemon for the
+selected operation's combined readiness. This avoids presenting a skipped probe as a missing helper.
+
 Opening or refreshing Setup & Access performs only non-authorizing probes. It must not produce a
 PolicyKit dialog. Authentication is requested only by an explicit Apply action. A CPU authorization
 probe does not authorize battery, fan, or lighting operations; each domain retains its own last
