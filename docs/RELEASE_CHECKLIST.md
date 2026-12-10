@@ -18,37 +18,48 @@ explicit known limitations and must not be presented as validated support.
 
 ## v0.5.0 Candidate Acceptance
 
-Run this checklist against the exact v0.5.0 candidate commit. The integrated
-candidate's metadata and hosted checks are recorded below; repeat validation
-after any candidate changes. Until release artifacts are built, do not publish
-checksum values or claim those final artifacts have passed validation.
+The current integrated `Dev` candidate is
+`118c344ac40adefe3791b4632e8c9ed518695323`. PR #195 and PR #197 are merged.
+Integrated [CI](https://github.com/UdayaSri0/g-helper-linux/actions/runs/48015959569),
+[Native acceptance](https://github.com/UdayaSri0/g-helper-linux/actions/runs/48015957545),
+and [Cargo Security Audit](https://github.com/UdayaSri0/g-helper-linux/actions/runs/48124664391) passed on this exact SHA. The Native run passed the production GTK CPU power-card test; the security run used the current advisory database and preserved vulnerable-fixture rejection. Repeat applicable validation after any candidate change. Until release artifacts are built, do not publish checksum values or claim those final artifacts have passed validation.
 
 Record each item as `PASS`, `FAIL`, `BLOCKED`, or `NOT RUN`; keep automated,
 manual, and hardware evidence separate. The current hardware-validation ledger
 contains no complete machine record.
 
-The integrated candidate's exact-head automated evidence, mandatory Aura
-blocker assessment, prepared private-session launch, and numbered manual
-checklist are recorded in [v0.5.0 candidate acceptance](releases/v0.5.0-acceptance.md).
-Do not open Dev-to-main integration as ready while that record lists mandatory
-acceptance blockers.
+The integrated candidate's exact-head automated evidence, safely disabled
+Aura disposition, private-session evidence, and numbered acceptance ledger are
+recorded in [v0.5.0 candidate acceptance](releases/v0.5.0-acceptance.md). The
+ledger is 42 PASS, 0 FAIL, 0 NOT RUN, 0 BLOCKED. The checkboxes below refer to
+that ledger and retain its evidence attribution. The exact integrated binary has
+not been relaunched in a new desktop session after these merges; package, main
+integration, and publication gates still require maintainer approval and
+verification.
 
 ### Isolated desktop acceptance
 
 - [ ] Build the exact candidate using the configured Cargo target directory and launch its binaries directly; do not replace or activate the installed application
 - [ ] Use a disposable `XDG_CONFIG_HOME` and `XDG_DATA_HOME`, a private session bus, and no real privileged hardware-write services
-- [ ] Verify application startup, page navigation, light/dark themes, narrow-window layout, and About version/update links
-- [ ] Dashboard: CPU package power shows watts, retains real zero, and remains unavailable when missing; GPU utilisation history appears only from real samples and remains independent of temperature
-- [ ] Battery: design and full-charge capacity appear only for a valid matching energy or charge pair and retain Wh versus mAh units
-- [ ] Storage: verified geometry and unallocated space are distinct; uncertainty is not drawn as verified free space; operation previews remain read-only
-- [ ] Diagnostics: save a new redacted Markdown report, open and inspect it, cancel another chooser, and confirm the Save button recovers
-- [ ] Diagnostics: attempt an existing test destination and confirm its bytes remain unchanged; inspect report redaction and clean logs
-- [ ] Settings Backup: save a new TOML file, inspect persisted settings and forward-compatible fields, and verify private permissions (0600 on Unix)
-- [ ] Settings Backup: cancel, try an existing destination, confirm its contents remain unchanged, and verify the button recovers
-- [ ] Confirm settings backup does not apply preferences, automation, autostart, or privileged operations
-- [ ] Tray: navigate to existing pages and restore the hidden window; if the desktop tray host is unavailable on the private bus, mark tray checks blocked without weakening bus isolation
-- [ ] Shortcuts/help: verify page navigation, `Ctrl+W`, explicit `Ctrl+Q`, `F1` help, and that editable controls keep their text-editing keys
-- [ ] Close-to-tray behavior and explicit Quit remain distinct
+- [x] Application startup, page navigation, light/dark themes, narrow-window layout, and About version/update links — accepted in official ledger rows 1–7 with historical candidate attribution preserved.
+- [x] Dashboard and CPU power cards show watts, preserve real zero, and reject missing, invalid, stale, or disconnected samples; production GTK regression passed on integrated `118c344` in Native acceptance run [48015957545](https://github.com/UdayaSri0/g-helper-linux/actions/runs/48015957545). GPU history remains separately covered by integrated regression tests.
+- [x] Battery: design and full-charge capacity appear only for valid matching energy or charge pairs and retain Wh versus mAh units — official ledger rows 11–13.
+- [x] Storage: verified geometry and unallocated space are distinct; uncertainty is not drawn as verified free space; operation previews remain read-only — official ledger rows 14–19.
+- [x] Diagnostics: new redacted Markdown export, report inspection, cancellation, and Save recovery — official ledger rows 20–23; maintainer-reported candidate attribution is retained.
+- [x] Diagnostics: existing destination preservation and report redaction — official ledger rows 21 and 24–25; maintainer-reported candidate attribution is retained.
+- [x] Settings Backup: save a new TOML file, inspect persisted settings and forward-compatible fields, and verify private permissions (0600 on Unix) — integrated `e70746f`, exact-path export, one persisted profile, TOML/AppConfig equality; see the acceptance record.
+- [x] Settings Backup: export with at least one persisted saved profile and verify it is included by the application parser; separately confirm an unsaved draft is excluded — integrated `e70746f`, see the acceptance record.
+- [x] Settings Backup: cancellation, existing-destination preservation, and button recovery — official ledger rows 29–31; historical candidate attribution is retained.
+- [x] Settings backup has no preferences, automation, autostart, or privileged side effects — official ledger row 32.
+- [x] With startup-minimized enabled and no watcher on the isolated bus, confirm the main window remains visible — maintainer-observed PASS on integrated `e70746f`; see [candidate acceptance evidence](releases/v0.5.0-acceptance.md#tray-startup-retest-2026-12-04)
+- [x] With Minimize to tray selected and no usable watcher, confirm the window close button and Ctrl+W do not strand or hide the window — maintainer-observed PASS; see [candidate acceptance evidence](releases/v0.5.0-acceptance.md#tray-startup-retest-2026-12-04)
+- [x] Confirm unavailable-tray status is explained and the saved close preference is unchanged — maintainer-observed and config-verified PASS; see [candidate acceptance evidence](releases/v0.5.0-acceptance.md#tray-startup-retest-2026-12-04)
+- [x] Verify explicit Ctrl+Q exits regardless of tray state; perform it last in the manual sequence — maintainer pressed Ctrl+Q last; GUI and isolated daemon exit verified; see [candidate acceptance evidence](releases/v0.5.0-acceptance.md#tray-startup-retest-2026-12-04)
+- [x] Tray fixture: verify item registration, menu activation/navigation, host loss, and hidden-window restoration with the private watcher/host fixture — integrated hosted native acceptance; this is automated fixture coverage, not real GNOME tray acceptance.
+- [x] Tray navigation and hidden-window restoration observed by maintainer in GNOME on the actual candidate; see the attributed rows 41–42 in `docs/releases/v0.5.0-acceptance.md` (no independent screenshot/process manifest retained)
+- [x] Verify light appearance with an isolated per-process theme override, without adding a theme selector or changing desktop configuration — maintainer-observed PASS on integrated `e70746f`.
+- [x] Shortcuts/help: page navigation, `Ctrl+W`, explicit `Ctrl+Q`, `F1` help, and editable-control text keys — official ledger rows 34–40 with historical/current attribution retained.
+- [x] Close-to-tray behavior and explicit Quit remain distinct — unavailable-tray close stayed accessible and explicit Ctrl+Q exited; see [candidate acceptance evidence](releases/v0.5.0-acceptance.md#tray-startup-retest-2026-12-04)
 
 ### Release-only status
 
@@ -220,7 +231,6 @@ Every row below should be marked either:
 - [ ] Native target discovery/diagnostics remain available; compatible asusd RGB and independent keyboard brightness are preserved
 - [ ] G615JMR physical effect validation remains `NOT RUN` until every advertised mode is human-observed and recorded under #63; `accepted_no_readback` alone is not success evidence
 - [ ] Unknown ASUS PID/interface/descriptor and multiple matching devices remain diagnostic-only and produce no write
-- [ ] unknown ASUS PID/interface/descriptor and multiple matching devices remain diagnostic-only and produce no write
 - [ ] dynamic fan telemetry verified against detected `fan_rows`
 - [ ] Diagnostics page copy flow verified
 - [ ] About page metadata verified
