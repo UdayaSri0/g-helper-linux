@@ -834,6 +834,7 @@ enum AccessUiState {
     AvailableWithAdministrator,
     Authorized,
     AuthorizationDenied,
+    PhysicalValidationRequired,
     NotRequired,
     ReadOnly,
     BackendMissing,
@@ -853,6 +854,7 @@ impl AccessUiState {
             Self::AvailableWithAdministrator => "Authentication on Apply",
             Self::Authorized => "Authorized",
             Self::AuthorizationDenied => "Authorization denied",
+            Self::PhysicalValidationRequired => "Physical validation required",
             Self::NotRequired => "Not required",
             Self::ReadOnly => "Read only",
             Self::BackendMissing => "Backend missing",
@@ -871,6 +873,7 @@ impl AccessUiState {
             Self::Available | Self::Authorized | Self::NotRequired => "status-ok",
             Self::AvailableWithAdministrator
             | Self::ReadOnly
+            | Self::PhysicalValidationRequired
             | Self::BackendMissing
             | Self::PrivilegedHelperMissing
             | Self::UnsafeMapping
@@ -6085,11 +6088,27 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         curve_editor.attach(&curve_temp_inputs[index], 1, (index + 1) as i32, 1, 1);
         curve_editor.attach(&curve_duty_inputs[index], 2, (index + 1) as i32, 1, 1);
     }
-    curve_card.append(&curve_editor);
-    curve_card.append(curve_preview.widget());
-    curve_card.append(&curve_points);
+    let curve_columns = gtk::FlowBox::new();
+    curve_columns.set_selection_mode(gtk::SelectionMode::None);
+    curve_columns.set_min_children_per_line(1);
+    curve_columns.set_max_children_per_line(2);
+    curve_columns.set_row_spacing(8);
+    curve_columns.set_column_spacing(12);
+    curve_columns.set_homogeneous(false);
+    curve_columns.set_hexpand(true);
+    let editor_column = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    editor_column.set_hexpand(true);
+    editor_column.append(&curve_editor);
+    let graph_column = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    graph_column.set_hexpand(true);
+    graph_column.append(curve_preview.widget());
+    graph_column.append(&curve_points);
+    curve_columns.insert(&editor_column, -1);
+    curve_columns.insert(&graph_column, -1);
+    curve_card.append(&curve_columns);
     curve_card.append(&curve_apply_result);
-    let curve_validation = gtk::Label::new(Some("Draft curve is valid."));
+    let curve_validation =
+        gtk::Label::new(Some("Draft structure is valid; hardware is unchanged."));
     curve_validation.set_xalign(0.0);
     curve_validation.set_wrap(true);
     curve_validation.add_css_class("dim-label");
@@ -6141,7 +6160,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             let validation = validate_ui_fan_curve(&points);
             valid.set(validation.is_ok());
             validation_label.set_text(&match validation {
-                Ok(()) => "Draft curve is valid; hardware is unchanged.".to_string(),
+                Ok(()) => "Draft structure is valid; hardware is unchanged.".to_string(),
                 Err(error) => format!("Invalid draft: {error}"),
             });
             let is_dirty = target
@@ -6206,7 +6225,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             let validation = validate_ui_fan_curve(&points);
             valid.set(validation.is_ok());
             validation_label.set_text(&match validation {
-                Ok(()) => "Draft curve is valid; hardware is unchanged.".to_string(),
+                Ok(()) => "Draft structure is valid; hardware is unchanged.".to_string(),
                 Err(error) => format!("Invalid draft: {error}"),
             });
             let is_dirty = target
@@ -6294,7 +6313,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             let result = validate_ui_fan_curve(&points);
             valid.set(result.is_ok());
             validation_label.set_text(&match result {
-                Ok(()) => "Draft curve is valid; hardware is unchanged.".to_string(),
+                Ok(()) => "Draft structure is valid; hardware is unchanged.".to_string(),
                 Err(error) => format!("Imported/current draft is not safe to apply: {error}"),
             });
             source.set_text(if is_dirty {
@@ -8098,7 +8117,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 fan_curve_access_label(selected_fan)
             ));
         } else {
-            curve_validation.set_text("Draft curve is valid; hardware is unchanged until Apply.");
+            curve_validation
+                .set_text("Draft structure is valid; hardware is unchanged until Apply.");
         }
         fan_sync_row.set_subtitle(&fan_sync_subtitle(&fan_state));
         fan_manual_row.set_subtitle(&fan_manual_subtitle(&fan_state));
@@ -14278,6 +14298,15 @@ fn fan_privileged_access_state(
     if !safe_mapping {
         return AccessUiState::UnsafeMapping;
     }
+    if fan_state.fans.iter().any(|fan| {
+        fan.fan_write_policy.abi_detected
+            && matches!(
+                fan.fan_write_policy.reason.as_str(),
+                "no_exact_validation_record" | "record_not_approved"
+            )
+    }) {
+        return AccessUiState::PhysicalValidationRequired;
+    }
     if fan_state
         .fans
         .iter()
@@ -14310,7 +14339,13 @@ fn fan_privileged_access_state(
         {
             AccessUiState::ReadOnly
         }
-        Some(_) => AccessUiState::PrivilegedHelperMissing,
+        Some(status)
+            if !status.privileged_helper_installed || !status.privileged_helper_reachable =>
+        {
+            AccessUiState::PrivilegedHelperMissing
+        }
+        Some(status) if !status.privileged_helper_compatible => AccessUiState::SetupRequired,
+        Some(_) => AccessUiState::BackendMissing,
         None => AccessUiState::Checking,
     }
 }
@@ -14438,6 +14473,9 @@ fn update_administrator_access_rows(
             AccessUiState::UnsafeMapping => {
                 "Fan RPM telemetry is available, but no safe writable fan interface was confirmed."
             }
+            AccessUiState::PhysicalValidationRequired => {
+                "The ASUS curve ABI is readable. Custom Apply remains blocked until this exact model, BIOS, kernel, driver, and fan channel pass supervised physical validation."
+            }
             AccessUiState::ReadOnly => {
                 "A safe fan interface is detected, but it is not currently writable."
             }
@@ -14446,6 +14484,12 @@ fn update_administrator_access_rows(
             }
             AccessUiState::PrivilegedHelperMissing => {
                 "A verified fan interface needs rog-helper-privileged for writes."
+            }
+            AccessUiState::SetupRequired => {
+                "The privileged helper is installed but its API is incompatible with this daemon."
+            }
+            AccessUiState::BackendMissing => {
+                "The helper is available, but it does not advertise the fan-control category."
             }
             _ => "Only verified fan mappings can cross the privileged boundary.",
         },
@@ -15594,6 +15638,11 @@ fn fan_write_policy_from_dbus(map: &HashMap<String, OwnedValue>) -> FanWritePoli
             .unwrap_or_default()
             .to_string()
     };
+    let u8_value = |key| {
+        map.get(key)
+            .and_then(u64_from_value)
+            .and_then(|value| u8::try_from(value).ok())
+    };
     let state = match string(keys::WRITE_SUPPORT_STATE).as_str() {
         "unverified" => FanWriteSupportState::Unverified,
         "unsupported" => FanWriteSupportState::Unsupported,
@@ -15611,7 +15660,15 @@ fn fan_write_policy_from_dbus(map: &HashMap<String, OwnedValue>) -> FanWritePoli
         physical_validation_recorded: boolean(keys::PHYSICAL_VALIDATION_RECORDED),
         custom_curve_authorized: boolean(keys::CUSTOM_CURVE_AUTHORIZED),
         recovery_available: boolean(keys::RECOVERY_AVAILABLE),
-        ..FanWritePolicyDecision::default()
+        minimum_duty_percent: u8_value(keys::MINIMUM_DUTY_PERCENT),
+        minimum_temperature_c: u8_value(keys::MINIMUM_TEMPERATURE_C),
+        maximum_temperature_c: u8_value(keys::MAXIMUM_TEMPERATURE_C),
+        high_temperature_c: u8_value(keys::HIGH_TEMPERATURE_C),
+        high_temperature_minimum_duty_percent: u8_value(
+            keys::HIGH_TEMPERATURE_MINIMUM_DUTY_PERCENT,
+        ),
+        terminal_temperature_c: u8_value(keys::TERMINAL_TEMPERATURE_C),
+        terminal_duty_percent: u8_value(keys::TERMINAL_DUTY_PERCENT),
     }
 }
 
@@ -16710,6 +16767,20 @@ fn append_fan_write_policy_diagnostics(
         "{prefix}recovery_available: {}",
         policy.recovery_available
     ));
+    if let (Some(temp), Some(duty)) = (
+        policy.high_temperature_c,
+        policy.high_temperature_minimum_duty_percent,
+    ) {
+        lines.push(format!(
+            "{prefix}validated_high_temperature_floor: {duty}% at {temp}C"
+        ));
+    }
+    if let (Some(temp), Some(duty)) = (policy.terminal_temperature_c, policy.terminal_duty_percent)
+    {
+        lines.push(format!(
+            "{prefix}validated_terminal_requirement: {duty}% at {temp}C"
+        ));
+    }
     lines.push(format!(
         "{prefix}write_support_state: {}",
         policy.state.as_str()
@@ -18285,6 +18356,56 @@ mod tests {
     }
 
     #[test]
+    fn unverified_fan_is_not_reported_as_a_missing_helper() {
+        let telemetry = FanTelemetry {
+            stable_id: "asus-wmi:cpu".to_string(),
+            hwmon_device: "asus".to_string(),
+            hwmon_path: "fixture".to_string(),
+            input_path: "fixture/fan1_input".to_string(),
+            raw_label: Some("cpu_fan".to_string()),
+            display_label: "CPU Fan".to_string(),
+            rpm: Some(2000),
+            source: "fixture/fan1_input".to_string(),
+            sampled_at_ms: 1,
+            freshness: "fresh".to_string(),
+            telemetry_available: true,
+            telemetry_reason: "fresh_numeric".to_string(),
+        };
+        let mut fan = FanInfo::read_only_from_telemetry(0, &telemetry);
+        fan.pwm_endpoint_verified = true;
+        fan.fan_write_policy.abi_detected = true;
+        fan.fan_write_policy.state = FanWriteSupportState::Unverified;
+        fan.fan_write_policy.reason = "no_exact_validation_record".to_string();
+        let state = FanState::from_fans(vec![fan]);
+        let helper = PrivilegedStatus::unavailable(true, true);
+
+        assert_eq!(
+            fan_privileged_access_state(Some(&helper), &state),
+            AccessUiState::PhysicalValidationRequired
+        );
+
+        let helper = PrivilegedStatus {
+            system_bus_connected: true,
+            privileged_helper_installed: true,
+            privileged_helper_reachable: true,
+            privileged_helper_compatible: true,
+            privileged_helper_version: Some("0.5.0".to_string()),
+            polkit_available: true,
+            authorization_backend: "polkit".to_string(),
+            authorization_state: AuthorizationState::NotChecked,
+            privileged_categories_available: vec![],
+        };
+        let mut readable_fan = state.fans[0].clone();
+        readable_fan.fan_write_policy.abi_detected = false;
+        readable_fan.fan_write_policy.reason.clear();
+        readable_fan.controllable = true;
+        assert_eq!(
+            fan_privileged_access_state(Some(&helper), &FanState::from_fans(vec![readable_fan])),
+            AccessUiState::BackendMissing
+        );
+    }
+
+    #[test]
     fn unverified_curve_keeps_local_drafting_and_recovery_without_apply() {
         let telemetry = FanTelemetry {
             stable_id: "fixture:fan1".to_string(),
@@ -18370,6 +18491,22 @@ mod tests {
                 OwnedValue::from(false),
             ),
             (keys::RECOVERY_AVAILABLE.to_string(), OwnedValue::from(true)),
+            (
+                keys::HIGH_TEMPERATURE_C.to_string(),
+                OwnedValue::from(85_u64),
+            ),
+            (
+                keys::HIGH_TEMPERATURE_MINIMUM_DUTY_PERCENT.to_string(),
+                OwnedValue::from(70_u64),
+            ),
+            (
+                keys::TERMINAL_TEMPERATURE_C.to_string(),
+                OwnedValue::from(95_u64),
+            ),
+            (
+                keys::TERMINAL_DUTY_PERCENT.to_string(),
+                OwnedValue::from(100_u64),
+            ),
         ]);
 
         let policy = fan_write_policy_from_dbus(&map);
@@ -18380,6 +18517,9 @@ mod tests {
         assert!(!policy.physical_validation_recorded);
         assert!(!policy.custom_curve_authorized);
         assert!(policy.recovery_available);
+        assert_eq!(policy.high_temperature_c, Some(85));
+        assert_eq!(policy.high_temperature_minimum_duty_percent, Some(70));
+        assert_eq!(policy.terminal_duty_percent, Some(100));
     }
 
     #[test]

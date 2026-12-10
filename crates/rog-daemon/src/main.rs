@@ -6320,6 +6320,22 @@ fn insert_fan_write_policy(
         keys::RECOVERY_AVAILABLE.to_string(),
         OwnedValue::from(policy.recovery_available),
     );
+    for (key, value) in [
+        (keys::MINIMUM_DUTY_PERCENT, policy.minimum_duty_percent),
+        (keys::MINIMUM_TEMPERATURE_C, policy.minimum_temperature_c),
+        (keys::MAXIMUM_TEMPERATURE_C, policy.maximum_temperature_c),
+        (keys::HIGH_TEMPERATURE_C, policy.high_temperature_c),
+        (
+            keys::HIGH_TEMPERATURE_MINIMUM_DUTY_PERCENT,
+            policy.high_temperature_minimum_duty_percent,
+        ),
+        (keys::TERMINAL_TEMPERATURE_C, policy.terminal_temperature_c),
+        (keys::TERMINAL_DUTY_PERCENT, policy.terminal_duty_percent),
+    ] {
+        if let Some(value) = value {
+            map.insert(key.to_string(), OwnedValue::from(u64::from(value)));
+        }
+    }
     map.insert(
         keys::WRITE_SUPPORT_STATE.to_string(),
         ov(policy.state.as_str().to_string()),
@@ -9778,6 +9794,13 @@ mod tests {
             physical_validation_recorded: false,
             custom_curve_authorized: false,
             recovery_available: true,
+            minimum_duty_percent: Some(20),
+            minimum_temperature_c: Some(30),
+            maximum_temperature_c: Some(100),
+            high_temperature_c: Some(85),
+            high_temperature_minimum_duty_percent: Some(70),
+            terminal_temperature_c: Some(95),
+            terminal_duty_percent: Some(100),
             ..rog_core::FanWritePolicyDecision::default()
         };
 
@@ -9795,6 +9818,16 @@ mod tests {
             map.get(dbus_keys::fan_caps::RECOVERY_AVAILABLE)
                 .and_then(|value| bool::try_from(value).ok()),
             Some(true)
+        );
+        assert_eq!(
+            map.get(dbus_keys::fan_caps::HIGH_TEMPERATURE_MINIMUM_DUTY_PERCENT)
+                .and_then(|value| u64::try_from(value).ok()),
+            Some(70)
+        );
+        assert_eq!(
+            map.get(dbus_keys::fan_caps::TERMINAL_DUTY_PERCENT)
+                .and_then(|value| u64::try_from(value).ok()),
+            Some(100)
         );
     }
 

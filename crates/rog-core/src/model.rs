@@ -342,7 +342,13 @@ pub struct FanWritePolicyDecision {
     pub minimum_duty_percent: Option<u8>,
     pub minimum_temperature_c: Option<u8>,
     pub maximum_temperature_c: Option<u8>,
+    #[serde(default)]
+    pub high_temperature_c: Option<u8>,
+    #[serde(default)]
+    pub high_temperature_minimum_duty_percent: Option<u8>,
     pub terminal_temperature_c: Option<u8>,
+    #[serde(default)]
+    pub terminal_duty_percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -658,6 +664,8 @@ pub struct FanCurvePolicy {
     /// firmware-specific endpoint.
     pub require_terminal_coverage: bool,
     pub terminal_temp_c: u8,
+    /// Minimum duty at the terminal point when the exact hardware policy supplies one.
+    pub terminal_duty_percent: Option<u8>,
 }
 
 impl Default for FanCurvePolicy {
@@ -668,21 +676,18 @@ impl Default for FanCurvePolicy {
             duty_min_percent: 0,
             duty_max_percent: 100,
             enforce_monotonic: true,
-            // Safety-first: avoid low fan duty at higher temperatures.
-            safe_floor: Some(SafeFloor {
-                temp_c: 85,
-                min_duty_percent: 70,
-            }),
+            safe_floor: None,
             exact_point_count: None,
             require_terminal_coverage: false,
             terminal_temp_c: 95,
+            terminal_duty_percent: None,
         }
     }
 }
 
 impl FanCurvePolicy {
-    /// Fail-closed policy for the currently supported ASUS WMI write route.
-    /// This is a write gate, not a claim about every ASUS firmware curve.
+    /// ABI shape and terminal coverage for ASUS WMI curve drafts. Physical
+    /// writes also require `verified_asus_write_for` and the exact hardware record.
     pub fn verified_asus_write() -> Self {
         Self {
             exact_point_count: Some(8),
@@ -690,6 +695,63 @@ impl FanCurvePolicy {
             terminal_temp_c: 95,
             ..Self::default()
         }
+    }
+
+    pub fn verified_asus_write_for(decision: &FanWritePolicyDecision) -> RogResult<Self> {
+        if decision.state != FanWriteSupportState::VerifiedWrite
+            || !decision.physical_validation_recorded
+        {
+            return Err(RogError::NotSupported(
+                "fan curve has no approved physical-validation envelope".to_string(),
+            ));
+        }
+        let mut policy = Self::verified_asus_write();
+        policy.duty_min_percent = decision.minimum_duty_percent.ok_or_else(|| {
+            RogError::NotSupported("fan validation record has no minimum duty".to_string())
+        })?;
+        policy.temp_min_c = decision.minimum_temperature_c.ok_or_else(|| {
+            RogError::NotSupported("fan validation record has no minimum temperature".to_string())
+        })?;
+        policy.temp_max_c = decision.maximum_temperature_c.ok_or_else(|| {
+            RogError::NotSupported("fan validation record has no maximum temperature".to_string())
+        })?;
+        let floor = SafeFloor {
+            temp_c: decision.high_temperature_c.ok_or_else(|| {
+                RogError::NotSupported(
+                    "fan validation record has no high-temperature floor".to_string(),
+                )
+            })?,
+            min_duty_percent: decision
+                .high_temperature_minimum_duty_percent
+                .ok_or_else(|| {
+                    RogError::NotSupported(
+                        "fan validation record has no high-temperature duty".to_string(),
+                    )
+                })?,
+        };
+        policy.safe_floor = Some(floor);
+        policy.terminal_temp_c = decision.terminal_temperature_c.ok_or_else(|| {
+            RogError::NotSupported("fan validation record has no terminal temperature".to_string())
+        })?;
+        let terminal_duty = decision.terminal_duty_percent.ok_or_else(|| {
+            RogError::NotSupported("fan validation record has no terminal duty".to_string())
+        })?;
+        policy.terminal_duty_percent = Some(terminal_duty);
+        if !(1..=100).contains(&policy.duty_min_percent)
+            || policy.temp_min_c >= floor.temp_c
+            || floor.temp_c > policy.terminal_temp_c
+            || policy.terminal_temp_c > policy.temp_max_c
+            || policy.temp_max_c > 100
+            || !(1..=100).contains(&floor.min_duty_percent)
+            || floor.min_duty_percent < policy.duty_min_percent
+            || !(1..=100).contains(&terminal_duty)
+            || terminal_duty < floor.min_duty_percent
+        {
+            return Err(RogError::NotSupported(
+                "fan validation record has an inconsistent cooling envelope".to_string(),
+            ));
+        }
+        Ok(policy)
     }
 }
 
@@ -866,20 +928,24 @@ pub fn validate_fan_curve_points(points: &[FanPoint], policy: FanCurvePolicy) ->
                 }
             }
         }
-        if point.temp_c >= 95 && point.duty_percent < 100 {
-            return Err(RogError::InvalidInput(
-                "fan curve must run at 100% at or above 95C".to_string(),
-            ));
+        if let Some(floor) = policy.safe_floor {
+            if point.temp_c >= floor.temp_c && point.duty_percent < floor.min_duty_percent {
+                return Err(RogError::InvalidInput(format!(
+                    "fan curve duty at {}C is below the validated {}% floor",
+                    point.temp_c, floor.min_duty_percent
+                )));
+            }
         }
-        if point.temp_c >= 90 && point.duty_percent < 90 {
-            return Err(RogError::InvalidInput(
-                "fan curve must run at least 90% at or above 90C".to_string(),
-            ));
-        }
-        if point.temp_c >= 85 && point.duty_percent < 70 {
-            return Err(RogError::InvalidInput(
-                "fan curve must run at least 70% at or above 85C".to_string(),
-            ));
+        if policy.require_terminal_coverage
+            && point.temp_c >= policy.terminal_temp_c
+            && policy
+                .terminal_duty_percent
+                .is_some_and(|minimum| point.duty_percent < minimum)
+        {
+            return Err(RogError::InvalidInput(format!(
+                "fan curve terminal duty is below the validated {}% requirement",
+                policy.terminal_duty_percent.unwrap_or_default()
+            )));
         }
         last_temp = Some(point.temp_c);
         last_duty = Some(point.duty_percent);
@@ -3373,7 +3439,7 @@ mod tests {
     }
 
     #[test]
-    fn unsafe_high_temperature_low_speed_curve_is_rejected() {
+    fn recorded_high_temperature_low_speed_curve_is_rejected() {
         let curve = FanCurve {
             domain: FanDomain::Cpu,
             points: vec![
@@ -3388,7 +3454,14 @@ mod tests {
             ],
         };
 
-        assert!(curve.validate_safe(FanCurvePolicy::default()).is_err());
+        let policy = FanCurvePolicy {
+            safe_floor: Some(SafeFloor {
+                temp_c: 85,
+                min_duty_percent: 70,
+            }),
+            ..FanCurvePolicy::default()
+        };
+        assert!(curve.validate_safe(policy).is_err());
     }
 
     #[test]
@@ -3444,25 +3517,33 @@ mod tests {
     }
 
     #[test]
-    fn high_temperature_floors_accept_boundaries_and_reject_below() {
-        for (temp_c, minimum) in [(85, 70), (90, 90), (95, 100)] {
-            let accepted = FanCurve {
+    fn high_temperature_floors_must_be_explicit_for_the_hardware() {
+        for temp_c in [85, 90, 95] {
+            let curve = FanCurve {
                 domain: FanDomain::Cpu,
                 points: vec![FanPoint {
                     temp_c,
-                    duty_percent: minimum,
+                    duty_percent: 0,
                 }],
             };
-            let rejected = FanCurve {
-                domain: FanDomain::Cpu,
-                points: vec![FanPoint {
-                    temp_c,
-                    duty_percent: minimum - 1,
-                }],
-            };
-            assert!(accepted.validate_safe(FanCurvePolicy::default()).is_ok());
-            assert!(rejected.validate_safe(FanCurvePolicy::default()).is_err());
+            assert!(curve.validate_safe(FanCurvePolicy::default()).is_ok());
         }
+
+        let curve = FanCurve {
+            domain: FanDomain::Cpu,
+            points: vec![FanPoint {
+                temp_c: 85,
+                duty_percent: 69,
+            }],
+        };
+        let policy = FanCurvePolicy {
+            safe_floor: Some(SafeFloor {
+                temp_c: 85,
+                min_duty_percent: 70,
+            }),
+            ..FanCurvePolicy::default()
+        };
+        assert!(curve.validate_safe(policy).is_err());
     }
 
     #[test]
@@ -3480,6 +3561,71 @@ mod tests {
             .validate_safe(FanCurvePolicy::verified_asus_write())
             .unwrap_err();
         assert!(error.to_string().contains("terminal point"));
+    }
+
+    #[test]
+    fn verified_write_enforces_only_its_recorded_high_temperature_floors() {
+        let decision = FanWritePolicyDecision {
+            state: FanWriteSupportState::VerifiedWrite,
+            physical_validation_recorded: true,
+            minimum_duty_percent: Some(20),
+            minimum_temperature_c: Some(30),
+            maximum_temperature_c: Some(100),
+            high_temperature_c: Some(85),
+            high_temperature_minimum_duty_percent: Some(70),
+            terminal_temperature_c: Some(95),
+            terminal_duty_percent: Some(100),
+            ..FanWritePolicyDecision::default()
+        };
+        let policy = FanCurvePolicy::verified_asus_write_for(&decision).unwrap();
+        let curve = |floor_duty, terminal_duty| FanCurve {
+            domain: FanDomain::Cpu,
+            points: vec![
+                FanPoint {
+                    temp_c: 30,
+                    duty_percent: 20,
+                },
+                FanPoint {
+                    temp_c: 40,
+                    duty_percent: 25,
+                },
+                FanPoint {
+                    temp_c: 50,
+                    duty_percent: 30,
+                },
+                FanPoint {
+                    temp_c: 60,
+                    duty_percent: 40,
+                },
+                FanPoint {
+                    temp_c: 70,
+                    duty_percent: 50,
+                },
+                FanPoint {
+                    temp_c: 85,
+                    duty_percent: floor_duty,
+                },
+                FanPoint {
+                    temp_c: 90,
+                    duty_percent: 90,
+                },
+                FanPoint {
+                    temp_c: 95,
+                    duty_percent: terminal_duty,
+                },
+            ],
+        };
+        assert!(curve(70, 100).validate_safe(policy).is_ok());
+        assert!(curve(69, 100).validate_safe(policy).is_err());
+        assert!(curve(70, 99).validate_safe(policy).is_err());
+        let malformed = FanWritePolicyDecision {
+            terminal_temperature_c: Some(80),
+            ..decision.clone()
+        };
+        assert!(FanCurvePolicy::verified_asus_write_for(&malformed).is_err());
+        assert!(
+            FanCurvePolicy::verified_asus_write_for(&FanWritePolicyDecision::default()).is_err()
+        );
     }
 
     #[test]

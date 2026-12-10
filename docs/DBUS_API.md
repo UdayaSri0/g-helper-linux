@@ -457,7 +457,11 @@ Fan policy diagnostics distinguish `curve_abi_detected`, `fan_curve_readable`, `
 `custom_curve_authorized`, and `recovery_available`. `write_support_state` is one of `read_only`,
 `unverified`, `unsupported`, or `verified_write`; `write_support_reason` and
 `write_support_explanation` state why Apply is blocked. Consumers must default missing policy fields
-to fail-closed values.
+to fail-closed values. When an exact approved record matches, optional `minimum_duty_percent`,
+`minimum_temperature_c`, `maximum_temperature_c`, `high_temperature_c`,
+`high_temperature_minimum_duty_percent`, `terminal_temperature_c`, and `terminal_duty_percent` expose
+that record's curve envelope. They are absent when the policy is not physically validated; they are
+not generic ASUS defaults.
 
 Each fan map includes:
 

@@ -91,7 +91,10 @@ pub struct VerifiedFanWriteRecord {
     pub minimum_duty_percent: u8,
     pub minimum_temperature_c: u8,
     pub maximum_temperature_c: u8,
+    pub high_temperature_c: u8,
+    pub high_temperature_minimum_duty_percent: u8,
     pub terminal_temperature_c: u8,
+    pub terminal_duty_percent: u8,
     pub readback_semantics: &'static str,
     pub auto_restore_semantics: &'static str,
     pub restart_recovery: &'static str,
@@ -129,7 +132,10 @@ pub(crate) static TEST_FAN_WRITE_RECORDS: &[VerifiedFanWriteRecord] = &[Verified
     minimum_duty_percent: 20,
     minimum_temperature_c: 30,
     maximum_temperature_c: 100,
+    high_temperature_c: 85,
+    high_temperature_minimum_duty_percent: 70,
     terminal_temperature_c: 95,
+    terminal_duty_percent: 100,
     readback_semantics: "exact raw PWM readback",
     auto_restore_semantics: "pwm enable mode 2",
     restart_recovery: "test marker restores Auto",
@@ -283,6 +289,10 @@ fn decision_with_minimum(
         minimum_temperature_c: record.map(|value| value.minimum_temperature_c),
         maximum_temperature_c: record.map(|value| value.maximum_temperature_c),
         terminal_temperature_c: record.map(|value| value.terminal_temperature_c),
+        high_temperature_c: record.map(|value| value.high_temperature_c),
+        high_temperature_minimum_duty_percent: record
+            .map(|value| value.high_temperature_minimum_duty_percent),
+        terminal_duty_percent: record.map(|value| value.terminal_duty_percent),
     }
 }
 
@@ -311,7 +321,14 @@ impl VerifiedFanWriteRecord {
             && !self.tested_on.is_empty()
             && !self.tester.is_empty()
             && (1..=100).contains(&self.minimum_duty_percent)
+            && (1..=100).contains(&self.high_temperature_minimum_duty_percent)
+            && (1..=100).contains(&self.terminal_duty_percent)
             && self.minimum_temperature_c < self.maximum_temperature_c
+            && self.high_temperature_c >= self.minimum_temperature_c
+            && self.high_temperature_c <= self.maximum_temperature_c
+            && self.high_temperature_c <= self.terminal_temperature_c
+            && self.high_temperature_minimum_duty_percent >= self.minimum_duty_percent
+            && self.terminal_duty_percent >= self.high_temperature_minimum_duty_percent
             && self.terminal_temperature_c >= self.minimum_temperature_c
             && self.terminal_temperature_c <= self.maximum_temperature_c
             && self.minimum_temperature_c <= self.maximum_temperature_c
@@ -385,6 +402,10 @@ mod tests {
         let accepted = evaluate(&paths, TEST_FAN_WRITE_RECORDS, context());
         assert_eq!(accepted.state, FanWriteSupportState::VerifiedWrite);
         assert!(accepted.custom_curve_authorized);
+        assert_eq!(accepted.high_temperature_c, Some(85));
+        assert_eq!(accepted.high_temperature_minimum_duty_percent, Some(70));
+        assert_eq!(accepted.terminal_temperature_c, Some(95));
+        assert_eq!(accepted.terminal_duty_percent, Some(100));
         let rejected = evaluate(
             &paths,
             TEST_FAN_WRITE_RECORDS,

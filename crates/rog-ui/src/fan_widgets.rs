@@ -210,6 +210,7 @@ pub struct CurvePreview {
 impl CurvePreview {
     pub fn new() -> Self {
         let area = gtk::DrawingArea::new();
+        area.set_content_width(420);
         area.set_content_height(220);
         area.set_hexpand(true);
         area.add_css_class(CURVE_EDITOR_CSS_CLASS);
@@ -654,6 +655,29 @@ fn draw_curve_preview(ctx: &Context, width: f64, height: f64, state: &CurvePrevi
     ctx.set_line_width(1.0);
     ctx.stroke().ok();
 
+    for i in 0..=5 {
+        let x = pad_left + plot_w * i as f64 / 5.0;
+        let y = pad_top + plot_h * i as f64 / 5.0;
+        draw_label(
+            ctx,
+            x,
+            height - 24.0,
+            &(30 + i * 14).to_string(),
+            9.0,
+            (1.0, 1.0, 1.0),
+            0.66,
+        );
+        draw_label(
+            ctx,
+            22.0,
+            y,
+            &(100 - i * 20).to_string(),
+            9.0,
+            (1.0, 1.0, 1.0),
+            0.66,
+        );
+    }
+
     let to_xy = |temp: u8, speed: u8| curve_xy(width, height, temp, speed);
 
     if let Some((first_temp, first_speed)) = state.points.first().copied() {
@@ -705,39 +729,20 @@ fn draw_curve_preview(ctx: &Context, width: f64, height: f64, state: &CurvePrevi
     draw_label(
         ctx,
         pad_left + plot_w / 2.0,
-        height - 5.0,
-        "Temperature (°C) · straight segments are visual only",
+        height - 7.0,
+        "Temperature (°C) · visual guide only",
         10.0,
         (1.0, 1.0, 1.0),
         0.72,
     );
     draw_label(
         ctx,
-        13.0,
+        21.0,
         pad_top + plot_h / 2.0,
-        "Fan %",
+        "Fan duty (%)",
         10.0,
         (1.0, 1.0, 1.0),
         0.72,
-    );
-
-    draw_label(
-        ctx,
-        pad_left + plot_w / 2.0,
-        height - 10.0,
-        "Temperature (C)",
-        11.0,
-        (1.0, 1.0, 1.0),
-        0.58,
-    );
-    draw_label(
-        ctx,
-        20.0,
-        pad_top + plot_h / 2.0,
-        "Fan %",
-        11.0,
-        (1.0, 1.0, 1.0),
-        0.58,
     );
 }
 

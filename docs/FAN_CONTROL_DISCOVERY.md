@@ -115,14 +115,16 @@ in-process; firmware reboot behavior remains the final safety boundary.
 ## Safety validation and remaining hardware work
 
 - Shared validation enforces exact point count, temperature and percentage bounds, strictly
-  increasing temperatures, non-decreasing duty, and conservative high-temperature floors.
+  increasing temperatures, and non-decreasing duty. High-temperature and terminal duty floors come
+  only from an exact reviewed hardware record; no universal ASUS minimum is assumed.
 - Authorized provider writes are serialized. Discovery reads the complete layout before each write; each
   staged value is read back, enable happens last, and any failure invokes Auto reset.
 - Before either route, the runtime identity must exactly match an approved model/board/BIOS/kernel/
   driver/channel record. The daemon tries the unprivileged provider first and falls back only on `PermissionDenied`.
   Unsupported or unsafe mappings never invoke the helper.
 - The UI distinguishes direct, authorization-required, authorization-denied, helper-missing,
-  unsafe/read-only, telemetry-only, and unsupported states. Curve Apply is enabled only when an
+  physical-validation-required, unsafe/read-only, telemetry-only, and unsupported states. Helper
+  category readiness does not override physical validation. Curve Apply is enabled only when an
   actionable route exists and the selected local draft is both dirty and valid.
 - Cooling provides semantic CPU/GPU/Mid channel tabs when present, eight-point numeric and
   drag/keyboard editing, neighbor clamping, selected-channel import/Auto actions, and no hardware
@@ -142,6 +144,11 @@ in-process; firmware reboot behavior remains the final safety boundary.
   unavailable. This does not validate Apply or Auto on hardware.
 - Remaining hardware work is the supervised matrix below, especially real sysfs rollback behavior,
   helper interruption, suspend/resume, and firmware ownership interactions.
+- Thermal monitoring is owned by the session daemon while it is running. Temperature samples do not
+  expose independent per-sensor ages, fan-stall detection has no target-specific validated threshold,
+  and the root helper recovers armed channels on lifecycle events rather than running an independent
+  thermal watchdog. The `/run` recovery marker is volatile across reboot; reboot recovery behavior
+  is not claimed. These gaps keep custom Apply blocked pending supervised validation and follow-up.
 
 ## Hysteresis research outcome
 

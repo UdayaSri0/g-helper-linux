@@ -33,6 +33,13 @@ Detection is not authorization. Every control surface must keep these dimensions
 - `can_apply`: the selected operation has a safe direct or typed privileged route
 - `reason`: a stable reason code, with explanatory UI text layered above it
 
+For ASUS fan curves, helper readiness is not write approval. It reports that the compatible helper
+advertises the fan operation category; custom Apply additionally requires an exact reviewed
+physical-validation record for the model, board, BIOS, kernel, driver, and semantic fan channel.
+With no matching record, the UI reports **Physical validation required** even when the helper is
+ready, and Apply remains disabled. A stale diagnostic snapshot may show helper readiness as false;
+refreshing diagnostics re-probes the non-authorizing capability list.
+
 Opening or refreshing Setup & Access performs only non-authorizing probes. It must not produce a
 PolicyKit dialog. Authentication is requested only by an explicit Apply action. A CPU authorization
 probe does not authorize battery, fan, or lighting operations; each domain retains its own last
@@ -292,6 +299,31 @@ direct-user-write state, fallback suitability, risk, and implementation decision
 | Performance profile | `asusd` | External service policy | Yes, `asusd` | No | No | Medium | Keep asusd authoritative |
 | Persistent configuration | per-user XDG file | No | No | Yes | No | Low | Atomic user-session write only |
 | Login/autostart integration | per-user desktop/XDG integration | No | No | Yes | No | Low | Never route through the root helper |
+
+### Target status and current blockers
+
+This table separates read support from write authorization. “No physical record” is an explicit
+status where the repository requires hardware evidence; it is not a request for wider permissions.
+
+| Operation | Backend and read capability | Write route and authorization | Physical-validation status / blocker |
+| --- | --- | --- | --- |
+| CPU turbo, frequency limits, governors, EPP, core online | CPU sysfs discovery and telemetry | Direct when the endpoint is writable; otherwise typed CPU helper and `cpu.control` PolicyKit only on Apply | Implemented and fixture-tested; target-specific physical write outcome not recorded |
+| Battery charge limit | asusd first; standard `charge_control_end_threshold` fallback | Direct when permitted; otherwise typed battery helper and `battery.control` PolicyKit only on Apply | Implemented and fixture-tested; no physical write validation claim |
+| Keyboard brightness | asusd, approved LED sysfs endpoint, then canonical typed helper | Direct where possible; helper uses the lighting action only on explicit Apply | Implemented; physical target write validation remains outstanding |
+| Aura RGB/effects | asusd contract or exact native G615JMR HID discovery | asusd policy when that provider owns the feature; native helper rejects before PolicyKit/HID pending validation | Native write blocked for safety; detected interface alone is not validated control |
+| Performance profile | optional asusd profile API | asusd owns authorization and the write; no helper fallback | Target has no asusd; kernel `platform_profile` is available read-only with `quiet balanced performance`, but this app has no verified write provider for it |
+| GPU mode | optional supergfxd API | supergfxd only; no helper or direct PCI/ACPI fallback | supergfxd absent on target; unavailable until the provider is installed |
+| Fan RPM | dynamic hwmon telemetry | No write path | Read-only telemetry; unknown ACPI fan remains unmapped |
+| ASUS fan curve | dynamically mapped ASUS WMI eight-point ABI; readable firmware state | Direct or typed `fans.control` helper only after exact record match; Apply authentication begins only after that safety gate | Target has no exact approved physical record; custom Apply remains blocked. Current helper readiness is true and separate from this gate |
+| Fan Auto/recovery | verified ASUS WMI Auto endpoint and root-owned recovery marker | Explicit Auto uses the fan action; armed recovery uses non-interactive `fans.recover` | Software recovery is tested; target Auto restoration and reboot behavior are not physically validated; `/run` marker is volatile |
+| Manual fan %, RPM target, sync, boost | Generic candidates are diagnostic only | No authorized write route exists | Unsupported; do not unlock from helper presence |
+| Storage operations | Storage discovery and diagnostics | Execution methods remain disabled; no helper route is enabled | Read-only boundary retained; no operation enabled solely by privilege |
+
+On the live 2026-12-10 session, the privileged helper answered API v3, PolicyKit was available, and
+the helper advertised `fans`; `GetFanCaps` reported `helper_ready=true`, `backend_writable=false`,
+`physical_validation_recorded=false`, and `write_support_reason=no_exact_validation_record`. An
+earlier `helper_ready=false` report therefore reflects a pre-refresh or different capability
+snapshot. The production write allowlist remains empty in either case.
 
 ## Sysfs Write Limitations
 

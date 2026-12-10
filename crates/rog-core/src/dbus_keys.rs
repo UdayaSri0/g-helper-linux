@@ -358,6 +358,13 @@ pub mod fan_caps {
     pub const PHYSICAL_VALIDATION_RECORDED: &str = "physical_validation_recorded";
     pub const CUSTOM_CURVE_AUTHORIZED: &str = "custom_curve_authorized";
     pub const RECOVERY_AVAILABLE: &str = "recovery_available";
+    pub const MINIMUM_DUTY_PERCENT: &str = "minimum_duty_percent";
+    pub const MINIMUM_TEMPERATURE_C: &str = "minimum_temperature_c";
+    pub const MAXIMUM_TEMPERATURE_C: &str = "maximum_temperature_c";
+    pub const HIGH_TEMPERATURE_C: &str = "high_temperature_c";
+    pub const HIGH_TEMPERATURE_MINIMUM_DUTY_PERCENT: &str = "high_temperature_minimum_duty_percent";
+    pub const TERMINAL_TEMPERATURE_C: &str = "terminal_temperature_c";
+    pub const TERMINAL_DUTY_PERCENT: &str = "terminal_duty_percent";
     pub const WRITE_SUPPORT_STATE: &str = "write_support_state";
     pub const WRITE_SUPPORT_REASON: &str = "write_support_reason";
     pub const WRITE_SUPPORT_EXPLANATION: &str = "write_support_explanation";

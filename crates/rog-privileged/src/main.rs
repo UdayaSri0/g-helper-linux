@@ -309,9 +309,6 @@ impl PrivilegedService {
                 })
                 .collect(),
         };
-        curve
-            .validate_safe(FanCurvePolicy::verified_asus_write())
-            .map_err(map_fan_error)?;
         let policy = self.fans.fan_write_policy(fan_id).map_err(map_fan_error)?;
         if !policy.custom_curve_authorized {
             return Err(map_fan_error(RogError::NotSupported(format!(
@@ -319,6 +316,9 @@ impl PrivilegedService {
                 policy.explanation, policy.reason
             ))));
         }
+        curve
+            .validate_safe(FanCurvePolicy::verified_asus_write_for(&policy).map_err(map_fan_error)?)
+            .map_err(map_fan_error)?;
         if !self
             .fans
             .list_fans()

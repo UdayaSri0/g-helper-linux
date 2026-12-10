@@ -259,27 +259,7 @@ impl HwmonTelemetryProvider {
                 "the verified fan-curve endpoint requires the typed privileged helper".to_string(),
             ));
         }
-        let mut policy = rog_core::FanCurvePolicy::verified_asus_write();
-        policy.duty_min_percent = authorization.minimum_duty_percent.ok_or_else(|| {
-            RogError::NotSupported(
-                "verified fan-write record has no minimum-duty envelope".to_string(),
-            )
-        })?;
-        policy.temp_min_c = authorization.minimum_temperature_c.ok_or_else(|| {
-            RogError::NotSupported(
-                "verified fan-write record has no minimum-temperature envelope".to_string(),
-            )
-        })?;
-        policy.temp_max_c = authorization.maximum_temperature_c.ok_or_else(|| {
-            RogError::NotSupported(
-                "verified fan-write record has no maximum-temperature envelope".to_string(),
-            )
-        })?;
-        policy.terminal_temp_c = authorization.terminal_temperature_c.ok_or_else(|| {
-            RogError::NotSupported(
-                "verified fan-write record has no terminal-temperature envelope".to_string(),
-            )
-        })?;
+        let policy = rog_core::FanCurvePolicy::verified_asus_write_for(&authorization)?;
         curve.validate_safe(policy)?;
         let domain_matches = matches!(
             (&curve.domain, fan_id),
