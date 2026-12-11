@@ -988,13 +988,15 @@ struct LightingDraft {
 
 fn native_rgb_write_blocked(lighting: &LightingInfo) -> bool {
     lighting.backend_kind == "native-aura-hid"
-        && (!lighting.supports_rgb || native_rgb_validation_required(lighting))
+        && (!lighting_rgb_hardware_supported(lighting) || native_rgb_validation_required(lighting))
 }
 
 fn native_rgb_validation_required(lighting: &LightingInfo) -> bool {
-    lighting.backend_kind == "native-aura-hid"
-        && lighting.supports_rgb
-        && lighting.status == "physical_validation_required"
+    lighting.backend_kind == "native-aura-hid" && lighting.status == "physical_validation_required"
+}
+
+fn lighting_rgb_hardware_supported(lighting: &LightingInfo) -> bool {
+    lighting.supports_rgb || native_rgb_validation_required(lighting)
 }
 
 fn lighting_effect_controls_writable(lighting: &LightingInfo) -> bool {
@@ -1002,7 +1004,7 @@ fn lighting_effect_controls_writable(lighting: &LightingInfo) -> bool {
 }
 
 fn lighting_device_control_label(lighting: &LightingInfo) -> &'static str {
-    if lighting.backend_kind == "native-aura-hid" && !lighting.supports_rgb {
+    if lighting.backend_kind == "native-aura-hid" && !lighting_rgb_hardware_supported(lighting) {
         "RGB unsupported"
     } else if native_rgb_validation_required(lighting) {
         if lighting.supports_brightness && lighting.can_set {
@@ -5789,12 +5791,6 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let mode_title = gtk::Label::new(Some("Cooling Mode"));
     mode_title.set_xalign(0.0);
     mode_title.add_css_class("title-3");
-    let mode_hint = gtk::Label::new(Some(
-        "Controls will be enabled automatically when a supported fan-control backend is detected.",
-    ));
-    mode_hint.set_xalign(0.0);
-    mode_hint.set_wrap(true);
-    mode_hint.add_css_class("dim-label");
     let fan_last_action_label = gtk::Label::new(Some("No fan action applied in this session."));
     fan_last_action_label.set_xalign(0.0);
     fan_last_action_label.set_wrap(true);
@@ -5806,7 +5802,6 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     fan_guardian_label.set_wrap(true);
     fan_guardian_label.add_css_class("fan-panel-note");
     mode_panel.append(&mode_title);
-    mode_panel.append(&mode_hint);
     mode_panel.append(&fan_guardian_label);
     mode_panel.append(&fan_last_action_label);
     hero.append(&mode_panel);
@@ -7578,6 +7573,33 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             &setup_lighting_row,
             &setup_lighting_value,
         );
+        let lighting_access =
+            lighting_privileged_access_state(privileged_status.as_ref(), lighting.as_ref(), &caps);
+        setup_lighting_value.set_text(match lighting_access {
+            AccessUiState::Available | AccessUiState::NotRequired => "Writable",
+            _ => lighting_access.label(),
+        });
+        set_setup_value_status(&setup_lighting_value, lighting_access.css_class());
+        setup_lighting_row.set_subtitle(match lighting_access {
+            AccessUiState::AvailableWithAdministrator => {
+                "The selected keyboard-brightness path requests PolicyKit authorization only when Apply is pressed."
+            }
+            AccessUiState::Authorized => {
+                "Keyboard brightness was authorized for this session."
+            }
+            AccessUiState::AuthorizationDenied => {
+                "Administrator authorization was denied. Apply again to retry."
+            }
+            AccessUiState::ReadOnly => {
+                "Keyboard brightness is readable, but the selected path has no available write permission."
+            }
+            AccessUiState::UnsupportedHardware => {
+                "No supported keyboard-brightness interface was detected."
+            }
+            AccessUiState::Unavailable => "The keyboard-brightness write path is unavailable.",
+            AccessUiState::Checking => "Checking keyboard-brightness write readiness.",
+            _ => "The selected keyboard-brightness backend accepts writes for this user.",
+        });
         update_setup_permission_row(
             &setup_status,
             PermissionKind::FanControls,
@@ -7664,12 +7686,15 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             &caps.kbd_backlight_access,
         );
         if let Some(lighting) = lighting.as_ref() {
-            setup_rgb_support_value.set_text(if lighting.supports_rgb {
+            let rgb_hardware_supported = lighting_rgb_hardware_supported(lighting);
+            setup_rgb_support_value.set_text(if rgb_hardware_supported {
                 "Available"
             } else {
                 "Unsupported"
             });
-            setup_rgb_support_row.set_subtitle(if lighting.supports_rgb {
+            setup_rgb_support_row.set_subtitle(if native_rgb_validation_required(lighting) {
+                "Verified native Aura RGB hardware is detected; writes remain blocked pending exact-hardware physical validation."
+            } else if rgb_hardware_supported {
                 "The selected backend reports single-target RGB hardware support."
             } else {
                 "The selected backend does not report RGB hardware support."
@@ -7703,7 +7728,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             setup_lighting_service_row.set_subtitle(&lighting_readiness_message(lighting));
             setup_rgb_writes_value.set_text(if native_rgb_validation_required(lighting) {
                 "Physical validation required"
-            } else if !lighting.supports_rgb {
+            } else if !rgb_hardware_supported {
                 "Unsupported"
             } else if lighting.supports_rgb && lighting.can_set {
                 if lighting.authorization_required {
@@ -13541,7 +13566,7 @@ fn lighting_apply_subtitle(
 
 fn lighting_rgb_subtitle(lighting: Option<&LightingInfo>, access: &FeatureAvailability) -> String {
     if let Some(lighting) = lighting {
-        if lighting.supports_rgb {
+        if lighting_rgb_hardware_supported(lighting) {
             if native_rgb_validation_required(lighting) {
                 "RGB hardware is detected, but native RGB writes require approved physical validation for this exact hardware."
                     .to_string()
@@ -19463,9 +19488,11 @@ mod tests {
         );
         map.insert(
             dbus_keys::lighting::SUPPORTS_RGB.to_string(),
-            OwnedValue::from(true),
+            OwnedValue::from(false),
         );
         let native = lighting_from_dbus(map).expect("native lighting state should decode");
+        assert!(!native.supports_rgb);
+        assert!(lighting_rgb_hardware_supported(&native));
         let draft = LightingDraft {
             brightness: 2,
             mode: "Static".to_string(),
@@ -19477,6 +19504,10 @@ mod tests {
         };
 
         assert!(native_rgb_write_blocked(&native));
+        assert_eq!(
+            lighting_device_control_label(&native),
+            "Keyboard brightness only · RGB validation required"
+        );
         assert!(!lighting_effect_controls_writable(&native));
         assert!(native.supports_brightness && native.can_set);
         let pending = draft.to_pending(&native);
@@ -19533,8 +19564,9 @@ mod tests {
         assert_eq!(lighting_device_control_label(&asusd), "Available");
         let mut unsupported_native = native.clone();
         unsupported_native.supports_rgb = false;
-        assert!(!native_rgb_validation_required(&unsupported_native));
         unsupported_native.status = "rgb_unsupported".to_string();
+        assert!(!native_rgb_validation_required(&unsupported_native));
+        assert!(!lighting_rgb_hardware_supported(&unsupported_native));
         assert_eq!(
             lighting_device_control_label(&unsupported_native),
             "RGB unsupported"
