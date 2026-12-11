@@ -16,9 +16,13 @@ Gate A was completed with the reviewed Phase 3B `amd64` package at version
 installed package identity were verified. Runtime read-only acceptance passed, but final GUI
 acceptance remains incomplete because the installed UI labels detected native Aura RGB as
 unsupported and labels keyboard brightness writable despite its Apply-time authorization route.
-The follow-up source correction is commit `9c7f66065ffd4009cac41ab91f45c72e2091812c`; it has not
-been packaged or installed. Do not proceed to Gate C until this acceptance discrepancy is resolved
-and the required separate approval is obtained. The exact v0.5.0 rollback
+The corrected source was packaged as candidate `0.5.0+phase3b.20261211.4`, SHA-256
+`0c4e3fad13048bd258abffca6de2221c7bcb04a2891988a4198f5f9a6589e865`, from source commit
+`ddff56f876962d83edf5aa807049125c2040aa48`. Package validation passed; the candidate is not
+installed and requires separate approval. Before installation, repeat the root-only recovery-marker
+inspection and stop unless it reports `MARKER_ABSENT`. After approved installation, finish the three
+targeted GUI checks described in the Phase 3B acceptance record. Do not proceed to Gate C until
+those checks pass and separate Gate C approval is obtained. The exact v0.5.0 rollback
 package retained outside this repository is SHA-256
 `fd9819f40e2e68d6886294d78500c3d4d3045a713d63d31e69f5ccf980ea78e9`. It is the official v0.5.0
 asset from the [official v0.5.0 release](https://github.com/UdayaSri0/g-helper-linux/releases/tag/v0.5.0),
@@ -27,16 +31,18 @@ authorize reinstalling either package; verify hashes and package metadata before
 operation. A source change requires a separately versioned candidate and separate installation
 approval.
 
-## Gate A — completed candidate installation
+## Gate A — `.4` candidate installation (pending separate approval)
 
-The owner separately approved and installed the Phase 3B candidate. For future package operations,
-confirm candidate and rollback identities first:
+Candidate `.4` was built from source commit `ddff56f876962d83edf5aa807049125c2040aa48` and
+passed package validation. It is not installed. Verify candidate and rollback identities, and obtain
+separate owner approval before using the candidate installation command:
 
 ```sh
-sha256sum /path/to/rog-helper_0.5.0+phase3b.20261211.1_amd64.deb \
+sha256sum /path/to/rog-helper_0.5.0+phase3b.20261211.4_amd64.deb \
   /path/to/rog-helper_0.5.0_amd64.rollback.deb
-dpkg-deb --field /path/to/rog-helper_0.5.0+phase3b.20261211.1_amd64.deb Package Version Architecture
+dpkg-deb --field /path/to/rog-helper_0.5.0+phase3b.20261211.4_amd64.deb Package Version Architecture
 dpkg-deb --field /path/to/rog-helper_0.5.0_amd64.rollback.deb Package Version Architecture
+sudo apt install /path/to/rog-helper_0.5.0+phase3b.20261211.4_amd64.deb
 ```
 
 If a separately approved rollback becomes necessary, use the exact retained official package:
