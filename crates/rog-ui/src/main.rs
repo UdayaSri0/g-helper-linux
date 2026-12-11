@@ -19487,6 +19487,22 @@ mod tests {
             OwnedValue::from(true),
         );
         map.insert(
+            dbus_keys::lighting::DIRECT_WRITABLE.to_string(),
+            OwnedValue::from(false),
+        );
+        map.insert(
+            dbus_keys::lighting::PRIVILEGED_WRITABLE.to_string(),
+            OwnedValue::from(true),
+        );
+        map.insert(
+            dbus_keys::lighting::AUTHORIZATION_REQUIRED.to_string(),
+            OwnedValue::from(true),
+        );
+        map.insert(
+            dbus_keys::lighting::AUTHORIZATION.to_string(),
+            ov("not_checked".to_string()),
+        );
+        map.insert(
             dbus_keys::lighting::SUPPORTS_RGB.to_string(),
             OwnedValue::from(false),
         );
@@ -19504,6 +19520,10 @@ mod tests {
         };
 
         assert!(native_rgb_write_blocked(&native));
+        assert_eq!(
+            lighting_privileged_access_state(None, Some(&native), &DeviceCaps::unknown()),
+            AccessUiState::AvailableWithAdministrator
+        );
         assert_eq!(
             lighting_device_control_label(&native),
             "Keyboard brightness only · RGB validation required"
