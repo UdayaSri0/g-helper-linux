@@ -10,40 +10,27 @@ Previously observed identity: board `G615JMR`, BIOS `G615JMR.320`, Ubuntu 26.10,
 `7.3.0-15-generic` (`7.3.0-15.15`), Core i7-14650HX, and GeForce RTX 5060 Laptop GPU. Re-read all
 identifiers at every gate; a mismatch stops the procedure.
 
-Gate A was completed with the reviewed Phase 3B `amd64` package at version
-`0.5.0+phase3b.20261211.3`, SHA-256
-`cef48a6c7e43d4aa35b4f14dc7117ba8705424b5688be5e670f0ed8e68249bde`. Package integrity and
-installed package identity were verified. Runtime read-only acceptance passed, but final GUI
-acceptance remains incomplete because the installed UI labels detected native Aura RGB as
-unsupported and labels keyboard brightness writable despite its Apply-time authorization route.
-The corrected source was packaged as candidate `0.5.0+phase3b.20261211.4`, SHA-256
-`0c4e3fad13048bd258abffca6de2221c7bcb04a2891988a4198f5f9a6589e865`, from source commit
-`ddff56f876962d83edf5aa807049125c2040aa48`. Package validation passed; the candidate is not
-installed and requires separate approval. Before installation, repeat the root-only recovery-marker
-inspection and stop unless it reports `MARKER_ABSENT`. After approved installation, finish the three
-targeted GUI checks described in the Phase 3B acceptance record. Do not proceed to Gate C until
-those checks pass and separate Gate C approval is obtained. The exact v0.5.0 rollback
-package retained outside this repository is SHA-256
+Gate A passed: the reviewed Phase 3B `amd64` candidate `0.5.0+phase3b.20261211.4` is installed.
+Its SHA-256 is `0c4e3fad13048bd258abffca6de2221c7bcb04a2891988a4198f5f9a6589e865`, built from source
+commit `ddff56f876962d83edf5aa807049125c2040aa48`. The official v0.5.0 rollback package retained
+outside this repository has SHA-256
 `fd9819f40e2e68d6886294d78500c3d4d3045a713d63d31e69f5ccf980ea78e9`. It is the official v0.5.0
 asset from the [official v0.5.0 release](https://github.com/UdayaSri0/g-helper-linux/releases/tag/v0.5.0),
-not a reconstructed package. The package artifacts remain outside this repository. This record does not
-authorize reinstalling either package; verify hashes and package metadata before any later package
-operation. A source change requires a separately versioned candidate and separate installation
-approval.
+not a reconstructed package. Both package hashes and metadata were rechecked; `dpkg -V rog-helper`
+reported no modified package files. A fresh owner-run root-only check reported `MARKER_ABSENT`.
+Read-only runtime checks report compatible helper/API and session daemon, all three recognized ASUS
+channels in enable mode 2, readable curves, current CPU/GPU telemetry, and custom fan writes still
+blocked. Gate B runtime acceptance passed. Targeted visual acceptance of the installed `.4` Cooling,
+Lighting, and Setup & Access pages remains pending; earlier screenshots from `.3` do not prove the
+`.4` presentation. Do not proceed to Gate C until visual checks pass and separate Gate C approval is
+obtained. Package artifacts remain outside this repository. A source change requires a separately
+versioned candidate and separate installation approval.
 
-## Gate A — `.4` candidate installation (pending separate approval)
+## Gate A — `.4` candidate installation (passed)
 
-Candidate `.4` was built from source commit `ddff56f876962d83edf5aa807049125c2040aa48` and
-passed package validation. It is not installed. Verify candidate and rollback identities, and obtain
-separate owner approval before using the candidate installation command:
-
-```sh
-sha256sum /path/to/rog-helper_0.5.0+phase3b.20261211.4_amd64.deb \
-  /path/to/rog-helper_0.5.0_amd64.rollback.deb
-dpkg-deb --field /path/to/rog-helper_0.5.0+phase3b.20261211.4_amd64.deb Package Version Architecture
-dpkg-deb --field /path/to/rog-helper_0.5.0_amd64.rollback.deb Package Version Architecture
-sudo apt install /path/to/rog-helper_0.5.0+phase3b.20261211.4_amd64.deb
-```
+Candidate `.4` was built from source commit `ddff56f876962d83edf5aa807049125c2040aa48`, passed
+package validation, and is installed and verified. No further installation is needed. The rollback
+artifact and its verification are documented above; a separate approval is required before rollback.
 
 If a separately approved rollback becomes necessary, use the exact retained official package:
 
@@ -55,9 +42,9 @@ Package hooks may reload systemd and restart an already-active privileged helper
 and maintainer-script diff first. Do not use `dpkg --force`, change unit files by hand, or install
 the package if the rollback file or the original service state is unavailable.
 
-## Gate B — read-only acceptance
+## Gate B — read-only acceptance (runtime passed; visual evidence pending)
 
-After installation, make no fan changes. Record output and timestamp for:
+Make no fan changes. Record output and timestamp for any remaining read-only checks:
 
 ```sh
 uname -a
@@ -72,12 +59,17 @@ rog-helper sensors
 rog-helper hardware-report
 ```
 
-Confirm API v3 compatibility, helper service state, all three ASUS semantic channels, temperature
-sensor identities and freshness, CPU/GPU/Mid RPM, curve readback, guardian status, recovery-marker
-state, and competing fan-controller ownership. Unknown or stale data blocks progression. Record the
-unidentified `PNP0C0B:00:fan1` separately; do not treat it as another controllable fan. Preserve a
-redacted report without serial numbers. Stop if identity, service/API version, readback, thermal
-telemetry, or recovery readiness differs from the reviewed baseline.
+The owner-provided installation and marker output plus current read-only checks confirm installed
+version and package integrity, marker absence, compatible helper/API, session-daemon reachability,
+the configured 15-second watchdog while active, successful service result with no restarts, recognized
+CPU/GPU/Mid channels in Auto, readable curves, current CPU/GPU samples, and blocked custom writes.
+The helper is on-demand (`Type=dbus`): an inactive service with `Result=success` and zero restarts is
+a normal idle state; availability is checked through the diagnostic call. The owner must still confirm
+the installed `.4` Cooling, Lighting, and Setup & Access screens. Do not infer their appearance from
+screenshots of `.3`. Unknown or stale required telemetry blocks progression. Record the unidentified
+`PNP0C0B:00:fan1` separately; do not treat it as another controllable fan. Preserve a redacted report
+without serial numbers. Stop if identity, service/API version, readback, telemetry, or recovery
+readiness differs from the reviewed baseline.
 
 ## Gate C — separately approved Auto restoration experiment
 
