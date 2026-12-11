@@ -10,13 +10,19 @@ Previously observed identity: board `G615JMR`, BIOS `G615JMR.320`, Ubuntu 26.10,
 `7.3.0-15-generic` (`7.3.0-15.15`), Core i7-14650HX, and GeForce RTX 5060 Laptop GPU. Re-read all
 identifiers at every gate; a mismatch stops the procedure.
 
-Gate A and read-only Gate B were completed with the reviewed Phase 3B `amd64` package at version
-`0.5.0+phase3b.20261211.1`, SHA-256
-`751a41752549e466c15a82c44d1548675d4ddd382bbe41a86d2209da8ef44055`. The exact v0.5.0 rollback
+Gate A was completed with the reviewed Phase 3B `amd64` package at version
+`0.5.0+phase3b.20261211.3`, SHA-256
+`cef48a6c7e43d4aa35b4f14dc7117ba8705424b5688be5e670f0ed8e68249bde`. Package integrity and
+installed package identity were verified. Runtime read-only acceptance passed, but final GUI
+acceptance remains incomplete because the installed UI labels detected native Aura RGB as
+unsupported and labels keyboard brightness writable despite its Apply-time authorization route.
+The follow-up source correction is commit `9c7f66065ffd4009cac41ab91f45c72e2091812c`; it has not
+been packaged or installed. Do not proceed to Gate C until this acceptance discrepancy is resolved
+and the required separate approval is obtained. The exact v0.5.0 rollback
 package retained outside this repository is SHA-256
 `fd9819f40e2e68d6886294d78500c3d4d3045a713d63d31e69f5ccf980ea78e9`. It is the official v0.5.0
 asset from the [official v0.5.0 release](https://github.com/UdayaSri0/g-helper-linux/releases/tag/v0.5.0),
-not a reconstructed package. Both artifacts remain outside this repository. This record does not
+not a reconstructed package. The package artifacts remain outside this repository. This record does not
 authorize reinstalling either package; verify hashes and package metadata before any later package
 operation. A source change requires a separately versioned candidate and separate installation
 approval.
