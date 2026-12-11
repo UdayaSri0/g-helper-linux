@@ -988,7 +988,13 @@ struct LightingDraft {
 
 fn native_rgb_write_blocked(lighting: &LightingInfo) -> bool {
     lighting.backend_kind == "native-aura-hid"
-        && (!lighting.supports_rgb || lighting.status == "physical_validation_required")
+        && (!lighting.supports_rgb || native_rgb_validation_required(lighting))
+}
+
+fn native_rgb_validation_required(lighting: &LightingInfo) -> bool {
+    lighting.backend_kind == "native-aura-hid"
+        && lighting.supports_rgb
+        && lighting.status == "physical_validation_required"
 }
 
 fn lighting_effect_controls_writable(lighting: &LightingInfo) -> bool {
@@ -998,9 +1004,7 @@ fn lighting_effect_controls_writable(lighting: &LightingInfo) -> bool {
 fn lighting_device_control_label(lighting: &LightingInfo) -> &'static str {
     if lighting.backend_kind == "native-aura-hid" && !lighting.supports_rgb {
         "RGB unsupported"
-    } else if lighting.backend_kind == "native-aura-hid"
-        && lighting.status == "physical_validation_required"
-    {
+    } else if native_rgb_validation_required(lighting) {
         if lighting.supports_brightness && lighting.can_set {
             "Keyboard brightness only · RGB validation required"
         } else {
@@ -7697,26 +7701,20 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 "Unavailable"
             });
             setup_lighting_service_row.set_subtitle(&lighting_readiness_message(lighting));
-            setup_rgb_writes_value.set_text(
-                if lighting.backend_kind == "native-aura-hid"
-                    && lighting.status == "physical_validation_required"
-                {
-                    "Physical validation required"
-                } else if !lighting.supports_rgb {
-                    "Unsupported"
-                } else if lighting.supports_rgb && lighting.can_set {
-                    if lighting.authorization_required {
-                        "Authentication required on Apply"
-                    } else {
-                        "Available"
-                    }
+            setup_rgb_writes_value.set_text(if native_rgb_validation_required(lighting) {
+                "Physical validation required"
+            } else if !lighting.supports_rgb {
+                "Unsupported"
+            } else if lighting.supports_rgb && lighting.can_set {
+                if lighting.authorization_required {
+                    "Authentication required on Apply"
                 } else {
-                    "Unavailable"
-                },
-            );
-            setup_rgb_writes_row.set_subtitle(if lighting.backend_kind == "native-aura-hid"
-                && lighting.status == "physical_validation_required"
-            {
+                    "Available"
+                }
+            } else {
+                "Unavailable"
+            });
+            setup_rgb_writes_row.set_subtitle(if native_rgb_validation_required(lighting) {
                 "The detected native Aura RGB path remains blocked until this exact hardware has approved physical validation."
             } else if lighting.authorization_required && lighting.can_set
             {
@@ -13505,7 +13503,7 @@ fn lighting_brightness_subtitle(
 
 fn lighting_mode_subtitle(lighting: Option<&LightingInfo>, access: &FeatureAvailability) -> String {
     if let Some(lighting) = lighting {
-        if native_rgb_write_blocked(lighting) {
+        if native_rgb_validation_required(lighting) {
             "Native Aura effects remain blocked until this exact hardware has approved physical validation."
                 .to_string()
         } else if lighting.can_set {
@@ -13544,9 +13542,7 @@ fn lighting_apply_subtitle(
 fn lighting_rgb_subtitle(lighting: Option<&LightingInfo>, access: &FeatureAvailability) -> String {
     if let Some(lighting) = lighting {
         if lighting.supports_rgb {
-            if lighting.backend_kind == "native-aura-hid"
-                && lighting.status == "physical_validation_required"
-            {
+            if native_rgb_validation_required(lighting) {
                 "RGB hardware is detected, but native RGB writes require approved physical validation for this exact hardware."
                     .to_string()
             } else if lighting.can_set {
@@ -19536,8 +19532,9 @@ mod tests {
         );
         assert_eq!(lighting_device_control_label(&asusd), "Available");
         let mut unsupported_native = native.clone();
-        unsupported_native.status = "rgb_unsupported".to_string();
         unsupported_native.supports_rgb = false;
+        assert!(!native_rgb_validation_required(&unsupported_native));
+        unsupported_native.status = "rgb_unsupported".to_string();
         assert_eq!(
             lighting_device_control_label(&unsupported_native),
             "RGB unsupported"
