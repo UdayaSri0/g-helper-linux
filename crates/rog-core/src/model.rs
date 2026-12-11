@@ -352,6 +352,8 @@ pub struct FanWritePolicyDecision {
     #[serde(default)]
     pub minimum_active_rpm: Option<u32>,
     #[serde(default)]
+    pub sensor_minimum_temperature_c: Option<u8>,
+    #[serde(default)]
     pub temperature_sensor_id: Option<String>,
 }
 

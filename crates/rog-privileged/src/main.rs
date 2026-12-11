@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -597,6 +598,7 @@ impl PrivilegedService {
             || policy.terminal_temperature_c.is_none()
             || policy.high_temperature_c.is_none()
             || policy.minimum_active_rpm.is_none()
+            || policy.sensor_minimum_temperature_c.is_none()
             || policy.temperature_sensor_id.is_none()
         {
             return false;
@@ -611,16 +613,20 @@ impl PrivilegedService {
                     .get(sensor_id)
                     .copied()
             });
-        temperature.is_some_and(|value| value.is_finite() && (0.0..=150.0).contains(&value))
-            && self.fans.list_fans().ok().is_some_and(|fans| {
-                fans.iter().any(|fan| {
-                    fan.id == fan_id
-                        && fan.supports_curve
-                        && fan.rpm_readable
-                        && fan.current_rpm.is_some()
-                        && fan.freshness == "fresh"
-                })
+        temperature.is_some_and(|value| {
+            value.is_finite()
+                && policy
+                    .sensor_minimum_temperature_c
+                    .is_some_and(|minimum| (f32::from(minimum)..=150.0).contains(&value))
+        }) && self.fans.list_fans().ok().is_some_and(|fans| {
+            fans.iter().any(|fan| {
+                fan.id == fan_id
+                    && fan.supports_curve
+                    && fan.rpm_readable
+                    && fan.current_rpm.is_some()
+                    && fan.freshness == "fresh"
             })
+        })
     }
 
     fn fan_guardian_observation(&self) -> CoolingObservation {
@@ -703,9 +709,11 @@ fn evaluate_fan_guardian_observation(
                 temperatures_available = false;
                 continue;
             };
-            let (Some(high_temperature), Some(minimum_rpm)) =
-                (policy.high_temperature_c, policy.minimum_active_rpm)
-            else {
+            let (Some(high_temperature), Some(minimum_rpm), Some(minimum_sensor_temperature)) = (
+                policy.high_temperature_c,
+                policy.minimum_active_rpm,
+                policy.sensor_minimum_temperature_c,
+            ) else {
                 valid = false;
                 temperatures_available = false;
                 continue;
@@ -720,7 +728,10 @@ fn evaluate_fan_guardian_observation(
             }
             let temperature = temperatures.and_then(|samples| samples.get(sensor_id).copied());
             let observed_temperature = match temperature {
-                Some(value) if value.is_finite() && (0.0..=150.0).contains(&value) => {
+                Some(value)
+                    if value.is_finite()
+                        && (f32::from(minimum_sensor_temperature)..=150.0).contains(&value) =>
+                {
                     terminal_crossed |= value >= f32::from(limit);
                     Some(value)
                 }
@@ -1798,6 +1809,111 @@ where
     OwnedValue::try_from(value.into()).expect("OwnedValue conversion should succeed")
 }
 
+fn systemd_notify_address(socket: &OsStr) -> std::io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = socket.as_bytes();
+    let abstract_socket = path.first() == Some(&b'@');
+    if path.is_empty() || path.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid systemd notification socket path",
+        ));
+    }
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let path_offset = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    let path_capacity = address.sun_path.len();
+    let bytes = if abstract_socket { &path[1..] } else { path };
+    let path_length = bytes.len() + usize::from(!abstract_socket);
+    if bytes.is_empty() || path_length > path_capacity {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "systemd notification socket path is too long",
+        ));
+    }
+    if abstract_socket {
+        for (index, byte) in bytes.iter().enumerate() {
+            address.sun_path[index + 1] = *byte as libc::c_char;
+        }
+    } else {
+        for (index, byte) in bytes.iter().enumerate() {
+            address.sun_path[index] = *byte as libc::c_char;
+        }
+    }
+    Ok((address, (path_offset + path_length) as libc::socklen_t))
+}
+
+fn send_systemd_notification(socket_path: &OsStr, payload: &str) -> std::io::Result<()> {
+    use std::os::fd::FromRawFd;
+
+    if payload.is_empty() || payload.as_bytes().contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid systemd notification payload",
+        ));
+    }
+    let (address, address_length) = systemd_notify_address(socket_path)?;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let socket = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let sent = unsafe {
+        libc::sendto(
+            std::os::fd::AsRawFd::as_raw_fd(&socket),
+            payload.as_ptr().cast(),
+            payload.len(),
+            libc::MSG_NOSIGNAL,
+            (&address as *const libc::sockaddr_un).cast(),
+            address_length,
+        )
+    };
+    if sent < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if sent as usize != payload.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "short systemd notification write",
+        ));
+    }
+    Ok(())
+}
+
+fn configured_watchdog_socket(
+    watchdog_usec: Option<&OsStr>,
+    notify_socket: Option<&OsStr>,
+) -> std::io::Result<Option<std::ffi::OsString>> {
+    let Some(watchdog_usec) = watchdog_usec else {
+        return Ok(None);
+    };
+    if watchdog_usec
+        .to_str()
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_none_or(|value| value == 0)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid systemd watchdog interval",
+        ));
+    }
+    let socket = notify_socket.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "systemd watchdog is configured without NOTIFY_SOCKET",
+        )
+    })?;
+    systemd_notify_address(socket)?;
+    Ok(Some(socket.to_os_string()))
+}
+
+fn guardian_poll_interval(period: Duration) -> tokio::time::Interval {
+    let mut tick = interval(period);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -1808,6 +1924,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let service = PrivilegedService::new();
+    let watchdog_socket = configured_watchdog_socket(
+        std::env::var_os("WATCHDOG_USEC").as_deref(),
+        std::env::var_os("NOTIFY_SOCKET").as_deref(),
+    )
+    .context("configure systemd watchdog")?;
     if let Err(error) = service.restore_fans_if_armed() {
         // Keep the marker and bring the service online so recovery can be
         // retried if the hwmon backend was only temporarily absent.
@@ -1891,12 +2012,23 @@ async fn main() -> anyhow::Result<()> {
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
-    let mut guardian_tick = interval(Duration::from_secs(1));
+    let mut guardian_tick = guardian_poll_interval(Duration::from_secs(1));
     let mut idle_check = interval(Duration::from_secs(15));
+    let mut watchdog_warning_reported = false;
     loop {
         tokio::select! {
             _ = guardian_tick.tick() => {
                 idle_service.run_fan_guardian();
+                if let Some(socket) = watchdog_socket.as_deref() {
+                    match send_systemd_notification(socket, "WATCHDOG=1") {
+                        Ok(()) => watchdog_warning_reported = false,
+                        Err(error) if !watchdog_warning_reported => {
+                            warn!("systemd watchdog notification failed; service will be restarted if the guardian does not recover: {error}");
+                            watchdog_warning_reported = true;
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
             signal = shutdown_signal() => {
                 signal.context("listen for shutdown signal")?;
@@ -2127,6 +2259,74 @@ mod tests {
     fn helper_advertises_only_implemented_write_categories() {
         let (_, categories) = PrivilegedCapabilities::implemented_controls().encode();
         assert_eq!(categories, vec!["cpu", "battery", "fans", "lighting"]);
+    }
+
+    #[test]
+    fn watchdog_notification_reaches_configured_systemd_socket() {
+        let socket_path = std::env::temp_dir().join(format!(
+            "rog-helper-watchdog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let receiver = std::os::unix::net::UnixDatagram::bind(&socket_path).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        send_systemd_notification(socket_path.as_os_str(), "WATCHDOG=1").unwrap();
+        let mut payload = [0; 32];
+        let count = receiver.recv(&mut payload).unwrap();
+        assert_eq!(&payload[..count], b"WATCHDOG=1");
+        drop(receiver);
+        fs::remove_file(socket_path).unwrap();
+    }
+
+    #[test]
+    fn watchdog_socket_requires_a_valid_systemd_watchdog_configuration() {
+        use std::ffi::OsStr;
+
+        assert!(configured_watchdog_socket(None, None).unwrap().is_none());
+        assert!(
+            configured_watchdog_socket(Some(OsStr::new("0")), Some(OsStr::new("/tmp/x"))).is_err()
+        );
+        assert!(configured_watchdog_socket(Some(OsStr::new("15000000")), None).is_err());
+        assert!(
+            configured_watchdog_socket(Some(OsStr::new("15000000")), Some(OsStr::new(""))).is_err()
+        );
+        assert_eq!(
+            configured_watchdog_socket(
+                Some(OsStr::new("15000000")),
+                Some(OsStr::new("/tmp/notify"))
+            )
+            .unwrap(),
+            Some(std::ffi::OsString::from("/tmp/notify"))
+        );
+    }
+
+    #[test]
+    fn systemd_notify_address_handles_abstract_sockets_and_rejects_invalid_paths() {
+        let (abstract_address, abstract_length) =
+            systemd_notify_address(std::ffi::OsStr::new("@rog-helper-test")).unwrap();
+        assert_eq!(abstract_address.sun_path[0], 0);
+        assert!(abstract_length as usize > std::mem::offset_of!(libc::sockaddr_un, sun_path));
+        assert!(systemd_notify_address(std::ffi::OsStr::new("@")).is_err());
+        assert!(systemd_notify_address(std::ffi::OsStr::new("/tmp/\0bad")).is_err());
+        assert!(
+            systemd_notify_address(std::ffi::OsStr::new(&format!("/{}", "x".repeat(150)))).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_guardian_interval_does_not_bunch_missed_recovery_ticks() {
+        let mut tick = guardian_poll_interval(Duration::from_millis(20));
+        tick.tick().await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        tick.tick().await;
+        let resumed_at = Instant::now();
+        tick.tick().await;
+        assert!(resumed_at.elapsed() >= Duration::from_millis(15));
     }
 
     #[test]
@@ -2508,6 +2708,7 @@ mod tests {
             high_temperature_c: Some(80),
             terminal_temperature_c: Some(95),
             minimum_active_rpm: Some(500),
+            sensor_minimum_temperature_c: Some(5),
             temperature_sensor_id: Some("coretemp:device0:temp1_input".to_string()),
             ..rog_core::FanWritePolicyDecision::default()
         };
@@ -2558,6 +2759,26 @@ mod tests {
         assert!(!observation.cooling_expected);
         assert!(!observation.fan_stall_detected);
         assert!(!observation.terminal_temperature_reached);
+        assert!(
+            evaluate_fan_guardian_observation(
+                &armed,
+                Some(&[zero_rpm_fan.clone()]),
+                Some(&readings),
+                Some(Duration::from_millis(10)),
+            )
+            .temperatures_available
+        );
+
+        let invalid_sensor_readings =
+            std::collections::BTreeMap::from([("coretemp:device0:temp1_input".to_string(), 0.0)]);
+        let invalid_sensor = evaluate_fan_guardian_observation(
+            &armed,
+            Some(&[zero_rpm_fan.clone()]),
+            Some(&invalid_sensor_readings),
+            Some(Duration::from_millis(10)),
+        );
+        assert!(!invalid_sensor.temperatures_available);
+        assert!(!invalid_sensor.identity_verified);
 
         let high_readings =
             std::collections::BTreeMap::from([("coretemp:device0:temp1_input".to_string(), 85.0)]);

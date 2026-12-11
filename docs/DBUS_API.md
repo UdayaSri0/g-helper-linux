@@ -461,7 +461,9 @@ Fan policy diagnostics distinguish `curve_abi_detected`, `fan_curve_readable`, `
 to fail-closed values. When an exact approved record matches, optional `minimum_duty_percent`,
 `minimum_temperature_c`, `maximum_temperature_c`, `high_temperature_c`,
 `high_temperature_minimum_duty_percent`, `terminal_temperature_c`, `terminal_duty_percent`,
-`minimum_active_rpm`, and `temperature_sensor_id` expose that record's curve and guardian envelope.
+`minimum_active_rpm`, `sensor_minimum_temperature_c`, and `temperature_sensor_id` expose that
+record's curve and guardian envelope. The sensor floor is hardware-specific evidence used to reject
+invalid low readings; it is not inferred from a universal temperature range.
 They are absent when the policy is not physically validated; they are not generic ASUS defaults.
 
 Each fan map includes:

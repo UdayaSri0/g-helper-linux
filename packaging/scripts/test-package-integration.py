@@ -68,6 +68,13 @@ class PackageIntegration(unittest.TestCase):
         self.assertIn("sudo packaging/scripts/test-deb-dpkg-lifecycle.py", workflow)
         self.assertTrue(os.access(ROOT / "packaging/scripts/test-deb-dpkg-lifecycle.py", os.X_OK))
 
+    def test_privileged_service_has_watchdog_and_restart_rate_limits(self):
+        unit = (ROOT / "packaging/systemd-system/rog-helper-privileged.service").read_text()
+        self.assertIn("WatchdogSec=15s", unit)
+        self.assertIn("RestartSec=5s", unit)
+        self.assertIn("StartLimitIntervalSec=300s", unit)
+        self.assertIn("StartLimitBurst=5", unit)
+
     def test_appimage_ci_smokes_built_bundle_in_isolated_session_and_display(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("dbus-daemon xvfb", workflow)
