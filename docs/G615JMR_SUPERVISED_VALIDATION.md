@@ -17,12 +17,13 @@ outside this repository has SHA-256
 `fd9819f40e2e68d6886294d78500c3d4d3045a713d63d31e69f5ccf980ea78e9`. It is the official v0.5.0
 asset from the [official v0.5.0 release](https://github.com/UdayaSri0/g-helper-linux/releases/tag/v0.5.0),
 not a reconstructed package. Both package hashes and metadata were rechecked; `dpkg -V rog-helper`
-reported no modified package files. A fresh owner-run root-only check reported `MARKER_ABSENT`.
-Read-only runtime checks report compatible helper/API and session daemon, all three recognized ASUS
-channels in enable mode 2, readable curves, current CPU/GPU telemetry, and custom fan writes still
-blocked. Gate B runtime acceptance passed. Targeted visual acceptance of the installed `.4` Cooling,
-Lighting, and Setup & Access pages remains pending; earlier screenshots from `.3` do not prove the
-`.4` presentation. Do not proceed to Gate C until visual checks pass and separate Gate C approval is
+reported no modified package files. The latest owner-provided root check reported `MARKER_ABSENT`,
+but repeat it immediately before Gate C. Current read-only runtime checks report compatible helper/API
+and session daemon, the configured watchdog, all three recognized ASUS channels in enable mode 2,
+readable curves, current CPU/GPU telemetry, and custom fan writes still blocked. Owner-reported `.4`
+screenshots confirm the Cooling overview and upper Lighting and Setup & Access sections. The lower
+Setup & Access Permissions and Hardware Support sections remain unverified. Do not proceed to Gate C
+until those sections are reviewed, the fresh marker check passes, and separate Gate C approval is
 obtained. Package artifacts remain outside this repository. A source change requires a separately
 versioned candidate and separate installation approval.
 
@@ -42,7 +43,7 @@ Package hooks may reload systemd and restart an already-active privileged helper
 and maintainer-script diff first. Do not use `dpkg --force`, change unit files by hand, or install
 the package if the rollback file or the original service state is unavailable.
 
-## Gate B — read-only acceptance (runtime passed; visual evidence pending)
+## Gate B — read-only acceptance (runtime passed; lower Setup & Access review pending)
 
 Make no fan changes. Record output and timestamp for any remaining read-only checks:
 
@@ -59,37 +60,70 @@ rog-helper sensors
 rog-helper hardware-report
 ```
 
-The owner-provided installation and marker output plus current read-only checks confirm installed
-version and package integrity, marker absence, compatible helper/API, session-daemon reachability,
-the configured 15-second watchdog while active, successful service result with no restarts, recognized
-CPU/GPU/Mid channels in Auto, readable curves, current CPU/GPU samples, and blocked custom writes.
-The helper is on-demand (`Type=dbus`): an inactive service with `Result=success` and zero restarts is
-a normal idle state; availability is checked through the diagnostic call. The owner must still confirm
-the installed `.4` Cooling, Lighting, and Setup & Access screens. Do not infer their appearance from
-screenshots of `.3`. Unknown or stale required telemetry blocks progression. Record the unidentified
-`PNP0C0B:00:fan1` separately; do not treat it as another controllable fan. Preserve a redacted report
-without serial numbers. Stop if identity, service/API version, readback, telemetry, or recovery
-readiness differs from the reviewed baseline.
+The installed package is `.4`; package integrity passed. The owner supplied a root-only absent-marker
+result. Current read-only checks confirm compatible helper/API, active session daemon, active privileged
+service with a 15-second watchdog, 5-second restart delay, five starts per 300 seconds, zero restarts,
+and guardian status `firmware_auto`, unarmed, with zero attempts. The current machine reports CPU 60°C,
+GPU 44°C, CPU/GPU/Mid fan RPM 2200/2500/2300, and mode 2 for each recognized ASUS channel. Custom
+curve Apply remains blocked. `Type=dbus` allows normal idle exits; an inactive service with a
+successful result and zero restarts is not by itself a failure. The unidentified ACPI RPM endpoint is
+not controllable. Owner-reported `.4` screenshots visually accept the Cooling overview and upper
+Lighting/Setup sections; the lower Setup & Access Permissions and Hardware Support sections still
+need review. Repeat the root-only marker check before Gate C; unprivileged inspection cannot read the
+root-only `/run/rog-helper` directory.
+
+### Diagnostic caveats found by source review
+
+- The permission matrix's `fan_auto` row reuses custom-curve authorization fields. Because exact
+  physical validation intentionally keeps custom curve writes closed, it reports `can_apply=false`
+  and `privileged_helper_ready=false` even though verified Auto restoration is supported. This is a
+  reporting false negative; it does not gate the Cooling button or helper Auto method. Gate C must
+  rely on fresh helper/API and semantic-channel readiness, not that matrix row.
+- `Keyboard brightness writes: Writable` describes effective Apply capability, while direct sysfs
+  access can be false and PolicyKit is requested on Apply. The UI states the authorization requirement.
+- Lighting diagnostics derive a “no Aura/RGB backend” warning from `supports_rgb=false`, although
+  native Aura is detected and writes are withheld for physical validation. This is stale warning text.
+- A legacy asusd note says profile/charge controls are disabled even when the standard battery
+  threshold fallback is selected and administrator Apply is available. The charge fallback is
+  reported separately and remains validated.
+
+These are diagnostic/reporting defects, not alternate write routes. Do not loosen permissions or the
+physical-validation gate. The fan Auto mismatch is understood for Gate C eligibility, but lower Setup
+screenshots and a fresh root-only marker check remain necessary. Preserve any report in redacted form;
+do not commit serials, hardware UUIDs, or private diagnostic dumps.
 
 ## Gate C — separately approved Auto restoration experiment
 
 Proceed only after Gate B passes and a human separately authorizes this physical test. Reconfirm the
-exact machine, BIOS and kernel; fresh CPU/GPU temperatures and CPU/GPU/Mid RPM; all three semantic
-curve enable states; absent recovery marker; compatible helper; available guardian; and the reviewed
-Auto restoration contract. The current read-only evidence has all three recognized channels in
-driver-reported Auto and the guardian unarmed. Therefore this test can establish only the behavior of
-the recognized Auto restoration request and its subsequent observations; it cannot demonstrate
-recovery from an active custom curve.
+exact machine, BIOS and kernel; fresh CPU/GPU temperatures and all three fan RPMs; enable-mode readback
+2 for CPU/GPU/Mid; an absent recovery marker; compatible, running helper/API; and available guardian.
+The current read-only readings are CPU 60°C, GPU 44°C and CPU/GPU/Mid 2200/2500/2300 RPM, but refresh
+them immediately before the operation.
 
-Use only the existing Cooling page's **Restore Auto / BIOS** action for the recognized ASUS CPU,
-GPU, and Mid channels. Do not issue raw sysfs, EC, ACPI, or arbitrary D-Bus writes. Record the
-operator, approval, timestamps, displayed result, semantic enable-state readback, fresh RPM and
-temperature samples immediately and over the following minutes. Do not call the operation successful
-based only on a returned write or cached driver readback. Stop on identity drift, stale or missing
-required telemetry, unexpected mode/readback, rising temperature, lost guardian/helper readiness, or
-any recovery error. Keep custom Apply blocked. If recovery fails, stop demanding workloads, follow
-the application's critical recovery instructions, and shut down safely if temperatures continue
-rising; preserve the marker and logs for maintainer review.
+For the first, smallest-scope test, select the **CPU** tab in Fan Curve Preview and click **Restore
+Auto / BIOS** once. That selected-channel button queues `SetFanAuto("asus-wmi:cpu")`; it targets only
+the verified ASUS CPU channel. It does not target GPU, Mid, or the unidentified ACPI endpoint. The
+separate Safe Controls **Return to Auto** button queues an empty target and resets every recognized,
+verified ASUS Auto channel; do not use it for this single-channel experiment. Both operations are
+hardware writes even when current mode is already Auto; the implementation does not skip the write.
+
+The session daemon uses the verified hwmon Auto backend and falls back to the typed privileged helper
+when direct access is denied or a marked custom channel is owned. The helper revalidates the semantic
+fan ID and verified endpoint, then requests interactive PolicyKit action
+`io.github.roghelper.fans.control` on the explicit click. It writes the ASUS Auto reset command and
+checks enable readback; the driver is expected to report mode 2 after the command (the fixture also
+accepts 3). A successful method return alone is not physical validation. The whole-set recovery path
+verifies all recorded channels before clearing an armed marker; a selected-channel Auto request
+disarms only that channel after its readback, leaving any other recorded IDs armed. This experiment
+requires the marker absent and must not arm or clear one.
+
+Record operator approval and timestamp, the selected CPU tab, PolicyKit result, displayed operation
+result, CPU mode readback, all three RPMs and CPU/GPU temperatures immediately and over the following
+minutes. Stop on identity drift, stale or missing telemetry, mode other than 2, unexpected RPM loss,
+rising temperature, lost helper/guardian readiness, authorization denial, or operation error. If the
+operation fails, do not retry; stop demanding workloads, preserve recovery state and diagnostics,
+follow critical recovery instructions, and shut down safely if temperatures continue rising. Since all
+fans already report Auto, this test cannot prove recovery from an active custom curve.
 
 ## Gate D — future conservative custom-curve experiment
 
