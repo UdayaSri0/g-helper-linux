@@ -410,15 +410,15 @@ impl CurvePreview {
 }
 
 fn curve_plot_bounds(width: f64, height: f64) -> (f64, f64, f64, f64) {
-    let left = 42.0;
-    let right = 18.0;
-    let top = 22.0;
-    let bottom = 34.0;
+    let left = 58.0;
+    let right = 28.0;
+    let top = 24.0;
+    let bottom = 38.0;
     (
         left,
         top,
-        (width - left - right).max(40.0),
-        (height - top - bottom).max(40.0),
+        (width - left - right).max(1.0),
+        (height - top - bottom).max(1.0),
     )
 }
 
@@ -669,7 +669,7 @@ fn draw_curve_preview(ctx: &Context, width: f64, height: f64, state: &CurvePrevi
         );
         draw_label(
             ctx,
-            22.0,
+            38.0,
             y,
             &(100 - i * 20).to_string(),
             9.0,
@@ -735,15 +735,11 @@ fn draw_curve_preview(ctx: &Context, width: f64, height: f64, state: &CurvePrevi
         (1.0, 1.0, 1.0),
         0.72,
     );
-    draw_label(
-        ctx,
-        21.0,
-        pad_top + plot_h / 2.0,
-        "Fan duty (%)",
-        10.0,
-        (1.0, 1.0, 1.0),
-        0.72,
-    );
+    ctx.save().ok();
+    ctx.translate(14.0, pad_top + plot_h / 2.0);
+    ctx.rotate(-PI / 2.0);
+    draw_label(ctx, 0.0, 0.0, "Fan duty (%)", 10.0, (1.0, 1.0, 1.0), 0.72);
+    ctx.restore().ok();
 }
 
 fn rotor_color(status: RotorStatus) -> Color {
@@ -843,7 +839,7 @@ fn polar(cx: f64, cy: f64, radius: f64, angle: f64) -> (f64, f64) {
 
 #[cfg(test)]
 mod curve_editor_tests {
-    use super::move_curve_point;
+    use super::{curve_plot_bounds, move_curve_point};
 
     fn points() -> Vec<(u8, u8)> {
         vec![
@@ -872,5 +868,16 @@ mod curve_editor_tests {
         let mut curve = points();
         curve.pop();
         assert!(!move_curve_point(&mut curve, 1, 50, 30));
+    }
+
+    #[test]
+    fn graph_plot_reserves_a_left_gutter_for_the_rotated_axis_label() {
+        for (width, height) in [(420.0, 220.0), (360.0, 180.0)] {
+            let (left, top, plot_w, plot_h) = curve_plot_bounds(width, height);
+            assert!(left >= 54.0);
+            assert!(top >= 20.0);
+            assert!(left + plot_w <= width - 16.0);
+            assert!(top + plot_h <= height - 30.0);
+        }
     }
 }

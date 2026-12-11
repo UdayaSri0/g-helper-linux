@@ -10,33 +10,30 @@ Previously observed identity: board `G615JMR`, BIOS `G615JMR.320`, Ubuntu 26.10,
 `7.3.0-15-generic` (`7.3.0-15.15`), Core i7-14650HX, and GeForce RTX 5060 Laptop GPU. Re-read all
 identifiers at every gate; a mismatch stops the procedure.
 
-The Phase 3A development candidate is a locally built `amd64` DEB at version
-`0.5.0+phase3a.20261210.1`, SHA-256
-`1232ab3e2f3e3398e1e5bc192c2ea00985030b714e3c43bdec1cba6406bb6c84`. The exact v0.5.0 rollback
-package is SHA-256
+Gate A and read-only Gate B were completed with the reviewed Phase 3B `amd64` package at version
+`0.5.0+phase3b.20261211.1`, SHA-256
+`751a41752549e466c15a82c44d1548675d4ddd382bbe41a86d2209da8ef44055`. The exact v0.5.0 rollback
+package retained outside this repository is SHA-256
 `fd9819f40e2e68d6886294d78500c3d4d3045a713d63d31e69f5ccf980ea78e9`. It is the official v0.5.0
 asset from the [official v0.5.0 release](https://github.com/UdayaSri0/g-helper-linux/releases/tag/v0.5.0),
-not a reconstructed package. Verify both files against those hashes before
-installation. Keep both artifacts outside the repository and do not install automatically.
+not a reconstructed package. Both artifacts remain outside this repository. This record does not
+authorize reinstalling either package; verify hashes and package metadata before any later package
+operation. A source change requires a separately versioned candidate and separate installation
+approval.
 
-## Gate A — separately approved candidate installation
+## Gate A — completed candidate installation
 
-Before installing, confirm the candidate and rollback package identities:
+The owner separately approved and installed the Phase 3B candidate. For future package operations,
+confirm candidate and rollback identities first:
 
 ```sh
-sha256sum /path/to/rog-helper_0.5.0+phase3a.20261210.1_amd64.deb \
+sha256sum /path/to/rog-helper_0.5.0+phase3b.20261211.1_amd64.deb \
   /path/to/rog-helper_0.5.0_amd64.rollback.deb
-dpkg-deb --field /path/to/rog-helper_0.5.0+phase3a.20261210.1_amd64.deb Package Version Architecture
+dpkg-deb --field /path/to/rog-helper_0.5.0+phase3b.20261211.1_amd64.deb Package Version Architecture
 dpkg-deb --field /path/to/rog-helper_0.5.0_amd64.rollback.deb Package Version Architecture
 ```
 
-Only after a separate human approval, install the candidate:
-
-```sh
-sudo apt install /path/to/rog-helper_0.5.0+phase3a.20261210.1_amd64.deb
-```
-
-Rollback, if needed, uses the exact retained official package:
+If a separately approved rollback becomes necessary, use the exact retained official package:
 
 ```sh
 sudo apt install --allow-downgrades /path/to/rog-helper_0.5.0_amd64.rollback.deb
@@ -72,14 +69,23 @@ telemetry, or recovery readiness differs from the reviewed baseline.
 
 ## Gate C — separately approved Auto restoration experiment
 
-Proceed only after Gate B passes and a human separately authorizes this physical test. Record fresh
-CPU/GPU temperatures and all recognized fan RPM immediately before the test. Use only the existing
-Cooling page's **Restore Auto / BIOS** action for the recognized ASUS CPU, GPU, and Mid channels.
-Do not issue raw sysfs, EC, ACPI, or arbitrary D-Bus writes. Record the displayed result, semantic
-curve enable-state readback, RPM and temperature samples immediately and over the following minutes.
-Require expected Auto readback and plausible observed firmware-controlled RPM behavior. A successful
-write return or cached driver readback alone does not establish firmware acceptance. If readback or
-telemetry is uncertain, stop and keep custom Apply disabled.
+Proceed only after Gate B passes and a human separately authorizes this physical test. Reconfirm the
+exact machine, BIOS and kernel; fresh CPU/GPU temperatures and CPU/GPU/Mid RPM; all three semantic
+curve enable states; absent recovery marker; compatible helper; available guardian; and the reviewed
+Auto restoration contract. The current read-only evidence has all three recognized channels in
+driver-reported Auto and the guardian unarmed. Therefore this test can establish only the behavior of
+the recognized Auto restoration request and its subsequent observations; it cannot demonstrate
+recovery from an active custom curve.
+
+Use only the existing Cooling page's **Restore Auto / BIOS** action for the recognized ASUS CPU,
+GPU, and Mid channels. Do not issue raw sysfs, EC, ACPI, or arbitrary D-Bus writes. Record the
+operator, approval, timestamps, displayed result, semantic enable-state readback, fresh RPM and
+temperature samples immediately and over the following minutes. Do not call the operation successful
+based only on a returned write or cached driver readback. Stop on identity drift, stale or missing
+required telemetry, unexpected mode/readback, rising temperature, lost guardian/helper readiness, or
+any recovery error. Keep custom Apply blocked. If recovery fails, stop demanding workloads, follow
+the application's critical recovery instructions, and shut down safely if temperatures continue
+rising; preserve the marker and logs for maintainer review.
 
 ## Gate D — future conservative custom-curve experiment
 

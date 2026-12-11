@@ -995,6 +995,46 @@ fn lighting_effect_controls_writable(lighting: &LightingInfo) -> bool {
     lighting.can_set && !native_rgb_write_blocked(lighting)
 }
 
+fn lighting_device_control_label(lighting: &LightingInfo) -> &'static str {
+    if lighting.backend_kind == "native-aura-hid" && !lighting.supports_rgb {
+        "RGB unsupported"
+    } else if lighting.backend_kind == "native-aura-hid"
+        && lighting.status == "physical_validation_required"
+    {
+        if lighting.supports_brightness && lighting.can_set {
+            "Keyboard brightness only · RGB validation required"
+        } else {
+            "RGB validation required"
+        }
+    } else if lighting.authorization_required && lighting.can_set {
+        "Available · authentication on Apply"
+    } else if lighting.can_set {
+        "Available"
+    } else {
+        "Unavailable"
+    }
+}
+
+fn battery_limit_backend_description(
+    backend: &str,
+    direct_write: bool,
+    privileged_write: bool,
+) -> &'static str {
+    match (backend, direct_write, privileged_write) {
+        ("power_supply_sysfs", true, _) => {
+            "Standard Linux power-supply charge threshold; changes use direct access."
+        }
+        ("power_supply_sysfs", false, true) => {
+            "Standard Linux power-supply charge threshold; administrator authentication is requested on Apply."
+        }
+        ("power_supply_sysfs", false, false) => {
+            "Standard Linux power-supply threshold detected; writes are unavailable."
+        }
+        ("asusd", _, _) => "Charge-limit changes are provided by the optional asusd service.",
+        _ => "Charge-limit control is unavailable on the detected backend.",
+    }
+}
+
 fn lighting_apply_allowed(
     can_set: bool,
     has_visible_controls: bool,
@@ -3048,7 +3088,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
 
     let battery_charge_group = adw::PreferencesGroup::builder()
         .title("Charging Protection")
-        .description("Charge-limit changes are routed through rog-helperd and asusd.")
+        .description("Checking the detected charge-limit backend…")
         .build();
     let battery_charge_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let battery_charge_spin = gtk::SpinButton::with_range(50.0, 100.0, 5.0);
@@ -3630,7 +3670,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let (setup_cpu_row, setup_cpu_value) =
         setup_pref_row(&setup_permissions_group, "CPU policy writes");
     let (setup_lighting_row, setup_lighting_value) =
-        setup_pref_row(&setup_permissions_group, "Keyboard lighting writes");
+        setup_pref_row(&setup_permissions_group, "Keyboard brightness writes");
     let (setup_fans_row, setup_fans_value) =
         setup_pref_row(&setup_permissions_group, "Fan controls");
     setup_root.append(&setup_permissions_group);
@@ -5774,7 +5814,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     hero_fans_flow.set_max_children_per_line(4);
     hero_fans_flow.set_column_spacing(12);
     hero_fans_flow.set_row_spacing(12);
-    let hero_fan_slots = (0..4)
+    let hero_fan_slots = (0..3)
         .map(|_| {
             let slot = build_fan_visual_slot();
             hero_fans_flow.insert(&slot.root, -1);
@@ -5782,6 +5822,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         })
         .collect::<Vec<_>>();
     hero.append(&hero_fans_flow);
+    let additional_fan_sensors = gtk::Label::new(None);
+    additional_fan_sensors.set_xalign(0.0);
+    additional_fan_sensors.set_wrap(true);
+    additional_fan_sensors.add_css_class("dim-label");
+    additional_fan_sensors.set_visible(false);
+    hero.append(&additional_fan_sensors);
     fans_root.append(&hero);
 
     let fans_controls = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -7651,16 +7697,28 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 "Unavailable"
             });
             setup_lighting_service_row.set_subtitle(&lighting_readiness_message(lighting));
-            setup_rgb_writes_value.set_text(if lighting.supports_rgb && lighting.can_set {
-                if lighting.authorization_required {
-                    "Authentication required on Apply"
+            setup_rgb_writes_value.set_text(
+                if lighting.backend_kind == "native-aura-hid"
+                    && lighting.status == "physical_validation_required"
+                {
+                    "Physical validation required"
+                } else if !lighting.supports_rgb {
+                    "Unsupported"
+                } else if lighting.supports_rgb && lighting.can_set {
+                    if lighting.authorization_required {
+                        "Authentication required on Apply"
+                    } else {
+                        "Available"
+                    }
                 } else {
-                    "Available"
-                }
-            } else {
-                "Unavailable"
-            });
-            setup_rgb_writes_row.set_subtitle(if lighting.authorization_required && lighting.can_set
+                    "Unavailable"
+                },
+            );
+            setup_rgb_writes_row.set_subtitle(if lighting.backend_kind == "native-aura-hid"
+                && lighting.status == "physical_validation_required"
+            {
+                "The detected native Aura RGB path remains blocked until this exact hardware has approved physical validation."
+            } else if lighting.authorization_required && lighting.can_set
             {
                 "Editing is available now; PolicyKit authorizes only the submitted Apply operation."
             } else if lighting.can_set {
@@ -7922,7 +7980,15 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         } else {
             "RPM endpoints"
         };
-        fan_count_label.set_text(&format!("{} {fan_word} detected", fan_state.caps.fan_count));
+        let mapped_asus_channels = fan_state
+            .fans
+            .iter()
+            .filter(|fan| fan.pwm_endpoint_verified && fan.id.starts_with("asus-wmi:"))
+            .count();
+        fan_count_label.set_text(&format!(
+            "{mapped_asus_channels} mapped ASUS channels · {} {fan_word}",
+            fan_state.caps.fan_count
+        ));
         fan_mode_label.set_text(fan_mode_label_text(fan_state.mode));
         mode_profile.set_text(profile.as_deref().unwrap_or("—"));
         mode_gpu.set_text(gpu_mode.as_deref().unwrap_or("—"));
@@ -7931,14 +7997,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             FanControlMode::Unsupported => "—",
             mode => fan_mode_label_text(mode),
         });
-        let mapping_uncertain =
-            fan_state.caps.fan_mapping_confidence != FanMappingConfidence::HardwareLabel;
-        fan_mapping_label.set_text(if mapping_uncertain {
-            "Mapping uncertain"
-        } else {
-            "Mapping OK"
-        });
-        fan_mapping_label.set_visible(mapping_uncertain);
+        fan_mapping_label.set_text(&fan_mapping_status(
+            mapped_asus_channels,
+            fan_state.fans.iter().any(|fan| !fan.pwm_endpoint_verified),
+        ));
+        fan_mapping_label.set_visible(!fan_state.fans.is_empty());
         fan_last_action_label.set_text(
             fan_state
                 .last_action
@@ -8137,6 +8200,17 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             !fan_state.caps.has_individual_fan_control || !fan_state.caps.warnings.is_empty(),
         );
         update_fan_visual_slots(&hero_fan_slots, &fan_state.fans);
+        let additional = fan_state
+            .fans
+            .iter()
+            .filter(|fan| !fan.pwm_endpoint_verified)
+            .map(|fan| format!("{}: {}", fan.label, fan_rpm_text(fan, now_ms())))
+            .collect::<Vec<_>>();
+        additional_fan_sensors.set_text(&format!(
+            "Additional RPM sensors · physical identity unverified: {}",
+            additional.join(" · ")
+        ));
+        additional_fan_sensors.set_visible(!additional.is_empty());
         update_fan_card_slots(&fan_card_slots, &fan_state.fans);
         update_diagnostics_buffer(
             &fan_cards_buffer,
@@ -9355,6 +9429,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             gpu_page_mode_row.set_subtitle("Unavailable · see Control Dependencies");
         }
 
+        battery_charge_group.set_description(Some(battery_limit_backend_description(
+            &caps.battery_limit_backend,
+            caps.battery_limit_direct_write,
+            caps.battery_limit_privileged_write,
+        )));
         charge_limit_row.set_visible(true);
         if caps.charge_limit_access.is_available() {
             let selected_limit = battery_limit_edit.draft.or(battery_limit);
@@ -9533,15 +9612,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 "Not supported"
             });
             lighting_device_effects.set_text(&l.supported_modes.len().to_string());
-            lighting_device_control.set_text(if l.authorization_required && l.can_set {
-                "Available · authentication on Apply"
-            } else if native_rgb_write_blocked(l) && l.can_set {
-                "Keyboard brightness only"
-            } else if l.can_set {
-                "Available"
-            } else {
-                "Unavailable"
-            });
+            lighting_device_control.set_text(lighting_device_control_label(l));
             lighting_preview_group.set_visible(true);
             preview_caption.set_text(&lighting_preview_caption(l));
 
@@ -13434,7 +13505,10 @@ fn lighting_brightness_subtitle(
 
 fn lighting_mode_subtitle(lighting: Option<&LightingInfo>, access: &FeatureAvailability) -> String {
     if let Some(lighting) = lighting {
-        if lighting.can_set {
+        if native_rgb_write_blocked(lighting) {
+            "Native Aura effects remain blocked until this exact hardware has approved physical validation."
+                .to_string()
+        } else if lighting.can_set {
             let supported_modes = if lighting.supported_modes.is_empty() {
                 "Off, Static".to_string()
             } else {
@@ -13470,7 +13544,12 @@ fn lighting_apply_subtitle(
 fn lighting_rgb_subtitle(lighting: Option<&LightingInfo>, access: &FeatureAvailability) -> String {
     if let Some(lighting) = lighting {
         if lighting.supports_rgb {
-            if lighting.can_set {
+            if lighting.backend_kind == "native-aura-hid"
+                && lighting.status == "physical_validation_required"
+            {
+                "RGB hardware is detected, but native RGB writes require approved physical validation for this exact hardware."
+                    .to_string()
+            } else if lighting.can_set {
                 "Choose an RGB colour to stage and apply.".to_string()
             } else if let Some(warning) = lighting.permission_warning.as_deref() {
                 warning.to_string()
@@ -16846,21 +16925,22 @@ fn fan_mode_label_text(mode: FanControlMode) -> &'static str {
 
 fn fan_guardian_summary(state: &FanState, selected: Option<&FanInfo>) -> String {
     let Some(guardian) = state.guardian_status.as_ref() else {
-        return "Thermal guardian status unavailable · hardware safety state unknown.".to_string();
+        return "Thermal Guardian: status unavailable\nCurrent mode: unknown\nRecovery state: unknown".to_string();
     };
     if !guardian.available {
-        return "Thermal guardian unavailable · custom fan safety is not established.".to_string();
+        return "Thermal Guardian: unavailable\nCurrent mode: unknown\nRecovery state: unavailable"
+            .to_string();
     }
     let control_state = match guardian.state.as_str() {
-        "firmware_auto" => "firmware Auto",
-        "custom_active" => "custom curve active; latest monitor check healthy",
-        "monitoring_degraded" => "monitoring degraded; recovery is pending",
-        "recovery_required" | "recovering" => "recovery in progress",
-        "recovery_failed" | "locked_out" => "recovery failed; custom writes locked out",
-        "applying" => "curve apply in progress",
-        "validation_required" => "validation required",
-        "custom_draft" => "local draft only",
-        _ => "state unknown",
+        "firmware_auto" => "Firmware Auto",
+        "custom_active" => "Custom curve active · guardian reports active",
+        "monitoring_degraded" => "Monitoring degraded · recovery pending",
+        "recovery_required" | "recovering" => "Recovery in progress",
+        "recovery_failed" | "locked_out" => "Recovery failed · custom writes locked out",
+        "applying" => "Curve apply in progress",
+        "validation_required" => "Validation required",
+        "custom_draft" => "Local draft only",
+        _ => "Unknown",
     };
     let recovery_ready = selected
         .map(|fan| fan.fan_write_policy.recovery_available)
@@ -16871,28 +16951,29 @@ fn fan_guardian_summary(state: &FanState, selected: Option<&FanInfo>) -> String 
                 .any(|fan| fan.fan_write_policy.recovery_available)
         });
     let recovery = if recovery_ready {
-        "Auto recovery route available"
+        "Available"
     } else {
-        "Auto recovery route unavailable"
+        "Unavailable"
     };
     let validation = if selected.is_some_and(|fan| fan.fan_write_policy.custom_curve_authorized) {
-        "physical record present"
+        "Approved"
     } else {
-        "physical validation required; custom Apply blocked"
+        "Required · custom Apply blocked"
     };
     let last_recovery = match guardian.last_recovery_result.as_str() {
-        "driver_reported_auto" => "Auto reported by driver; firmware response unverified",
-        "failed_marker_retained" => "recovery failed; marker retained",
-        "not_run" => "no recovery attempt reported",
-        _ => "last recovery result unknown",
+        "driver_reported_auto" => "Driver reported Auto · firmware response unverified",
+        "failed_marker_retained" => "Failed · marker retained",
+        "not_run" => "Not run",
+        _ => "Unknown",
+    };
+    let marker = if guardian.recovery_armed {
+        "Armed"
+    } else {
+        "Not armed"
     };
     format!(
-        "Thermal guardian: {control_state} · {} · {recovery} · {validation} · last recovery: {last_recovery}",
-        if guardian.recovery_armed {
-            "recovery marker armed"
-        } else {
-            "no recovery marker"
-        }
+        "Thermal Guardian: Available\nCurrent mode: {control_state}\nRecovery marker: {marker}\nRecovery attempts: {}\nAuto recovery route: {recovery}\nPhysical validation: {validation}\nLast recovery: {last_recovery}",
+        guardian.recovery_attempts
     )
 }
 
@@ -17067,9 +17148,28 @@ fn build_fan_card_slot() -> FanCardSlot {
     }
 }
 
+fn fan_display_priority(id: &str) -> u8 {
+    match id {
+        "asus-wmi:cpu" => 0,
+        "asus-wmi:gpu" => 1,
+        "asus-wmi:mid" => 2,
+        _ => 3,
+    }
+}
+
+fn fan_mapping_status(mapped_asus_channels: usize, additional_unverified: bool) -> String {
+    if additional_unverified {
+        "Additional sensor identity unverified".to_string()
+    } else {
+        format!("ASUS channel mappings: {mapped_asus_channels}/3 verified")
+    }
+}
+
 fn update_fan_visual_slots(slots: &[FanVisualSlot], fans: &[FanInfo]) {
+    let mut ordered = fans.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|fan| fan_display_priority(&fan.id));
     for (idx, slot) in slots.iter().enumerate() {
-        if let Some(fan) = fans.get(idx) {
+        if let Some(fan) = ordered.get(idx) {
             slot.root.set_visible(true);
             slot.label.set_text(&fan.label);
             slot.rpm.set_text(&fan_rpm_text(fan, now_ms()));
@@ -17086,10 +17186,16 @@ fn update_fan_visual_slots(slots: &[FanVisualSlot], fans: &[FanInfo]) {
 }
 
 fn update_fan_card_slots(slots: &[FanCardSlot], fans: &[FanInfo]) {
+    let mut ordered = fans.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|fan| fan_display_priority(&fan.id));
     for (idx, slot) in slots.iter().enumerate() {
-        if let Some(fan) = fans.get(idx) {
+        if let Some(fan) = ordered.get(idx) {
             slot.root.set_visible(true);
-            slot.title.set_text(&fan.label);
+            slot.title.set_text(if fan.pwm_endpoint_verified {
+                &fan.label
+            } else {
+                "Additional sensor · identity unverified"
+            });
             slot.id.set_text(&fan.id);
             slot.rpm.set_text(&fan_rpm_text(fan, now_ms()));
             slot.percent.set_text(
@@ -17333,8 +17439,17 @@ fn fan_controls_hint(state: &FanState) -> String {
         || state.caps.fan_curve_writable
     {
         "Writable fan-control support was detected. Use these controls carefully; Auto/BIOS restore remains available.".to_string()
+    } else if state.fans.iter().any(|fan| {
+        fan.fan_write_policy.abi_detected
+            && matches!(
+                fan.fan_write_policy.reason.as_str(),
+                "no_exact_validation_record" | "record_not_approved"
+            )
+    }) {
+        "The ASUS fan-curve interface is detected and readable. Custom Apply remains blocked until this exact hardware configuration has approved physical validation.".to_string()
     } else if state.caps.has_fan_reading {
-        "Fan RPM telemetry is available, but no writable fan-control endpoint was confirmed. Controls will be enabled automatically when a supported backend is detected.".to_string()
+        "Fan RPM is telemetry only. No verified writable fan-control backend is available."
+            .to_string()
     } else {
         "No fan telemetry or writable fan-control backend is exposed by the current system."
             .to_string()
@@ -18361,12 +18476,40 @@ mod tests {
             last_recovery_result: "driver_reported_auto".to_string(),
         });
         let summary = fan_guardian_summary(&state, None);
-        assert!(summary.contains("firmware Auto"));
-        assert!(summary.contains("physical validation required"));
+        assert!(summary.contains("Firmware Auto"));
+        assert!(summary.contains("Physical validation: Required"));
         assert!(summary.contains("firmware response unverified"));
         assert!(!summary.contains("safe"));
         state.guardian_status = None;
-        assert!(fan_guardian_summary(&state, None).contains("state unknown"));
+        assert!(fan_guardian_summary(&state, None).contains("Current mode: unknown"));
+    }
+
+    #[test]
+    fn recognised_asus_channels_precede_unverified_rpm_endpoints() {
+        let mut ids = [
+            "PNP0C0B:00:fan1",
+            "asus-wmi:mid",
+            "asus-wmi:gpu",
+            "asus-wmi:cpu",
+        ];
+        ids.sort_by_key(|id| fan_display_priority(id));
+        assert_eq!(
+            ids,
+            [
+                "asus-wmi:cpu",
+                "asus-wmi:gpu",
+                "asus-wmi:mid",
+                "PNP0C0B:00:fan1"
+            ]
+        );
+        assert_eq!(
+            fan_mapping_status(3, false),
+            "ASUS channel mappings: 3/3 verified"
+        );
+        assert_eq!(
+            fan_mapping_status(3, true),
+            "Additional sensor identity unverified"
+        );
     }
 
     #[test]
@@ -19346,6 +19489,14 @@ mod tests {
         assert_eq!(pending.rgb_hex, None);
         assert!(lighting_readiness_message(&native)
             .contains("Native RGB control is unavailable pending physical hardware validation."));
+        assert!(
+            lighting_mode_subtitle(Some(&native), &FeatureAvailability::unknown())
+                .contains("physical validation")
+        );
+        assert!(
+            lighting_rgb_subtitle(Some(&native), &FeatureAvailability::unknown())
+                .contains("RGB hardware is detected")
+        );
         assert!(lighting_preview_caption(&native).contains("Local preview only"));
         assert!(lighting_apply_allowed(
             true, true, true, true, false, false, true
@@ -19379,6 +19530,36 @@ mod tests {
         assert!(!native_rgb_write_blocked(&asusd));
         assert!(lighting_effect_controls_writable(&asusd));
         assert_eq!(draft.to_pending(&asusd).mode.as_deref(), Some("Static"));
+        assert_eq!(
+            lighting_device_control_label(&native),
+            "Keyboard brightness only · RGB validation required"
+        );
+        assert_eq!(lighting_device_control_label(&asusd), "Available");
+        let mut unsupported_native = native.clone();
+        unsupported_native.status = "rgb_unsupported".to_string();
+        unsupported_native.supports_rgb = false;
+        assert_eq!(
+            lighting_device_control_label(&unsupported_native),
+            "RGB unsupported"
+        );
+    }
+
+    #[test]
+    fn battery_limit_description_names_the_selected_backend() {
+        assert_eq!(
+            battery_limit_backend_description("power_supply_sysfs", true, false),
+            "Standard Linux power-supply charge threshold; changes use direct access."
+        );
+        assert_eq!(battery_limit_backend_description("power_supply_sysfs", false, true),
+            "Standard Linux power-supply charge threshold; administrator authentication is requested on Apply.");
+        assert_eq!(
+            battery_limit_backend_description("asusd", false, false),
+            "Charge-limit changes are provided by the optional asusd service."
+        );
+        assert_eq!(
+            battery_limit_backend_description("none", false, false),
+            "Charge-limit control is unavailable on the detected backend."
+        );
     }
 
     #[test]
