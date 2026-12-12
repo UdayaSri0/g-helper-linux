@@ -17,15 +17,11 @@ outside this repository has SHA-256
 `fd9819f40e2e68d6886294d78500c3d4d3045a713d63d31e69f5ccf980ea78e9`. It is the official v0.5.0
 asset from the [official v0.5.0 release](https://github.com/UdayaSri0/g-helper-linux/releases/tag/v0.5.0),
 not a reconstructed package. Both package hashes and metadata were rechecked; `dpkg -V rog-helper`
-reported no modified package files. The latest owner-provided root check reported `MARKER_ABSENT`,
-but repeat it immediately before Gate C. Current read-only runtime checks report compatible helper/API
-and session daemon, the configured watchdog, all three recognized ASUS channels in enable mode 2,
-readable curves, current CPU/GPU telemetry, and custom fan writes still blocked. Owner-reported `.4`
-screenshots confirm the Cooling overview and upper Lighting and Setup & Access sections. The lower
-Setup & Access Permissions and Hardware Support sections remain unverified. Do not proceed to Gate C
-until those sections are reviewed, the fresh marker check passes, and separate Gate C approval is
-obtained. Package artifacts remain outside this repository. A source change requires a separately
-versioned candidate and separate installation approval.
+reported no modified package files. The owner-provided root-only check reported `MARKER_ABSENT`; repeat
+it immediately before any Gate C operation. Runtime and visual Gate B acceptance is complete for `.4`,
+including the final Setup & Access Permissions and Hardware Support review. This records read-only
+acceptance only; it does not validate custom cooling. Package artifacts remain outside this repository.
+A source change requires a separately versioned candidate and separate installation approval.
 
 ## Gate A — `.4` candidate installation (passed)
 
@@ -43,7 +39,7 @@ Package hooks may reload systemd and restart an already-active privileged helper
 and maintainer-script diff first. Do not use `dpkg --force`, change unit files by hand, or install
 the package if the rollback file or the original service state is unavailable.
 
-## Gate B — read-only acceptance (runtime passed; lower Setup & Access review pending)
+## Gate B — read-only acceptance (passed)
 
 Make no fan changes. Record output and timestamp for any remaining read-only checks:
 
@@ -60,17 +56,25 @@ rog-helper sensors
 rog-helper hardware-report
 ```
 
-The installed package is `.4`; package integrity passed. The owner supplied a root-only absent-marker
-result. Current read-only checks confirm compatible helper/API, active session daemon, active privileged
-service with a 15-second watchdog, 5-second restart delay, five starts per 300 seconds, zero restarts,
-and guardian status `firmware_auto`, unarmed, with zero attempts. The current machine reports CPU 60°C,
-GPU 44°C, CPU/GPU/Mid fan RPM 2200/2500/2300, and mode 2 for each recognized ASUS channel. Custom
-curve Apply remains blocked. `Type=dbus` allows normal idle exits; an inactive service with a
-successful result and zero restarts is not by itself a failure. The unidentified ACPI RPM endpoint is
-not controllable. Owner-reported `.4` screenshots visually accept the Cooling overview and upper
-Lighting/Setup sections; the lower Setup & Access Permissions and Hardware Support sections still
-need review. Repeat the root-only marker check before Gate C; unprivileged inspection cannot read the
-root-only `/run/rog-helper` directory.
+The installed package is `.4`; package integrity passed. The owner supplied a fresh root-only
+`MARKER_ABSENT` result and verified the running privileged executable hash matches the installed
+candidate. Runtime checks confirm compatible helper/API and session daemon, an active privileged
+service with an effective 15-second watchdog, 5-second restart delay, five starts per 300 seconds,
+zero restarts, and guardian status `firmware_auto`, available and unarmed, with zero recovery
+attempts. A current read-only snapshot reports CPU/GPU temperatures, recognized CPU/GPU/Mid fan RPM,
+and enable mode 2 for all three ASUS channels. Eight-point curves remain readable. Custom curve Apply
+remains blocked by the exact-hardware physical-validation policy. `Type=dbus` allows normal idle exits;
+an inactive service with a successful result and zero restarts is not by itself a failure. The
+unidentified ACPI RPM endpoint remains telemetry-only. Owner screenshots accept the Cooling, Lighting,
+and Setup & Access pages, including permissions and hardware support. The RGB hardware row label
+“Available” is a non-blocking wording issue; the separate RGB write state correctly says physical
+validation is required. No GUI operation or hardware write was performed for this review.
+
+During the live snapshot, systemd also reported `NeedDaemonReload=yes`; the effective active service
+properties matched the reviewed watchdog and restart settings. No daemon reload or service
+reconfiguration was performed. Recheck effective settings immediately before Gate C and stop if they
+do not match. The root-only `/run/rog-helper` marker must be checked again immediately before Gate C;
+do not clear or modify a present marker.
 
 ### Diagnostic caveats found by source review
 
@@ -87,10 +91,10 @@ root-only `/run/rog-helper` directory.
   threshold fallback is selected and administrator Apply is available. The charge fallback is
   reported separately and remains validated.
 
-These are diagnostic/reporting defects, not alternate write routes. Do not loosen permissions or the
-physical-validation gate. The fan Auto mismatch is understood for Gate C eligibility, but lower Setup
-screenshots and a fresh root-only marker check remain necessary. Preserve any report in redacted form;
-do not commit serials, hardware UUIDs, or private diagnostic dumps.
+These are diagnostic/reporting caveats, not alternate write routes. Do not loosen permissions or the
+physical-validation gate. The fan Auto matrix mismatch does not gate the typed Auto helper route.
+Preserve any report in redacted form; do not commit serials, hardware UUIDs, or private diagnostic
+dumps.
 
 ## Gate C — separately approved Auto restoration experiment
 
