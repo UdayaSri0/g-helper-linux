@@ -70,11 +70,21 @@ and Setup & Access pages, including permissions and hardware support. The RGB ha
 “Available” is a non-blocking wording issue; the separate RGB write state correctly says physical
 validation is required. No GUI operation or hardware write was performed for this review.
 
-During the live snapshot, systemd also reported `NeedDaemonReload=yes`; the effective active service
-properties matched the reviewed watchdog and restart settings. No daemon reload or service
-reconfiguration was performed. Recheck effective settings immediately before Gate C and stop if they
-do not match. The root-only `/run/rog-helper` marker must be checked again immediately before Gate C;
-do not clear or modify a present marker.
+The Dec 15 final preflight rechecked the installed unit against its package manifest: `NeedDaemonReload=no`,
+no drop-ins, and no systemd delta override. The helper was inactive before the owner-authorized,
+read-only D-Bus status activation; this is normal for a `Type=dbus` on-demand service. After activation,
+systemd reported it active with the expected 15-second watchdog, 5-second restart delay, five starts
+per 300 seconds, and zero restarts. No daemon reload or service reconfiguration was performed. The
+session daemon was also active and API-compatible. The owner supplied `MARKER_ABSENT` immediately
+before activation; Guardian status afterward was `firmware_auto`, available, unarmed, with zero
+recovery attempts. Repeat the root-only marker check immediately before any Gate C click; do not
+clear or modify a present marker.
+
+One `setup-check` invocation reported an `nvidia-smi` timeout. A bounded direct query then succeeded,
+the application sensor reported a GPU temperature, and the GPU PCI functions reported active. This
+was a transient query failure, not evidence of a suspended GPU or persistently missing telemetry.
+Treat any recurrence as a stop condition and require fresh working CPU and GPU readings immediately
+before the operation.
 
 ### Diagnostic caveats found by source review
 
@@ -101,8 +111,9 @@ dumps.
 Proceed only after Gate B passes and a human separately authorizes this physical test. Reconfirm the
 exact machine, BIOS and kernel; fresh CPU/GPU temperatures and all three fan RPMs; enable-mode readback
 2 for CPU/GPU/Mid; an absent recovery marker; compatible, running helper/API; and available guardian.
-The current read-only readings are CPU 60°C, GPU 44°C and CPU/GPU/Mid 2200/2500/2300 RPM, but refresh
-them immediately before the operation.
+The Dec 15 read-only preflight found valid CPU/GPU temperatures and CPU/GPU/Mid RPM readings, with
+enable mode 2 on each recognized ASUS fan. These values are transient; refresh them immediately before
+the operation.
 
 For the first, smallest-scope test, select the **CPU** tab in Fan Curve Preview and click **Restore
 Auto / BIOS** once. That selected-channel button queues `SetFanAuto("asus-wmi:cpu")`; it targets only
