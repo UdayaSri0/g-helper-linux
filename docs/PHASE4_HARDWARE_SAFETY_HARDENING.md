@@ -36,9 +36,9 @@ control.
 
 The privileged API epoch is now 4 because API v3 helpers can execute the legacy global reset for
 routine `SetFanAuto`/`ResetFansToAuto` requests. A Phase 4 daemon rejects a v3 helper. The session
-API epoch is now 2 so current UI clients reject an old daemon left running after package upgrade;
-new daemons likewise mark a v1-era UI/session contract stale. The v4 helper retains its own guard
-because older daemons can remain alive temporarily and still call the existing D-Bus methods.
+API epoch is now 2 so current UI clients detect and reject a v1 daemon left running after package
+upgrade. The v4 helper retains its own guard because older daemons can remain alive temporarily
+and still call the existing D-Bus methods.
 
 Compatibility boundaries:
 
