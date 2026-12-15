@@ -911,6 +911,26 @@ where
     }
 }
 
+#[cfg(test)]
+async fn with_fan_privileged_fallback<D, P, F>(
+    direct: D,
+    privileged: P,
+) -> rog_core::RogResult<CpuWriteSource>
+where
+    D: FnOnce() -> rog_core::RogResult<()>,
+    P: FnOnce() -> F,
+    F: Future<Output = Result<(), rog_core::PrivilegedError>>,
+{
+    match direct() {
+        Ok(()) => Ok(CpuWriteSource::Direct),
+        Err(rog_core::RogError::PermissionDenied(_)) => {
+            privileged().await.map_err(map_privileged_fan_error)?;
+            Ok(CpuWriteSource::Privileged)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn map_privileged_cpu_error(error: rog_core::PrivilegedError) -> rog_core::RogError {
     use rog_core::PrivilegedErrorCode as Code;
     match error.code {
@@ -944,25 +964,6 @@ fn map_privileged_fan_error(error: rog_core::PrivilegedError) -> rog_core::RogEr
         Code::Unexpected => rog_core::RogError::Unexpected(
             "the privileged fan helper failed; Auto restore was attempted".to_string(),
         ),
-    }
-}
-
-async fn with_fan_privileged_fallback<D, P, F>(
-    direct: D,
-    privileged: P,
-) -> rog_core::RogResult<CpuWriteSource>
-where
-    D: FnOnce() -> rog_core::RogResult<()>,
-    P: FnOnce() -> F,
-    F: Future<Output = Result<(), rog_core::PrivilegedError>>,
-{
-    match direct() {
-        Ok(()) => Ok(CpuWriteSource::Direct),
-        Err(rog_core::RogError::PermissionDenied(_)) => {
-            privileged().await.map_err(map_privileged_fan_error)?;
-            Ok(CpuWriteSource::Privileged)
-        }
-        Err(error) => Err(error),
     }
 }
 
@@ -1035,6 +1036,7 @@ fn fan_safety_sensor_missing(owned_fan_ids: &[String], fans: &[FanInfo]) -> bool
                 && fan.rpm_readable
                 && fan.current_rpm.is_some()
                 && fan.freshness == "fresh"
+                && fan.telemetry_reason == "source_freshness_verified"
         })
     })
 }
@@ -2912,39 +2914,20 @@ impl RogHelperDaemon {
         let target = (!fan_id.trim().is_empty()).then_some(fan_id);
         let owned = self.read_control_state().fan_curve_owned_fan_ids;
         let result = if fan_auto_target_is_owned(target, &owned) {
-            let recovery = async {
-                match target {
-                    Some(fan_id) => privileged_client::set_fan_auto(fan_id).await,
-                    None => privileged_client::reset_fans_to_auto().await,
-                }
-            };
-            recovery
+            privileged_client::recover_fans_if_armed()
                 .await
                 .map_err(map_privileged_fan_error)
-                .map(|()| CpuWriteSource::Privileged)
         } else {
-            with_fan_privileged_fallback(
-                || self.hwmon.set_fan_auto(target),
-                || privileged_client::set_fan_auto(fan_id),
-            )
-            .await
+            privileged_client::set_fan_auto(fan_id)
+                .await
+                .map_err(map_privileged_fan_error)
         };
-        match &result {
-            Ok(CpuWriteSource::Privileged) => {
-                *self
-                    .state
-                    .fan_authorization
-                    .write()
-                    .expect("rwlock poisoned") = "authorized".to_string();
-            }
-            Err(rog_core::RogError::PermissionDenied(_)) => {
-                *self
-                    .state
-                    .fan_authorization
-                    .write()
-                    .expect("rwlock poisoned") = "denied".to_string();
-            }
-            _ => {}
+        if let Err(rog_core::RogError::PermissionDenied(_)) = &result {
+            *self
+                .state
+                .fan_authorization
+                .write()
+                .expect("rwlock poisoned") = "denied".to_string();
         }
         if let Ok(state) = self.hwmon.fan_state() {
             self.set_fan_state(state);
@@ -2969,9 +2952,9 @@ impl RogHelperDaemon {
         self.update_fan_control_state(
             next_mode,
             if next_mode == FanControlMode::Auto {
-                "Returned fan control to Auto/BIOS mode."
+                "Auto request completed. Driver-reported state is not independent firmware confirmation."
             } else {
-                "Returned the selected fan to Auto; another daemon-owned curve remains active."
+                "Auto request completed for the selected channel; another daemon-owned curve remains active."
             },
             None,
         );
@@ -3105,7 +3088,7 @@ impl RogHelperDaemon {
             tokio::time::sleep(Duration::from_secs(duration_seconds)).await;
             let current_until = daemon.read_control_state().fan_boost_until_ms;
             if current_until == Some(boost_until) {
-                if let Err(err) = daemon.hwmon.set_fan_auto(None) {
+                if let Err(err) = restore_fans_without_prompt().await {
                     warn!("fan boost auto restore failed: {err}");
                     daemon.update_fan_control_state(
                         FanControlMode::ReadOnly,
@@ -3130,27 +3113,15 @@ impl RogHelperDaemon {
     async fn reset_fans_to_auto(&self) -> fdo::Result<()> {
         self.pause_automation_for_manual_action();
         let _control_guard = self.state.hardware_control_lock.lock().await;
-        let result = with_fan_privileged_fallback(
-            || self.hwmon.set_fan_auto(None),
-            privileged_client::reset_fans_to_auto,
-        )
-        .await;
-        match &result {
-            Ok(CpuWriteSource::Privileged) => {
-                *self
-                    .state
-                    .fan_authorization
-                    .write()
-                    .expect("rwlock poisoned") = "authorized".to_string();
-            }
-            Err(rog_core::RogError::PermissionDenied(_)) => {
-                *self
-                    .state
-                    .fan_authorization
-                    .write()
-                    .expect("rwlock poisoned") = "denied".to_string();
-            }
-            _ => {}
+        let result = privileged_client::reset_fans_to_auto()
+            .await
+            .map_err(map_privileged_fan_error);
+        if let Err(rog_core::RogError::PermissionDenied(_)) = &result {
+            *self
+                .state
+                .fan_authorization
+                .write()
+                .expect("rwlock poisoned") = "denied".to_string();
         }
         if let Ok(state) = self.hwmon.fan_state() {
             self.set_fan_state(state);
@@ -3164,7 +3135,7 @@ impl RogHelperDaemon {
             .clear();
         self.update_fan_control_state(
             FanControlMode::Auto,
-            "Reset all controllable fans to Auto/BIOS mode.",
+            "Auto request completed. Driver-reported state is not independent firmware confirmation.",
             None,
         );
         Ok(())
@@ -9259,7 +9230,7 @@ mod tests {
                 sampled_at_ms: 1,
                 freshness: "fresh".to_string(),
                 telemetry_available: true,
-                telemetry_reason: "fresh_numeric".to_string(),
+                telemetry_reason: "source_freshness_verified".to_string(),
             },
         );
         cpu.curve_readback = Some(rog_core::FanCurveReadback {
@@ -9294,12 +9265,15 @@ mod tests {
                 sampled_at_ms: 1,
                 freshness: "fresh".to_string(),
                 telemetry_available: true,
-                telemetry_reason: "fresh_numeric".to_string(),
+                telemetry_reason: "source_freshness_verified".to_string(),
             },
         );
 
         assert!(fan_safety_sensor_missing(&owned, &[]));
         assert!(!fan_safety_sensor_missing(&owned, &[cpu.clone()]));
+        cpu.telemetry_reason = "numeric_source_age_unknown".to_string();
+        assert!(fan_safety_sensor_missing(&owned, &[cpu.clone()]));
+        cpu.telemetry_reason = "source_freshness_verified".to_string();
         cpu.freshness = "stale".to_string();
         assert!(fan_safety_sensor_missing(&owned, &[cpu.clone()]));
         cpu.freshness = "fresh".to_string();

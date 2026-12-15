@@ -405,6 +405,32 @@ pub struct FanInfo {
     pub warnings: Vec<String>,
 }
 
+/// Return true only when a routine ASUS Auto request can be satisfied as a
+/// software no-op. This is deliberately based on the complete recognized
+/// channel set and driver-reported mode; it does not claim live firmware
+/// state. Emergency marker recovery must not use this predicate.
+pub fn asus_auto_request_is_reported_noop(fans: &[FanInfo], target: Option<&str>) -> bool {
+    const REQUIRED: [&str; 3] = ["asus-wmi:cpu", "asus-wmi:gpu", "asus-wmi:mid"];
+    if target.is_some_and(|id| !REQUIRED.contains(&id)) {
+        return false;
+    }
+    REQUIRED.iter().all(|required_id| {
+        let mut matches = fans.iter().filter(|fan| fan.id == *required_id);
+        let Some(fan) = matches.next() else {
+            return false;
+        };
+        matches.next().is_none()
+            && fan.backend == "asus-wmi-curve"
+            && fan.mapping_confidence == FanMappingConfidence::HardwareLabel
+            && fan.pwm_endpoint_verified
+            && fan.supports_auto
+            && fan
+                .curve_readback
+                .as_ref()
+                .is_some_and(|readback| readback.enable_mode == 2)
+    })
+}
+
 impl FanInfo {
     pub fn read_only_from_telemetry(index: u32, telemetry: &FanTelemetry) -> Self {
         Self {
@@ -3687,6 +3713,53 @@ mod tests {
         assert!(!caps.fan_curve_writable);
         assert!(!caps.has_fan_sync_control);
         assert!(!caps.has_fan_boost);
+    }
+
+    #[test]
+    fn routine_asus_auto_is_noop_only_for_complete_verified_mode_two_readback() {
+        let make = |id: &str, mode: u8| {
+            let mut fan = test_controllable_fan();
+            fan.id = id.to_string();
+            fan.label = id.to_string();
+            fan.backend = "asus-wmi-curve".to_string();
+            fan.mapping_confidence = FanMappingConfidence::HardwareLabel;
+            fan.supports_auto = true;
+            fan.curve_readback = Some(FanCurveReadback {
+                curve: FanCurve {
+                    domain: FanDomain::Cpu,
+                    points: Vec::new(),
+                },
+                raw_pwm: Vec::new(),
+                enable_mode: mode,
+            });
+            fan
+        };
+        let fans = vec![
+            make("asus-wmi:cpu", 2),
+            make("asus-wmi:gpu", 2),
+            make("asus-wmi:mid", 2),
+        ];
+        assert!(asus_auto_request_is_reported_noop(
+            &fans,
+            Some("asus-wmi:cpu")
+        ));
+        assert!(asus_auto_request_is_reported_noop(&fans, None));
+
+        let mut custom_reported = fans.clone();
+        custom_reported[1]
+            .curve_readback
+            .as_mut()
+            .unwrap()
+            .enable_mode = 1;
+        assert!(!asus_auto_request_is_reported_noop(
+            &custom_reported,
+            Some("asus-wmi:cpu")
+        ));
+        assert!(!asus_auto_request_is_reported_noop(&fans[..2], None));
+        assert!(!asus_auto_request_is_reported_noop(
+            &fans,
+            Some("PNP0C0B:00:fan1")
+        ));
     }
 
     #[test]
