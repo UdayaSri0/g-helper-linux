@@ -1002,13 +1002,6 @@ fn fan_recovery_confirmed(owned_fan_ids: &[String], fans: &[FanInfo]) -> bool {
     !owned_fan_ids.is_empty() && unresolved_owned_fan_curves(owned_fan_ids, fans).is_empty()
 }
 
-fn fan_auto_target_is_owned(target: Option<&str>, owned_fan_ids: &[String]) -> bool {
-    match target {
-        Some(fan_id) => owned_fan_ids.iter().any(|owned| owned == fan_id),
-        None => !owned_fan_ids.is_empty(),
-    }
-}
-
 // shortcut: sensor timestamps are unavailable, so freshness cannot be checked until telemetry exposes per-sensor ages.
 fn fan_safety_temperature_missing(
     owned_fan_ids: &[String],
@@ -2912,16 +2905,9 @@ impl RogHelperDaemon {
         self.pause_automation_for_manual_action();
         let _control_guard = self.state.hardware_control_lock.lock().await;
         let target = (!fan_id.trim().is_empty()).then_some(fan_id);
-        let owned = self.read_control_state().fan_curve_owned_fan_ids;
-        let result = if fan_auto_target_is_owned(target, &owned) {
-            privileged_client::recover_fans_if_armed()
-                .await
-                .map_err(map_privileged_fan_error)
-        } else {
-            privileged_client::set_fan_auto(fan_id)
-                .await
-                .map_err(map_privileged_fan_error)
-        };
+        let result = privileged_client::set_fan_auto(fan_id)
+            .await
+            .map_err(map_privileged_fan_error);
         if let Err(rog_core::RogError::PermissionDenied(_)) = &result {
             *self
                 .state
@@ -9201,16 +9187,6 @@ mod tests {
             unresolved_owned_fan_curves(&owned, &[cpu]),
             vec!["asus-wmi:gpu".to_string()]
         );
-    }
-
-    #[test]
-    fn fan_auto_uses_durable_recovery_only_for_owned_curve_channels() {
-        let owned = vec!["asus-wmi:cpu".to_string(), "asus-wmi:gpu".to_string()];
-
-        assert!(fan_auto_target_is_owned(Some("asus-wmi:cpu"), &owned));
-        assert!(!fan_auto_target_is_owned(Some("asus-wmi:mid"), &owned));
-        assert!(fan_auto_target_is_owned(None, &owned));
-        assert!(!fan_auto_target_is_owned(None, &[]));
     }
 
     #[test]

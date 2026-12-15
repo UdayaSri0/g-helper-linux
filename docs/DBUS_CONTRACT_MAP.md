@@ -113,7 +113,7 @@ Types below use DBus notation. Unless marked required, a telemetry or current-st
 
 The complete public method descriptions and accepted setter values remain in [DBUS_API.md](DBUS_API.md).
 
-The separate privileged system API is version 3. Its native Aura surface is exactly
+The separate privileged system API is version 4. Its native Aura surface is exactly
 `SetAuraEffect(sssss) -> b`: mode, primary colour, secondary colour, speed, and direction. No path,
 zone, raw packet, report ID, or command ID crosses DBus. See `DBUS_API.md` for the external asusd
 6.3.8-6.4.0 signature allow-list and the privileged method inventory.

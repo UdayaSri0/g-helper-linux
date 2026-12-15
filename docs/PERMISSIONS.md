@@ -97,10 +97,10 @@ GTK UI -> session DBus -> rog-helperd -> system DBus -> rog-helper-privileged
 Its system identity is `io.github.roghelper.Privileged`, object
 `/io/github/roghelper/Privileged`, interface `io.github.roghelper.Privileged1`. It exposes discovery,
 a non-interactive allow-listed `CanPerform` diagnostic probe, and explicit CPU, policy-authorized fan,
-keyboard-brightness, and standard battery-threshold operations. Privileged API v3 is current; it retains
+keyboard-brightness, and standard battery-threshold operations. Privileged API v4 is current; it retains
 the high-level `SetAuraEffect` method for D-Bus compatibility, but the helper
 rejects native Aura requests with `physical_validation_required` before PolicyKit authorization or HID access.
-Native device discovery and diagnostics do not authorize writes; #63 remains open for supervised physical validation. v3 adds marker-gated fan Auto recovery. `RecoverFansIfArmed` performs the dedicated
+Native device discovery and diagnostics do not authorize writes; #63 remains open for supervised physical validation. v3 added marker-gated fan Auto recovery; v4 enforces the distinction between routine guarded Auto requests and marker-scoped recovery. `RecoverFansIfArmed` performs the dedicated
 `fans.recover` PolicyKit check without user interaction; the packaged policy permits it only for
 an active local session. It can only restore exact semantic IDs recorded in the root-owned marker.
 Battery privilege is limited to one unambiguous

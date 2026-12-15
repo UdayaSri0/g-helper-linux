@@ -31,7 +31,7 @@ An installed-target audit on 2026-08-21 found why the then-installed UI remained
 this discovery: the installed helper exposed privileged API v1 without `SetAuraEffect`, while the
 current daemon requires API v3, and that package lacked both `60-rog-helper-aura.rules` and
 `/dev/rog-helper-aura`. D-Bus activation and the lighting PolicyKit action were present. Current
-source packaging includes and validates the current API-v3 helper, narrow udev rule, D-Bus/systemd files,
+source packaging includes and validates the current API-v4 helper, narrow udev rule, D-Bus/systemd files,
 PolicyKit policy, and sandbox device allow-list; reinstalling current source/package is required to
 replace an older installed payload.
 
@@ -126,7 +126,7 @@ or signatures remain diagnostic-only.
 The native target remains discoverable and diagnostics continue to report its identity/protocol state.
 Native RGB write capability is intentionally disabled while physical validation is absent. The udev
 rule creates `/dev/rog-helper-aura` without changing the root-owned hidraw permissions. Current
-privileged API v3 retains the high-level Aura method introduced in v2:
+privileged API v4 retains the high-level Aura method introduced in v2:
 `SetAuraEffect(mode, primary, secondary, speed, direction)`. It accepts no device path, raw bytes,
 report ID, command ID, or zone. The retained encoder and target-validation implementation preserve
 the DMI, VID/PID, interface, driver, device-number, open-file identity, descriptor, report-shape, and

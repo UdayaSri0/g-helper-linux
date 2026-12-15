@@ -95,9 +95,10 @@ the existing D-Bus signatures remain the public source of truth. The privileged 
 its own version and is not part of the session API epoch.
 
 `DAEMON_API_VERSION` is a compatibility epoch, independent of the configuration-file version and
-privileged API version. `GetDaemonInfo` reports that epoch and the package version. The bundled UI
+privileged API version. `GetDaemonInfo` reports that epoch and the package version. Session API epoch 2 marks the fan safety-routing contract; clients must reject a v1 daemon rather than assume its Auto method has the guarded semantics. The bundled UI
 treats a missing, malformed, mismatched, or unsupported identity as stale and does not present the
-service as ready. Other clients can continue using unchanged method signatures during an additive
+service as ready. Session API epoch 2 marks the fan safety-routing contract; clients must reject a v1
+daemon rather than assume its Auto method has the guarded semantics. Other clients can continue using unchanged method signatures during an additive
 change and ignore unfamiliar map keys. Optional additive `a{sv}` fields do not change the epoch;
 absent or wrongly typed values decode as unavailable, and absent capability fields never mean
 supported. Unknown fields must not be used to infer support or authorize a write.
@@ -210,7 +211,7 @@ support/access keys remain during compatible evolution.
 Fan telemetry rows add `stable_id`, `source`, `sampled_at_ms`, `freshness`,
 `telemetry_available`, and `telemetry_reason`. Fan-state rows mirror source/timestamp/freshness/reason.
 A numeric zero is a valid fresh sample; consumers must not reuse it after the freshness window.
-| `ResetFansToAuto` | none | `()` | Requests all narrowly mapped ASUS WMI channels return to Auto and reports any failure |
+| `ResetFansToAuto` | none | `()` | Routine request is a no-write only when all three recognized ASUS channels report driver Auto; if recovery is armed the helper dispatches marker-scoped emergency recovery; otherwise unsafe reset scope fails closed |
 
 ### `GetDaemonInfo` Response
 
@@ -336,8 +337,8 @@ than daemon startup failures.
 - Bus name: `io.github.roghelper.Privileged`
 - Object path: `/io/github/roghelper/Privileged`
 - Interface: `io.github.roghelper.Privileged1`
-- API version: `3` (version 2 added path-free Aura effects; version 3 adds marker-gated fan Auto
-  recovery with a non-interactive PolicyKit check)
+- API version: `4` (version 2 added path-free Aura effects; version 3 added marker-gated fan Auto
+  recovery; version 4 distinguishes guarded routine Auto requests from marker-scoped recovery)
 
 | DBus method | Arguments | Response | Notes |
 | --- | --- | --- | --- |
@@ -351,9 +352,9 @@ than daemon startup failures.
 | `SetCpuEpp` | `s` | `()` | Value must be in every affected policy's detected allow-list |
 | `SetCpuFrequencyLimits` | `tt` | `()` | MHz limits; zero means omitted; bounds and ordering are validated |
 | `SetCpuCoreOnline` | `tb` | `()` | Validated logical CPU ID; boot CPU 0 cannot be offlined |
-| `SetFanAuto` | `s` | `()` | Semantic, narrowly mapped ASUS WMI fan Auto/reset operation |
+| `SetFanAuto` | `s` | `()` | Routine request is no-write only when CPU, GPU, and Mid all report driver Auto; when recovery is armed it dispatches marker-scoped recovery; otherwise unsafe reset scope fails closed |
 | `SetFanCurve` | `sa(yy)` | `()` | Semantic eight-point ASUS WMI curve; custom Apply requires a current `verified_write` hardware-policy decision |
-| `ResetFansToAuto` | none | `()` | Restores all narrowly mapped ASUS WMI fan channels to firmware Auto |
+| `ResetFansToAuto` | none | `()` | Same guarded routine/no-write and marker-recovery dispatch as `SetFanAuto`; no independent firmware confirmation |
 | `RecoverFansIfArmed` | none | `()` | No-prompt fail-safe: checks `fans.recover`, acts solely on root-owned armed semantic IDs in an active local session, and can only restore Auto |
 | `GetFanGuardianStatus` | none | `(b s b t s)` | Non-authorizing helper-local guardian availability, state, marker presence, bounded recovery attempts, and last result; availability means code is present, not that telemetry or physical validation is ready |
 | `SetKeyboardBacklightBrightness` | `t` | `()` | Validated level for the internally discovered canonical ASUS WMI keyboard LED |
@@ -717,7 +718,7 @@ Current behavior:
 
 - verified asusd Aura operations are preferred whenever that API exposes the requested control
 - when asusd is unavailable, the exact G615JMR target backend routes effect fields through the
-  current privileged API v3 `SetAuraEffect` method introduced in v2; active asusd ownership
+  current privileged API v4 `SetAuraEffect` method introduced in v2; active asusd ownership
   suppresses native HID
 - brightness falls back to directly writable sysfs, then to `SetKeyboardBacklightBrightness(t)` on `rog-helper-privileged` only for the canonical ASUS WMI LED
 - brightness must be an in-range non-negative integer; invalid RGB strings and empty modes return `InvalidArgs`

@@ -416,6 +416,11 @@ mod tests {
     }
 
     #[test]
+    fn legacy_api_v3_helper_is_incompatible_with_phase_four_auto_semantics() {
+        assert!(classify_capabilities(3, vec!["fans".to_string()]).is_none());
+    }
+
+    #[test]
     fn zero_future_and_malformed_helper_contracts_fail_closed() {
         assert!(classify_capabilities(0, vec!["lighting".to_string()]).is_none());
         assert!(

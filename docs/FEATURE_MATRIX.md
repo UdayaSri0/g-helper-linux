@@ -11,7 +11,7 @@ This matrix reflects the current implementation in the repository today. It is b
 | Feature | Backend / provider | Read / Write | Current status | Notes / limitations |
 | --- | --- | --- | --- | --- |
 | Session daemon API | `rog-daemon` | Read + Write | Implemented | Session bus API exposed at `io.github.roghelper.Daemon` |
-| Privileged control helper | `rog-privileged` + PolicyKit | Write | Implemented, security-reviewed | API v3 adds root-marker-gated Auto-only fan recovery without an interactive prompt; v2 added high-level native Aura effects. No method accepts paths, commands, programs, environments, or raw hardware payloads |
+| Privileged control helper | `rog-privileged` + PolicyKit | Write | Implemented, security-reviewed | API v4 enforces guarded routine Auto requests and root-marker-gated Auto-only emergency recovery; v2 added high-level native Aura effects. No method accepts paths, commands, programs, environments, or raw hardware payloads |
 | Privileged helper diagnostics | `rog-daemon` + `rog-cli privileged-status` | Read | Implemented | Distinguishes missing, unreachable, incompatible, PolicyKit unavailable, authorization denied, and backend/category unsupported states; the CLI also verifies installed systemd/D-Bus/PolicyKit/udev files, Aura alias, descriptor, and protocol without hardware writes |
 | Diagnostics CLI | `rog-cli` + provider layer | Read | Implemented | Includes consolidated `setup-check` plus service, DBus, sensor, capability, fan, and keyboard lighting/RGB inspection |
 | Application keyboard shortcuts | GTK main window | Local UI actions | Implemented | `Ctrl+1` through `Ctrl+9` and `Ctrl+,` open pages. `Ctrl+W` uses the window close preference, `Ctrl+Q` quits, and `F1` opens keyboard shortcut help |

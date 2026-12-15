@@ -5,8 +5,10 @@ installation, recovery-marker change, service reconfiguration, or production all
 
 ## ASUS Auto operation policy
 
-The ordinary ASUS Auto request and marker-triggered emergency recovery are now separate
-operations:
+Routine Auto requests and marker-scoped emergency recovery are distinct operations. A routine
+`SetFanAuto` or `ResetFansToAuto` request dispatches to the existing non-interactive recovery
+path when the root-owned marker is armed; without a marker it can only no-op on complete driver
+Auto readback, or fails closed:
 
 - A routine selected-channel or all-channel Auto request succeeds without a write only when
   exactly one verified CPU, GPU, and Mid channel is present and each driver readback reports
@@ -19,8 +21,9 @@ operations:
   predicate and restores the recorded semantic channel IDs through the existing non-interactive
   recovery path. It verifies driver readback and retains the marker on failure. A cached Auto
   mode cannot suppress this recovery.
-- The daemon no longer attempts a direct sysfs Auto write before its helper fallback. Routine
-  Auto requests always pass through the helper policy. The CLI describes interface detection,
+- The daemon no longer attempts a direct sysfs Auto write before its helper fallback, nor does it
+  use its in-memory curve ownership flag to treat an absent recovery marker as successful recovery.
+  Every routine request passes through the helper policy. The CLI reports interface detection,
   driver-reported mode, routine request eligibility, and emergency recovery separately.
 
 The exact operation scope remains kernel-dependent. On the reviewed Ubuntu 7.3.0-15.15 source,
@@ -28,6 +31,31 @@ mode 3 on this target enters the throttle thermal-policy path and reapplies the 
 Readback mode 2 is an in-driver cached state. The UI therefore uses “driver-reported Auto” and
 “firmware state unverified” language; it does not present the request as CPU-only physical
 control.
+
+## Mixed-version compatibility
+
+The privileged API epoch is now 4 because API v3 helpers can execute the legacy global reset for
+routine `SetFanAuto`/`ResetFansToAuto` requests. A Phase 4 daemon rejects a v3 helper. The session
+API epoch is now 2 so current UI clients reject an old daemon left running after package upgrade;
+new daemons likewise mark a v1-era UI/session contract stale. The v4 helper retains its own guard
+because older daemons can remain alive temporarily and still call the existing D-Bus methods.
+
+Compatibility boundaries:
+
+- Old UI with new daemon: the UI sees session API mismatch and treats the daemon as stale; current
+  daemon method guards remain authoritative if a request is nevertheless sent.
+- New UI with old daemon: the UI sees session API mismatch and disables stale-service controls.
+- New daemon with old helper: API v3 fails exact helper compatibility; privileged fallback is not
+  eligible.
+- Old daemon with new helper: the helper applies its v4 Auto guard even if an older caller invokes
+  the existing method. Old daemons may first attempt direct unprivileged sysfs access; this works
+  only if local permissions explicitly grant it. The package does not grant those permissions.
+- Old UI and old daemon processes that both remain running after an upgrade continue executing their
+  old code until restarted. Close/restart the application and session daemon after upgrade before
+  relying on the new policy. Package scripts restart an active system helper, not every user-session
+  daemon.
+
+These are API and fixture-level compatibility checks, not a mixed-version physical installation test.
 
 ## Guardian state and telemetry freshness
 
