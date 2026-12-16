@@ -12603,10 +12603,14 @@ fn thermal_history_values(
         .find(|window| window.range_seconds == range_seconds)
         .map(|window| window.points.as_slice())
         .unwrap_or(&history.points);
-    points
-        .iter()
-        .map(|point| point.value.unwrap_or(f32::NAN))
-        .collect()
+    let mut values = Vec::with_capacity(points.len().saturating_mul(2));
+    for point in points {
+        if point.break_before {
+            values.push(f32::NAN);
+        }
+        values.push(point.value.unwrap_or(f32::NAN));
+    }
+    values
 }
 
 fn thermal_history_stats_text(histories: &[ThermalHistorySnapshot]) -> String {
@@ -13000,6 +13004,7 @@ fn thermal_history_points_from_dbus(row: &HashMap<String, OwnedValue>) -> Vec<Hi
                 value: dbus_decode::float(point, "value")
                     .map(|value| value as f32)
                     .filter(|value| value.is_finite()),
+                break_before: dbus_decode::boolean(point, "break_before").unwrap_or(false),
             })
         })
         .collect()
@@ -20298,6 +20303,7 @@ mod tests {
             points: vec![HistoryPoint {
                 timestamp_ms: 1,
                 value: Some(40.0),
+                break_before: false,
             }],
             stats: HistoryStats::default(),
             windows: vec![ThermalHistoryWindow {
@@ -20306,10 +20312,17 @@ mod tests {
                     HistoryPoint {
                         timestamp_ms: 1,
                         value: Some(40.0),
+                        break_before: false,
                     },
                     HistoryPoint {
                         timestamp_ms: 2,
                         value: None,
+                        break_before: false,
+                    },
+                    HistoryPoint {
+                        timestamp_ms: 3,
+                        value: Some(45.0),
+                        break_before: true,
                     },
                 ],
             }],
@@ -20318,6 +20331,8 @@ mod tests {
         let values = thermal_history_values(&histories, "cpu.package", 300);
         assert_eq!(values[0], 40.0);
         assert!(values[1].is_nan());
+        assert!(values[2].is_nan());
+        assert_eq!(values[3], 45.0);
         assert!(thermal_history_stats_text(&histories).contains("CPU: min — · max — · avg —"));
     }
 

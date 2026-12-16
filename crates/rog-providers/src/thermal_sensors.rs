@@ -1,3 +1,5 @@
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,6 +12,7 @@ const MAX_SENSORS: usize = 128;
 pub struct ThermalSensorProvider {
     hwmon_root: PathBuf,
     thermal_root: PathBuf,
+    last_successful: BTreeMap<String, u64>,
 }
 
 impl Default for ThermalSensorProvider {
@@ -23,31 +26,29 @@ impl ThermalSensorProvider {
         Self {
             hwmon_root: hwmon_root.into(),
             thermal_root: thermal_root.into(),
+            last_successful: BTreeMap::new(),
         }
     }
 
     /// Reads only kernel temperature inputs; no fan or control endpoints are opened.
-    pub fn read_sensors(&self) -> Vec<ThermalSensor> {
+    pub fn read_sensors(&mut self) -> Vec<ThermalSensor> {
         let now = now_ms();
-        let mut sensors = Vec::new();
+        let mut sensors = BTreeMap::new();
         if let Ok(devices) = fs::read_dir(&self.hwmon_root) {
-            for device in devices.flatten() {
+            let mut devices = devices.flatten().collect::<Vec<_>>();
+            devices.sort_by_key(|device| device.file_name());
+            for device in devices {
                 let path = device.path();
                 let hwname = fs::read_to_string(path.join("name"))
                     .map(|value| value.trim().to_string())
                     .unwrap_or_else(|_| "unknown".into());
-                let identity = fs::canonicalize(path.join("device"))
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                    })
-                    .unwrap_or_else(|| device.file_name().to_string_lossy().into_owned());
+                let (identity, confidence) = device_identity(&path, "hwmon");
                 let Ok(entries) = fs::read_dir(&path) else {
                     continue;
                 };
-                for entry in entries.flatten() {
+                let mut entries = entries.flatten().collect::<Vec<_>>();
+                entries.sort_by_key(|entry| entry.file_name());
+                for entry in entries {
                     let file = entry.file_name().to_string_lossy().into_owned();
                     if !file.starts_with("temp") || !file.ends_with("_input") {
                         continue;
@@ -58,23 +59,27 @@ impl ThermalSensorProvider {
                         .map(|value| value.trim().to_string())
                         .filter(|value| !value.is_empty())
                         .unwrap_or_else(|| channel.to_string());
-                    let key = bounded(format!("hwmon:{hwname}:{identity}:{channel}"));
-                    sensors.push(sensor(
-                        key,
-                        bounded(label),
-                        &bounded(hwname.clone()),
-                        "hwmon",
-                        now,
-                        read_temperature(&entry.path()),
-                    ));
-                    if sensors.len() == MAX_SENSORS {
-                        return sensors;
-                    }
+                    let key = format!("{identity}:{channel}");
+                    retain_bounded(
+                        &mut sensors,
+                        key.clone(),
+                        sensor(
+                            key,
+                            bounded(label),
+                            &bounded(hwname.clone()),
+                            "hwmon",
+                            confidence,
+                            now,
+                            read_temperature(&entry.path()),
+                        ),
+                    );
                 }
             }
         }
         if let Ok(zones) = fs::read_dir(&self.thermal_root) {
-            for zone in zones.flatten() {
+            let mut zones = zones.flatten().collect::<Vec<_>>();
+            zones.sort_by_key(|zone| zone.file_name());
+            for zone in zones {
                 let path = zone.path();
                 let name = zone.file_name().to_string_lossy().into_owned();
                 if !name.starts_with("thermal_zone") {
@@ -85,21 +90,36 @@ impl ThermalSensorProvider {
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty())
                     .unwrap_or_else(|| name.clone());
-                sensors.push(sensor(
-                    bounded(format!("acpi:{name}")),
-                    bounded(original),
-                    "ACPI thermal zone",
-                    "thermal",
-                    now,
-                    read_temperature(&path.join("temp")),
-                ));
-                if sensors.len() == MAX_SENSORS {
-                    break;
+                let (identity, confidence) = device_identity(&path, "thermal");
+                let key = format!("thermal:{identity}:temp");
+                let sensor = || {
+                    sensor(
+                        key.clone(),
+                        bounded(original),
+                        "ACPI thermal zone",
+                        "thermal",
+                        confidence,
+                        now,
+                        read_temperature(&path.join("temp")),
+                    )
+                };
+                if !sensors.contains_key(&key) {
+                    retain_bounded(&mut sensors, key.clone(), sensor());
                 }
             }
         }
-        sensors.sort_by(|a, b| a.id.cmp(&b.id));
-        sensors
+        let mut readings = Vec::with_capacity(MAX_SENSORS);
+        let mut last_successful = BTreeMap::new();
+        for (id, mut sensor) in sensors {
+            if sensor.value.is_some() {
+                last_successful.insert(id.clone(), now);
+            } else if let Some(timestamp) = self.last_successful.get(&id) {
+                sensor.last_successful_at_ms = Some(*timestamp);
+            }
+            readings.push(sensor);
+        }
+        self.last_successful = last_successful;
+        readings
     }
 }
 
@@ -108,6 +128,7 @@ fn sensor(
     label: String,
     provider_name: &str,
     provider: &str,
+    identity_confidence: &str,
     now: u64,
     reading: (Option<f32>, &'static str, Option<String>),
 ) -> ThermalSensor {
@@ -124,7 +145,7 @@ fn sensor(
         last_successful_at_ms: value.map(|_| now),
         hardware_sample_age_ms: None,
         availability: availability.into(),
-        identity_confidence: "unknown".into(),
+        identity_confidence: identity_confidence.into(),
         diagnostic_reason: reason,
     }
 }
@@ -154,6 +175,34 @@ fn read_temperature(path: &Path) -> (Option<f32>, &'static str, Option<String>) 
 
 fn bounded(value: String) -> String {
     value.chars().take(256).collect()
+}
+
+fn retain_bounded(
+    sensors: &mut BTreeMap<String, ThermalSensor>,
+    id: String,
+    sensor: ThermalSensor,
+) {
+    sensors.entry(id).or_insert(sensor);
+    if sensors.len() > MAX_SENSORS {
+        sensors.pop_last();
+    }
+}
+
+fn device_identity(path: &Path, class: &str) -> (String, &'static str) {
+    let device = fs::canonicalize(path.join("device"));
+    let (identity_path, confidence) = match device {
+        Ok(device) => (device, "medium"),
+        Err(_) => (
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+            "low",
+        ),
+    };
+    let digest = Sha256::digest(identity_path.as_os_str().as_encoded_bytes());
+    let hex = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    (format!("{class}:{}", &hex[..32]), confidence)
 }
 
 fn parse_millicelsius(raw: &str) -> Option<f32> {
@@ -233,6 +282,97 @@ mod tests {
         assert!(sensors
             .iter()
             .all(|sensor| sensor.availability == "malformed"));
+        assert!(sensors.windows(2).all(|pair| pair[0].id <= pair[1].id));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn device_identity_survives_class_renumbering_and_separates_duplicate_labels() {
+        let root = fixture();
+        let hwmon_root = root.join("hwmon");
+        let devices = root.join("devices");
+        fs::create_dir_all(&hwmon_root).unwrap();
+        fs::create_dir_all(devices.join("a")).unwrap();
+        fs::create_dir_all(devices.join("b")).unwrap();
+        for (name, target, value) in [("hwmon0", "a", "41000"), ("hwmon1", "b", "42000")] {
+            let device = hwmon_root.join(name);
+            fs::create_dir_all(&device).unwrap();
+            std::os::unix::fs::symlink(devices.join(target), device.join("device")).unwrap();
+            fs::write(device.join("name"), "fixture_driver\n").unwrap();
+            fs::write(device.join("temp1_input"), format!("{value}\n")).unwrap();
+            fs::write(device.join("temp1_label"), "Package\n").unwrap();
+        }
+        let mut provider = ThermalSensorProvider::new(&hwmon_root, root.join("thermal"));
+        let first = provider.read_sensors();
+        assert_eq!(first.len(), 2);
+        assert_ne!(first[0].id, first[1].id);
+        assert!(first
+            .iter()
+            .all(|sensor| sensor.identity_confidence == "medium"));
+        fs::rename(hwmon_root.join("hwmon0"), hwmon_root.join("hwmon8")).unwrap();
+        fs::rename(hwmon_root.join("hwmon1"), hwmon_root.join("hwmon9")).unwrap();
+        let renumbered = provider.read_sensors();
+        assert_eq!(
+            first.iter().map(|sensor| &sensor.id).collect::<Vec<_>>(),
+            renumbered
+                .iter()
+                .map(|sensor| &sensor.id)
+                .collect::<Vec<_>>()
+        );
+        assert!(renumbered.iter().all(|sensor| sensor.id.len() < 128));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_read_keeps_last_success_without_reusing_old_value() {
+        let root = fixture();
+        let device = root.join("hwmon/hwmon0");
+        fs::create_dir_all(&device).unwrap();
+        fs::write(device.join("name"), "fixture\n").unwrap();
+        fs::write(device.join("temp1_input"), "42000\n").unwrap();
+        let mut provider = ThermalSensorProvider::new(root.join("hwmon"), root.join("missing"));
+        let first = provider.read_sensors();
+        let success = first[0].last_successful_at_ms;
+        fs::write(device.join("temp1_input"), "invalid\n").unwrap();
+        let second = provider.read_sensors();
+        assert_eq!(second[0].value, None);
+        assert_eq!(second[0].availability, "malformed");
+        assert_eq!(second[0].last_successful_at_ms, success);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_device_link_is_limited_confidence_and_identifier_is_bounded() {
+        let root = fixture();
+        let device = root.join("hwmon/hwmon0");
+        fs::create_dir_all(&device).unwrap();
+        fs::write(device.join("name"), "driver-name-that-is-long\n").unwrap();
+        fs::write(device.join("temp1_input"), "39000\n").unwrap();
+        let sensors =
+            ThermalSensorProvider::new(root.join("hwmon"), root.join("missing")).read_sensors();
+        assert_eq!(sensors[0].identity_confidence, "low");
+        assert!(sensors[0].id.len() <= 128);
+        assert!(!sensors[0].id.contains(root.to_string_lossy().as_ref()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn acpi_zone_renumbering_uses_its_device_relationship() {
+        let root = fixture();
+        let zones = root.join("thermal");
+        let device = root.join("devices/platform/thermal");
+        fs::create_dir_all(&device).unwrap();
+        let zone = zones.join("thermal_zone0");
+        fs::create_dir_all(&zone).unwrap();
+        std::os::unix::fs::symlink(&device, zone.join("device")).unwrap();
+        fs::write(zone.join("type"), "board_temp\n").unwrap();
+        fs::write(zone.join("temp"), "44000\n").unwrap();
+        let mut provider = ThermalSensorProvider::new(root.join("missing"), &zones);
+        let first = provider.read_sensors();
+        fs::rename(&zone, zones.join("thermal_zone7")).unwrap();
+        let second = provider.read_sensors();
+        assert_eq!(first[0].id, second[0].id);
+        assert_eq!(first[0].identity_confidence, "medium");
         let _ = fs::remove_dir_all(root);
     }
 }

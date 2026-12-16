@@ -10,6 +10,8 @@ pub const MAX_SAMPLES_PER_SENSOR: usize = 3_600;
 pub struct HistoryPoint {
     pub timestamp_ms: u64,
     pub value: Option<f32>,
+    #[serde(default)]
+    pub break_before: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -31,6 +33,7 @@ struct SensorHistory {
     points: VecDeque<HistoryPoint>,
     stats: HistoryStats,
     total: f64,
+    last_seen_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -53,9 +56,23 @@ impl ThermalHistory {
             return false;
         }
         if !self.sensors.contains_key(sensor_id) && self.sensors.len() >= MAX_SENSORS {
-            return false;
+            let evict = self
+                .sensors
+                .iter()
+                .filter(|(id, _)| !is_primary(id))
+                .min_by_key(|(_, sensor)| sensor.last_seen_ms)
+                .map(|(id, sensor)| (id.clone(), sensor.last_seen_ms));
+            let Some((id, last_seen_ms)) = evict else {
+                return false;
+            };
+            if is_primary(sensor_id) || timestamp_ms.saturating_sub(last_seen_ms) > 3_600_000 {
+                self.sensors.remove(&id);
+            } else {
+                return false;
+            }
         }
         let sensor = self.sensors.entry(sensor_id.to_owned()).or_default();
+        sensor.last_seen_ms = timestamp_ms;
         if sensor
             .points
             .back()
@@ -71,6 +88,7 @@ impl ThermalHistory {
         sensor.points.push_back(HistoryPoint {
             timestamp_ms,
             value,
+            break_before: false,
         });
         if let Some(value) = value {
             sensor.stats.minimum = Some(sensor.stats.minimum.map_or(value, |v| v.min(value)));
@@ -86,6 +104,16 @@ impl ThermalHistory {
 
     pub fn samples(&self, sensor_id: &str) -> Option<&VecDeque<HistoryPoint>> {
         self.sensors.get(sensor_id).map(|sensor| &sensor.points)
+    }
+
+    pub fn push_gap_if_needed(&mut self, sensor_id: &str, timestamp_ms: u64) {
+        if self
+            .samples(sensor_id)
+            .and_then(|points| points.back())
+            .is_some_and(|point| point.value.is_some())
+        {
+            self.push(sensor_id, timestamp_ms, None);
+        }
     }
 
     pub fn sensor_ids(&self) -> impl Iterator<Item = &str> {
@@ -153,41 +181,64 @@ fn downsample_points(samples: &[HistoryPoint], limit: usize) -> Vec<HistoryPoint
         return samples.to_vec();
     }
     if limit == 1 {
-        return vec![*samples.last().expect("nonempty")];
+        return vec![samples[samples.len() - 1]];
     }
-    if limit == 2 {
-        return vec![samples[0], *samples.last().expect("nonempty")];
+
+    let mut indexes = vec![0, samples.len() - 1];
+    let mut extrema = samples
+        .iter()
+        .enumerate()
+        .filter_map(|(index, point)| point.value.map(|value| (index, value)))
+        .collect::<Vec<_>>();
+    extrema.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mean = extrema
+        .iter()
+        .map(|(_, value)| f64::from(*value))
+        .sum::<f64>()
+        / extrema.len().max(1) as f64;
+    extrema.sort_by(|a, b| {
+        (f64::from(b.1) - mean)
+            .abs()
+            .total_cmp(&(f64::from(a.1) - mean).abs())
+    });
+    for (index, _) in extrema {
+        if indexes.len() == limit {
+            break;
+        }
+        indexes.push(index);
     }
-    let bucket_count = limit.div_ceil(3).max(1);
-    let mut indexes = Vec::with_capacity(limit);
-    for bucket in 0..bucket_count {
-        let start = bucket * samples.len() / bucket_count;
-        let end = (bucket + 1) * samples.len() / bucket_count;
-        let (mut min, mut max) = (None, None);
-        let mut gap = None;
-        for (i, point) in samples.iter().enumerate().take(end).skip(start) {
-            if let Some(v) = point.value {
-                if min.is_none_or(|(_, old)| v < old) {
-                    min = Some((i, v));
-                }
-                if max.is_none_or(|(_, old)| v > old) {
-                    max = Some((i, v));
-                }
-            } else if gap.is_none() {
-                gap = Some(i);
-            }
+    let mut bucket = 0;
+    while indexes.len() < limit {
+        let index = bucket * samples.len() / limit;
+        if index >= samples.len() {
+            break;
         }
-        for index in [min.map(|v| v.0), max.map(|v| v.0), gap]
-            .into_iter()
-            .flatten()
-        {
-            indexes.push(index);
-        }
+        indexes.push(index);
+        bucket += 1;
     }
     indexes.sort_unstable();
     indexes.dedup();
-    debug_assert!(indexes.len() <= limit);
-    indexes.into_iter().map(|i| samples[i]).collect()
+    while indexes.len() > limit {
+        indexes.remove(indexes.len() - 2);
+    }
+    let mut previous = 0;
+    indexes
+        .into_iter()
+        .enumerate()
+        .map(|(position, index)| {
+            let mut point = samples[index];
+            point.break_before = position > 0
+                && samples[previous + 1..=index]
+                    .iter()
+                    .any(|sample| sample.value.is_none());
+            previous = index;
+            point
+        })
+        .collect()
+}
+
+fn is_primary(id: &str) -> bool {
+    matches!(id, "cpu.package" | "gpu.core")
 }
 
 fn valid_id(id: &str) -> bool {
@@ -240,6 +291,23 @@ mod tests {
         assert!(reduced.len() <= 10);
         assert!(reduced.iter().any(|p| p.value == Some(999.0)));
         assert!(history.downsample("cpu", 0).is_empty());
+    }
+
+    #[test]
+    fn essential_cpu_gpu_series_are_admitted_and_optional_series_retire() {
+        let mut history = ThermalHistory::default();
+        for index in 0..MAX_SENSORS {
+            assert!(history.push(&format!("optional-{index:02}"), 100, Some(30.0)));
+        }
+        assert!(history.push("cpu.package", 200, Some(50.0)));
+        assert!(history.push("gpu.core", 300, Some(60.0)));
+        assert!(history.samples("cpu.package").is_some());
+        assert!(history.samples("gpu.core").is_some());
+        assert_eq!(history.sensor_ids().count(), MAX_SENSORS);
+        assert!(history.push("new-optional", 3_600_301, Some(40.0)));
+        assert!(history.samples("new-optional").is_some());
+        assert!(history.samples("cpu.package").is_some());
+        assert!(history.samples("gpu.core").is_some());
     }
 
     #[test]
@@ -330,6 +398,63 @@ mod tests {
         assert_eq!(windows[0].points.last().unwrap().value, Some(360.0));
         assert!(windows[1].points.len() <= 12);
         assert!(windows[2].points.len() <= 12);
-        assert!(windows[1].points.iter().any(|point| point.value.is_none()));
+        assert!(windows[1].points.iter().any(|point| point.break_before));
+    }
+
+    #[test]
+    fn downsample_respects_all_limits_and_marks_every_retained_gap_boundary() {
+        for len in 0..=96 {
+            let samples = (0..len)
+                .map(|index| HistoryPoint {
+                    timestamp_ms: (index / 2) as u64,
+                    value: (index % 11 != 3).then_some((index as f32) - 40.0),
+                    break_before: false,
+                })
+                .collect::<Vec<_>>();
+            for limit in 0..=31 {
+                let points = downsample_points(&samples, limit);
+                assert!(points.len() <= limit, "len={len}, limit={limit}");
+                assert!(points
+                    .windows(2)
+                    .all(|pair| pair[0].timestamp_ms <= pair[1].timestamp_ms));
+                let mut previous_source_index = None;
+                let mut previous_value = None;
+                for point in &points {
+                    let source_index = samples
+                        .iter()
+                        .position(|source| {
+                            source.timestamp_ms == point.timestamp_ms && source.value == point.value
+                        })
+                        .unwrap();
+                    if let Some(previous) = previous_source_index {
+                        let has_gap = samples[previous + 1..=source_index]
+                            .iter()
+                            .any(|sample| sample.value.is_none());
+                        if has_gap && previous_value.is_some() && point.value.is_some() {
+                            assert!(point.break_before);
+                        }
+                    }
+                    previous_source_index = Some(source_index);
+                    previous_value = point.value;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_and_all_unavailable_inputs_are_bounded_without_panics() {
+        assert!(downsample_points(&[], 10).is_empty());
+        let missing = (0..30)
+            .map(|index| HistoryPoint {
+                timestamp_ms: (index / 2) as u64,
+                value: None,
+                break_before: false,
+            })
+            .collect::<Vec<_>>();
+        for limit in 0..=9 {
+            let points = downsample_points(&missing, limit);
+            assert!(points.len() <= limit);
+            assert!(points.iter().all(|point| point.value.is_none()));
+        }
     }
 }

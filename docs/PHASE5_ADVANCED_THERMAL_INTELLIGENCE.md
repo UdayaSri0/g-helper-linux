@@ -18,17 +18,30 @@ unprivileged UI-to-session-daemon D-Bus path transports the optional
 only `temp*_input` and ACPI zone `temp` files for reading; it never opens fan
 control endpoints. The production custom fan-write allowlist is unchanged.
 
-The provider caps discovery at 128 readings and each wire string at 256
-characters. The encoder also caps its response at 128 rows. Existing CPU,
+The provider retains at most 128 readings in deterministic identifier order.
+hwmon and ACPI IDs hash the canonical sysfs `device` relationship and channel,
+so class-directory renumbering does not change IDs when that relationship is
+available. The digest keeps absolute sysfs paths out of the identifier. Such
+IDs have medium identity confidence; fallback IDs based on the class device
+directory are marked low confidence and can change after renumbering. Distinct
+device paths remain distinct even when labels or basenames match. Each wire
+string is capped at 256 characters. Existing CPU,
 GPU, storage, and fan telemetry sources continue to be collected by their
 current providers; this inventory does not infer that a generic temperature
 belongs to the CPU, GPU, motherboard, memory, or another component.
 
 The session daemon owns one 1-second history update alongside the existing
 collection loop. It retains at most 16 sensor IDs and 3,600 points per ID in
-memory. Missing points are explicit, session statistics survive ring eviction,
-and a detected resume inserts a gap. A timestamp regression clears that
-sensor's retained ring and statistics. Daemon restart clears all history.
+memory. CPU and GPU series are admitted and transmitted before optional series.
+Missing points are explicit, session statistics survive ring eviction, and a
+detected resume inserts a gap. Disappeared optional sensors receive one gap
+marker and may be evicted after an hour of inactivity to make room. A timestamp
+regression clears that sensor's retained ring and statistics. History uses
+Linux boottime coordinates, which include suspend and are unaffected by
+wall-clock/NTP changes; no samples are synthesized for missed cycles. Session
+statistics are cumulative for the retained identity segment and differ from
+statistics computed over a selected chart window. Daemon restart clears all
+history.
 Telemetry exposes at most eight series, with 60 points for each of the 1-, 5-,
 15-, and 60-minute windows. Sensor IDs are limited to 128 bytes in the history
 engine. No history is written to disk.
@@ -39,13 +52,17 @@ Each reading includes a provider-qualified identifier, original hardware label,
 display name, component mapping, optional numeric value, unit, provider,
 collection timestamp, last successful collection timestamp, optional source
 sample age, availability, identity confidence, and diagnostic reason. Component
-and identity confidence remain `unknown` unless a source mapping is established.
+mappings remain `unknown` unless a source mapping is established. Identity
+confidence is `medium` when a canonical sysfs device link is available and
+`low` for the numbered class-directory fallback.
 Sysfs does not supply the physical sensor sample age, so it is left unset; the
 GUI identifies the age as unknown and a successful read is not described as a
 fresh hardware sample.
 
 Malformed values and temporary read failures remain visible as unavailable
-rows. Temperature values are interpreted as millidegrees Celsius and accepted
+rows. Last successful collection time is cached for currently discovered
+readings; a failed reading is omitted, so an old value is never shown as current.
+Device suspension is not inferred from a failed read. Temperature values are interpreted as millidegrees Celsius and accepted
 only when finite and within the provider's broad parser sanity range of -100 to
 250 °C. This range rejects malformed data; it is not a safety limit or
 manufacturer thermal threshold.
@@ -82,7 +99,10 @@ for CPU utilisation and GPU utilisation remain in place.
 
 No separate performance benchmark has been run. Discovery is bounded to 128
 rows; history is bounded to 16 × 3,600 points, and each D-Bus history response
-contains at most 8 × 4 × 60 points. Exact CPU, memory, polling, GUI redraw, and
+contains at most 8 × 4 × 60 points. Downsampled observations carry a
+`break_before` flag when omitted samples include a gap, so the GUI preserves a
+line break even when a missing point cannot fit in the budget. Exact CPU,
+memory, polling, GUI redraw, and
 D-Bus byte/latency measurements remain outstanding. No thermal stress test or
 live hardware access was performed.
 
