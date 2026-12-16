@@ -21,7 +21,8 @@ use rog_core::{
     LightingCaps, LightingDiagnostics, LightingDirection, LightingMode, LightingSpeed,
     LightingState, NamedProfile, PerformanceProfile, PermissionStatus, PolicyAction, PolicyConfig,
     PolicyState, PowerSource, ProfileSettings, RgbColor, SetupIssue, SetupStatus,
-    SuspendGapDetector, TelemetrySnapshot, ThermalHistory, PRIVILEGED_API_VERSION,
+    SuspendGapDetector, TelemetrySnapshot, ThermalDiagnosticEngine, ThermalHistory,
+    PRIVILEGED_API_VERSION,
 };
 use rog_providers::asusd::AsusdPlatformProvider;
 use rog_providers::aura::{
@@ -4344,6 +4345,7 @@ async fn main() -> anyhow::Result<()> {
     // Telemetry loop.
     let mut ticker = interval(Duration::from_secs(1));
     let mut thermal_history = ThermalHistory::default();
+    let mut thermal_diagnostics = ThermalDiagnosticEngine::default();
     let mut last_swap: Option<(u64, u64, u64)> = None; // (ts_ms, pswpin, pswpout)
     let mut next_fan_probe_recovery_ms = 0;
     let mut next_top_update_ms: u64 = 0;
@@ -4895,12 +4897,19 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
 
+                let history_timestamp_ms = rog_providers::upower::clock_boottime_ms()
+                    .unwrap_or_else(|_| now_ms());
                 update_thermal_history(
                     &mut thermal_history,
                     &mut telemetry,
-                    rog_providers::upower::clock_boottime_ms().unwrap_or_else(|_| now_ms()),
+                    history_timestamp_ms,
                     thermal_resume_gap,
                 );
+                telemetry.thermal_diagnostics = thermal_diagnostics
+                    .observe(&telemetry, history_timestamp_ms, thermal_resume_gap)
+                    .iter()
+                    .cloned()
+                    .collect();
                 daemon.set_control_state(current_profile, current_gpu_mode, current_battery_limit);
                 daemon.set_telemetry(telemetry, warnings);
                 let policy_telemetry = daemon.read_state().telemetry;
@@ -6884,6 +6893,16 @@ fn telemetry_to_dbus(t: &TelemetrySnapshot) -> HashMap<String, OwnedValue> {
                 .collect::<Vec<_>>()),
         );
     }
+    if !t.thermal_diagnostics.is_empty() {
+        m.insert(
+            dbus_keys::TELEMETRY_THERMAL_DIAGNOSTICS_KEY.into(),
+            ov(t.thermal_diagnostics
+                .iter()
+                .skip(t.thermal_diagnostics.len().saturating_sub(64))
+                .map(thermal_diagnostic_to_dbus)
+                .collect::<Vec<_>>()),
+        );
+    }
     if let Some(ps) = t.power_source {
         m.insert("power_source".to_string(), ov(power_source_to_str(ps)));
     }
@@ -7136,6 +7155,23 @@ fn history_point_to_dbus(point: &rog_core::HistoryPoint) -> HashMap<String, Owne
     }
     if let Some(value) = point.value.filter(|value| value.is_finite()) {
         row.insert("value".into(), OwnedValue::from(value as f64));
+    }
+    row
+}
+
+fn thermal_diagnostic_to_dbus(
+    event: &rog_core::ThermalDiagnosticEvent,
+) -> HashMap<String, OwnedValue> {
+    let mut row = HashMap::new();
+    row.insert("timestamp_ms".into(), OwnedValue::from(event.timestamp_ms));
+    for (key, value) in [
+        ("source", &event.source),
+        ("severity", &event.severity),
+        ("evidence", &event.evidence),
+        ("explanation", &event.explanation),
+        ("limitations", &event.limitations),
+    ] {
+        row.insert(key.into(), ov(value.chars().take(256).collect::<String>()));
     }
     row
 }
@@ -10326,6 +10362,30 @@ mod tests {
         assert_eq!(points.len(), THERMAL_HISTORY_WIRE_POINTS);
         assert!(!points[3].contains_key("value"));
         assert_eq!(bool::try_from(&points[4]["break_before"]).ok(), Some(true));
+    }
+
+    #[test]
+    fn telemetry_dbus_emits_bounded_advisory_diagnostic_events() {
+        let mut telemetry = TelemetrySnapshot::empty_now(42);
+        for timestamp_ms in 0..70 {
+            telemetry
+                .thermal_diagnostics
+                .push(rog_core::ThermalDiagnosticEvent {
+                    timestamp_ms,
+                    source: "cpu.package".into(),
+                    severity: "information".into(),
+                    evidence: "e".repeat(300),
+                    explanation: "rising trend observed".into(),
+                    limitations: "not a safety limit".into(),
+                });
+        }
+        let map = telemetry_to_dbus(&telemetry);
+        let rows = rows_from_value(&map[dbus_keys::TELEMETRY_THERMAL_DIAGNOSTICS_KEY]);
+        assert_eq!(rows.len(), 64);
+        assert_eq!(u64_from_map(&rows[0], "timestamp_ms"), Some(6));
+        assert_eq!(value_as_str(&rows[0], "source"), "cpu.package");
+        assert_eq!(value_as_str(&rows[0], "evidence").chars().count(), 256);
+        assert_eq!(value_as_str(&rows[0], "limitations"), "not a safety limit");
     }
 
     #[test]

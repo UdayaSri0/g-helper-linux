@@ -27,8 +27,8 @@ use rog_core::{
     FeatureAvailability, GpuSwitchState, HistoryPoint, HistoryStats, NamedProfile,
     PerformanceProfile, PermissionKind, PermissionState, PermissionStatus, PowerSource,
     PrivilegedCategory, PrivilegedStatus, ProfileSettings, RgbColor, SetupIssue, SetupSeverity,
-    SetupStatus, TelemetrySnapshot, ThermalHistorySnapshot, ThermalHistoryWindow, ThermalSensor,
-    TopProcessMem,
+    SetupStatus, TelemetrySnapshot, ThermalDiagnosticEvent, ThermalHistorySnapshot,
+    ThermalHistoryWindow, ThermalSensor, TopProcessMem,
 };
 use serde::Deserialize;
 use tracing::{debug, info, warn};
@@ -6093,6 +6093,15 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     advanced_sensors.set_expanded(false);
     fans_root.append(&advanced_sensors);
 
+    let thermal_diagnostics = gtk::Expander::new(Some("Recent thermal diagnostics"));
+    let thermal_diagnostics_list = gtk::ListBox::new();
+    thermal_diagnostics_list.set_selection_mode(gtk::SelectionMode::None);
+    thermal_diagnostics_list.add_css_class("boxed-list");
+    let rendered_thermal_diagnostics = Rc::new(RefCell::new(Vec::<ThermalDiagnosticEvent>::new()));
+    thermal_diagnostics.set_child(Some(&thermal_diagnostics_list));
+    thermal_diagnostics.set_expanded(false);
+    fans_root.append(&thermal_diagnostics);
+
     let curve_card = gtk::Box::new(gtk::Orientation::Vertical, 10);
     curve_card.add_css_class("fan-curve-card");
     let curve_title = gtk::Label::new(Some("Fan Curve Preview"));
@@ -8347,6 +8356,29 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                     advanced_sensors_list.append(&row);
                 }
                 *rendered_thermal_sensor_rows.borrow_mut() = sensor_rows;
+            }
+            if *rendered_thermal_diagnostics.borrow() != t.thermal_diagnostics {
+                while let Some(row) = thermal_diagnostics_list.first_child() {
+                    thermal_diagnostics_list.remove(&row);
+                }
+                if t.thermal_diagnostics.is_empty() {
+                    let row = adw::ActionRow::new();
+                    row.set_title("No advisory events recorded.");
+                    row.set_activatable(false);
+                    thermal_diagnostics_list.append(&row);
+                } else {
+                    for event in t.thermal_diagnostics.iter().rev().take(20) {
+                        let row = adw::ActionRow::new();
+                        row.set_title(&event.explanation);
+                        row.set_subtitle(&format!(
+                            "{} · {} · {} · {}",
+                            event.severity, event.source, event.evidence, event.limitations
+                        ));
+                        row.set_activatable(false);
+                        thermal_diagnostics_list.append(&row);
+                    }
+                }
+                *rendered_thermal_diagnostics.borrow_mut() = t.thermal_diagnostics.clone();
             }
             diag_service_nvidia.set_text(
                 t.gpu_telemetry_status
@@ -12792,6 +12824,22 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
             })
             .collect();
     }
+    if let Some(rows) = dbus_decode::rows(&map, dbus_keys::TELEMETRY_THERMAL_DIAGNOSTICS_KEY) {
+        t.thermal_diagnostics = rows
+            .iter()
+            .take(64)
+            .filter_map(|row| {
+                Some(ThermalDiagnosticEvent {
+                    timestamp_ms: dbus_decode::unsigned(row, "timestamp_ms")?,
+                    source: bounded_thermal_text(dbus_decode::string(row, "source")?),
+                    severity: bounded_thermal_text(dbus_decode::string(row, "severity")?),
+                    evidence: bounded_thermal_text(dbus_decode::string(row, "evidence")?),
+                    explanation: bounded_thermal_text(dbus_decode::string(row, "explanation")?),
+                    limitations: bounded_thermal_text(dbus_decode::string(row, "limitations")?),
+                })
+            })
+            .collect();
+    }
     if let Some(v) = dbus_decode::float(&map, dbus_keys::telemetry::BATTERY_PERCENT) {
         t.battery_percent = Some(v as f32);
     }
@@ -12991,6 +13039,10 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
     }
 
     t
+}
+
+fn bounded_thermal_text(value: String) -> String {
+    value.chars().take(256).collect()
 }
 
 fn thermal_history_points_from_dbus(row: &HashMap<String, OwnedValue>) -> Vec<HistoryPoint> {
@@ -20217,6 +20269,30 @@ mod tests {
         assert_eq!(sensor.component, "unknown");
         assert_eq!(sensor.value, Some(51.0));
         assert_eq!(sensor.hardware_sample_age_ms, None);
+    }
+
+    #[test]
+    fn telemetry_from_dbus_parses_bounded_thermal_diagnostics() {
+        let row = HashMap::<String, OwnedValue>::from([
+            ("timestamp_ms".into(), OwnedValue::from(123_u64)),
+            ("source".into(), ov("cpu.package".to_string())),
+            ("severity".into(), ov("information".to_string())),
+            ("evidence".into(), ov("rise observed".to_string())),
+            (
+                "explanation".into(),
+                ov("Rising temperature trend.".to_string()),
+            ),
+            ("limitations".into(), ov("Not a safety limit.".to_string())),
+        ]);
+        let map = HashMap::from([(
+            dbus_keys::TELEMETRY_THERMAL_DIAGNOSTICS_KEY.into(),
+            ov(vec![row]),
+        )]);
+        let telemetry = telemetry_from_dbus(map);
+        let event = telemetry.thermal_diagnostics.first().unwrap();
+        assert_eq!(event.timestamp_ms, 123);
+        assert_eq!(event.source, "cpu.package");
+        assert!(event.limitations.contains("Not a safety limit"));
     }
 
     #[test]

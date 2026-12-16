@@ -525,6 +525,7 @@ Current telemetry keys are grouped below.
 - `fan_rows`
 - `thermal_sensors` (optional additive read-only sensor inventory)
 - `thermal_history` (optional additive in-memory history summary)
+- `thermal_diagnostics` (optional bounded advisory event list)
 
 The optional GPU usage, VRAM, clock, power, and identity keys are best-effort values from the daemon-side `nvidia-smi` provider. The daemon selects the lowest reported NVIDIA GPU index deterministically (using PCI bus ID and UUID as tie-breakers), refreshes it every three seconds in one query, and caches the sample between one-second daemon ticks. Unsupported or `N/A` metrics are omitted individually. `gpu_temp_c` keeps its existing key and prefers the existing hwmon reading; NVIDIA temperature fills only a missing value. `gpu_telemetry_status` explains provider availability without making NVIDIA hardware mandatory.
 
@@ -542,6 +543,8 @@ The optional GPU usage, VRAM, clock, power, and identity keys are best-effort va
 `thermal_sensors` is an optional list capped at 128 rows. Each row includes a stable provider identifier, original label, display name, component mapping, unit, provider, collection timestamp, availability, identity confidence, and optional value, last successful collection, hardware sample age, and diagnostic reason. Unknown component mappings retain the source label and are not guessed. Missing or invalid values are omitted. The current sysfs sources do not supply hardware sample age, so successful collection does not imply a fresh physical sample.
 
 `thermal_history` is an optional list capped at eight series. Each series contains `sensor_id`, session-segment min/max/average and sample/unavailable counts, plus up to four `windows` with `range_seconds` 60, 300, 900, or 3600. Each window contains at most 60 timestamped `points`; a point without `value` is an explicit gap. A point may also set `break_before` when downsampling removed an unavailable interval between retained observations, so clients must not connect that point to its predecessor. History timestamps use the Linux boot-time clock (including suspend); they are ordering/window coordinates, not wall-clock report timestamps. History is held in daemon memory and clears on daemon restart. These additive fields do not change the Session API version or add hardware write methods.
+
+`thermal_diagnostics` contains at most 64 recent advisory events. Events include boottime timestamp, source, severity, evidence, explanation, and limitations. Events describe observed sensor availability, fan telemetry availability, resume gaps, and temperature rises of at least 5 °C within a 60-second observation window. The temperature criterion is a trend indicator only; it is not a device limit or overheating diagnosis. No CPU/GPU thermal-throttling indicator is currently exposed by the reviewed providers, so the daemon does not infer throttling from clock changes.
 
 ### Power and battery keys
 

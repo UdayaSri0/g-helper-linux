@@ -91,9 +91,14 @@ gaps, and use the existing theme-aware `HistoryGraph` widget. Sensor rows show
 source labels, available values or unavailable states, unknown component
 mappings, and the source-age limitation. The section adds no hardware controls.
 
-There is no new evidence-based thermal diagnostic engine, notification alert
-configuration, or thermal report command yet. The existing short UI histories
-for CPU utilisation and GPU utilisation remain in place.
+The daemon now records bounded advisory events for sensor availability
+transitions, unavailable fan telemetry, observed resume gaps, and sustained
+temperature rises. The trend criterion is explicitly observational; events do
+not establish a thermal safety limit or overheating. No supported CPU/GPU
+thermal throttle event source is currently available. Notification alert
+preferences, thermal report CLI commands, and recovery notifications remain
+unimplemented. The existing short UI histories for CPU utilisation and GPU
+utilisation remain in place.
 
 ## Performance and test evidence
 

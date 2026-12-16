@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::thermal_diagnostics::ThermalDiagnosticEvent;
 use crate::thermal_history::ThermalHistorySnapshot;
 use crate::{RogError, RogResult, ValidationWarning};
 
@@ -2907,6 +2908,10 @@ pub struct TelemetrySnapshot {
     #[serde(default)]
     pub thermal_history: Vec<ThermalHistorySnapshot>,
 
+    /// Advisory events derived from already collected read-only telemetry.
+    #[serde(default)]
+    pub thermal_diagnostics: Vec<ThermalDiagnosticEvent>,
+
     pub cpu_temp_c: Option<f32>,
     pub gpu_temp_c: Option<f32>,
     pub gpu_usage_percent: Option<f32>,
@@ -2988,6 +2993,7 @@ impl TelemetrySnapshot {
             timestamp_ms,
             thermal_sensors: Vec::new(),
             thermal_history: Vec::new(),
+            thermal_diagnostics: Vec::new(),
             cpu_temp_c: None,
             gpu_temp_c: None,
             gpu_usage_percent: None,
