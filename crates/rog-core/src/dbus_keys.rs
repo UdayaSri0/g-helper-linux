@@ -45,6 +45,7 @@ pub const FEATURE_ACCESS_REASON_SUFFIX: &str = "_reason";
 
 pub const TELEMETRY_FAN_ROWS_KEY: &str = "fan_rows";
 pub const TELEMETRY_THERMAL_SENSORS_KEY: &str = "thermal_sensors";
+pub const TELEMETRY_THERMAL_HISTORY_KEY: &str = "thermal_history";
 pub const FAN_ROW_HWMON_DEVICE_KEY: &str = "hwmon_device";
 pub const FAN_ROW_HWMON_PATH_KEY: &str = "hwmon_path";
 pub const FAN_ROW_INPUT_PATH_KEY: &str = "input_path";

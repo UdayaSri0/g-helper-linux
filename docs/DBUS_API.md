@@ -523,6 +523,8 @@ Current telemetry keys are grouped below.
 - `temps_c`
 - `fans_rpm`
 - `fan_rows`
+- `thermal_sensors` (optional additive read-only sensor inventory)
+- `thermal_history` (optional additive in-memory history summary)
 
 The optional GPU usage, VRAM, clock, power, and identity keys are best-effort values from the daemon-side `nvidia-smi` provider. The daemon selects the lowest reported NVIDIA GPU index deterministically (using PCI bus ID and UUID as tie-breakers), refreshes it every three seconds in one query, and caches the sample between one-second daemon ticks. Unsupported or `N/A` metrics are omitted individually. `gpu_temp_c` keeps its existing key and prefers the existing hwmon reading; NVIDIA temperature fills only a missing value. `gpu_telemetry_status` explains provider availability without making NVIDIA hardware mandatory.
 
@@ -536,6 +538,10 @@ The optional GPU usage, VRAM, clock, power, and identity keys are best-effort va
 - optional `raw_label`
 - `display_label`
 - optional `rpm`
+
+`thermal_sensors` is an optional list capped at 128 rows. Each row includes a stable provider identifier, original label, display name, component mapping, unit, provider, collection timestamp, availability, identity confidence, and optional value, last successful collection, hardware sample age, and diagnostic reason. Unknown component mappings retain the source label and are not guessed. Missing or invalid values are omitted. The current sysfs sources do not supply hardware sample age, so successful collection does not imply a fresh physical sample.
+
+`thermal_history` is an optional list capped at eight series. Each series contains `sensor_id`, session-segment min/max/average and sample/unavailable counts, plus up to four `windows` with `range_seconds` 60, 300, 900, or 3600. Each window contains at most 60 timestamped `points`; a point without `value` is an explicit gap. History is held in daemon memory and clears on daemon restart. These additive fields do not change the Session API version or add hardware write methods.
 
 ### Power and battery keys
 

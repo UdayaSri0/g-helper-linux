@@ -1,0 +1,335 @@
+//! Bounded, in-memory thermal telemetry history. No hardware I/O or clock access.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+
+pub const MAX_SENSORS: usize = 16;
+pub const MAX_SAMPLES_PER_SENSOR: usize = 3_600;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct HistoryPoint {
+    pub timestamp_ms: u64,
+    pub value: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct HistoryStats {
+    pub minimum: Option<f32>,
+    pub maximum: Option<f32>,
+    pub average: Option<f32>,
+    pub sample_count: usize,
+    pub unavailable_count: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ThermalHistory {
+    sensors: BTreeMap<String, SensorHistory>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SensorHistory {
+    points: VecDeque<HistoryPoint>,
+    stats: HistoryStats,
+    total: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ThermalHistorySnapshot {
+    pub sensor_id: String,
+    pub points: Vec<HistoryPoint>,
+    pub stats: HistoryStats,
+    pub windows: Vec<ThermalHistoryWindow>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ThermalHistoryWindow {
+    pub range_seconds: u64,
+    pub points: Vec<HistoryPoint>,
+}
+
+impl ThermalHistory {
+    pub fn push(&mut self, sensor_id: &str, timestamp_ms: u64, value: Option<f32>) -> bool {
+        if !valid_id(sensor_id) || value.is_some_and(|v| !v.is_finite()) {
+            return false;
+        }
+        if !self.sensors.contains_key(sensor_id) && self.sensors.len() >= MAX_SENSORS {
+            return false;
+        }
+        let sensor = self.sensors.entry(sensor_id.to_owned()).or_default();
+        if sensor
+            .points
+            .back()
+            .is_some_and(|last| timestamp_ms < last.timestamp_ms)
+        {
+            sensor.points.clear();
+            sensor.stats = HistoryStats::default();
+            sensor.total = 0.0;
+        }
+        if sensor.points.len() == MAX_SAMPLES_PER_SENSOR {
+            sensor.points.pop_front();
+        }
+        sensor.points.push_back(HistoryPoint {
+            timestamp_ms,
+            value,
+        });
+        if let Some(value) = value {
+            sensor.stats.minimum = Some(sensor.stats.minimum.map_or(value, |v| v.min(value)));
+            sensor.stats.maximum = Some(sensor.stats.maximum.map_or(value, |v| v.max(value)));
+            sensor.total += f64::from(value);
+            sensor.stats.sample_count += 1;
+            sensor.stats.average = Some((sensor.total / sensor.stats.sample_count as f64) as f32);
+        } else {
+            sensor.stats.unavailable_count += 1;
+        }
+        true
+    }
+
+    pub fn samples(&self, sensor_id: &str) -> Option<&VecDeque<HistoryPoint>> {
+        self.sensors.get(sensor_id).map(|sensor| &sensor.points)
+    }
+
+    pub fn sensor_ids(&self) -> impl Iterator<Item = &str> {
+        self.sensors.keys().map(String::as_str)
+    }
+
+    pub fn snapshot(&self, sensor_id: &str, limit: usize) -> Option<ThermalHistorySnapshot> {
+        self.samples(sensor_id)?;
+        Some(ThermalHistorySnapshot {
+            sensor_id: sensor_id.to_owned(),
+            points: self.downsample(sensor_id, limit),
+            stats: self.stats(sensor_id),
+            windows: Vec::new(),
+        })
+    }
+
+    pub fn snapshot_windows(
+        &self,
+        sensor_id: &str,
+        now_ms: u64,
+        limit: usize,
+        ranges_seconds: &[u64],
+    ) -> Option<(ThermalHistorySnapshot, Vec<ThermalHistoryWindow>)> {
+        let samples = self.samples(sensor_id)?;
+        let snapshot = self.snapshot(sensor_id, limit)?;
+        let windows = ranges_seconds
+            .iter()
+            .map(|&range_seconds| {
+                let start = now_ms.saturating_sub(range_seconds.saturating_mul(1_000));
+                let points = samples
+                    .iter()
+                    .copied()
+                    .filter(|point| point.timestamp_ms >= start && point.timestamp_ms <= now_ms)
+                    .collect::<Vec<_>>();
+                let points = downsample_points(&points, limit);
+                ThermalHistoryWindow {
+                    range_seconds,
+                    points,
+                }
+            })
+            .collect();
+        Some((snapshot, windows))
+    }
+
+    pub fn stats(&self, sensor_id: &str) -> HistoryStats {
+        self.sensors
+            .get(sensor_id)
+            .map_or_default(|sensor| sensor.stats)
+    }
+
+    /// Reduce to at most `limit` points, preserving each bucket's minimum and maximum.
+    pub fn downsample(&self, sensor_id: &str, limit: usize) -> Vec<HistoryPoint> {
+        let Some(samples) = self.samples(sensor_id) else {
+            return Vec::new();
+        };
+        downsample_points(&samples.iter().copied().collect::<Vec<_>>(), limit)
+    }
+}
+
+fn downsample_points(samples: &[HistoryPoint], limit: usize) -> Vec<HistoryPoint> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    if samples.len() <= limit {
+        return samples.to_vec();
+    }
+    if limit == 1 {
+        return vec![*samples.last().expect("nonempty")];
+    }
+    if limit == 2 {
+        return vec![samples[0], *samples.last().expect("nonempty")];
+    }
+    let bucket_count = limit.div_ceil(3).max(1);
+    let mut indexes = Vec::with_capacity(limit);
+    for bucket in 0..bucket_count {
+        let start = bucket * samples.len() / bucket_count;
+        let end = (bucket + 1) * samples.len() / bucket_count;
+        let (mut min, mut max) = (None, None);
+        let mut gap = None;
+        for (i, point) in samples.iter().enumerate().take(end).skip(start) {
+            if let Some(v) = point.value {
+                if min.is_none_or(|(_, old)| v < old) {
+                    min = Some((i, v));
+                }
+                if max.is_none_or(|(_, old)| v > old) {
+                    max = Some((i, v));
+                }
+            } else if gap.is_none() {
+                gap = Some(i);
+            }
+        }
+        for index in [min.map(|v| v.0), max.map(|v| v.0), gap]
+            .into_iter()
+            .flatten()
+        {
+            indexes.push(index);
+        }
+    }
+    indexes.sort_unstable();
+    indexes.dedup();
+    debug_assert!(indexes.len() <= limit);
+    indexes.into_iter().map(|i| samples[i]).collect()
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_and_stats_preserve_missing_points() {
+        let mut history = ThermalHistory::default();
+        assert!(history.push("cpu", 1, Some(40.0)));
+        assert!(history.push("cpu", 2, None));
+        assert!(history.push("cpu", 3, Some(60.0)));
+        assert_eq!(
+            history.stats("cpu"),
+            HistoryStats {
+                minimum: Some(40.0),
+                maximum: Some(60.0),
+                average: Some(50.0),
+                sample_count: 2,
+                unavailable_count: 1,
+            }
+        );
+        for i in 0..MAX_SAMPLES_PER_SENSOR + 1 {
+            history.push("bounded", i as u64, Some(i as f32));
+        }
+        assert_eq!(
+            history.samples("bounded").unwrap().len(),
+            MAX_SAMPLES_PER_SENSOR
+        );
+        assert!(!history.push("", 0, Some(1.0)));
+        assert!(!history.push("nan", 0, Some(f32::NAN)));
+    }
+
+    #[test]
+    fn sensor_cap_and_peak_downsampling() {
+        let mut history = ThermalHistory::default();
+        for i in 0..MAX_SENSORS {
+            assert!(history.push(&format!("s{i}"), 0, None));
+        }
+        assert!(!history.push("overflow", 0, None));
+        let mut history = ThermalHistory::default();
+        for i in 0..100 {
+            history.push("cpu", i, Some(if i == 51 { 999.0 } else { i as f32 }));
+        }
+        let reduced = history.downsample("cpu", 10);
+        assert!(reduced.len() <= 10);
+        assert!(reduced.iter().any(|p| p.value == Some(999.0)));
+        assert!(history.downsample("cpu", 0).is_empty());
+    }
+
+    #[test]
+    fn downsampling_preserves_gaps_and_bucket_extrema_within_limit() {
+        let mut history = ThermalHistory::default();
+        for i in 0..60 {
+            history.push(
+                "cpu",
+                i,
+                if i % 4 == 0 {
+                    None
+                } else {
+                    Some(if i == 17 { 999.0 } else { i as f32 })
+                },
+            );
+        }
+        let reduced = history.downsample("cpu", 12);
+        assert!(reduced.len() <= 12);
+        assert!(reduced.iter().any(|p| p.value.is_none()));
+        assert!(reduced.iter().any(|p| p.value == Some(999.0)));
+    }
+
+    #[test]
+    fn timestamp_regression_starts_a_fresh_session_for_sensor() {
+        let mut history = ThermalHistory::default();
+        history.push("cpu", 100, Some(99.0));
+        history.push("cpu", 10, Some(20.0));
+        assert_eq!(history.samples("cpu").unwrap().as_slices().0.len(), 1);
+        assert_eq!(history.stats("cpu").maximum, Some(20.0));
+    }
+
+    #[test]
+    fn two_point_downsample_respects_limit_and_snapshot_includes_stats() {
+        let mut history = ThermalHistory::default();
+        for (i, value) in [Some(1.0), None, Some(99.0), Some(3.0)]
+            .into_iter()
+            .enumerate()
+        {
+            history.push("cpu", i as u64, value);
+        }
+        let reduced = history.downsample("cpu", 2);
+        assert_eq!(reduced.len(), 2);
+        let snapshot = history.snapshot("cpu", 2).unwrap();
+        assert_eq!(snapshot.points, reduced);
+        assert_eq!(snapshot.stats.maximum, Some(99.0));
+        assert!(history.snapshot("missing", 10).is_none());
+    }
+
+    #[test]
+    fn cumulative_stats_survive_ring_eviction() {
+        let mut history = ThermalHistory::default();
+        for i in 0..=MAX_SAMPLES_PER_SENSOR {
+            let value = if i == 0 {
+                -10.0
+            } else if i == MAX_SAMPLES_PER_SENSOR {
+                100.0
+            } else {
+                1.0
+            };
+            history.push("cpu", i as u64, Some(value));
+        }
+        let stats = history.stats("cpu");
+        assert_eq!(
+            history.samples("cpu").unwrap().len(),
+            MAX_SAMPLES_PER_SENSOR
+        );
+        assert_eq!(stats.minimum, Some(-10.0));
+        assert_eq!(stats.maximum, Some(100.0));
+        assert_eq!(stats.sample_count, MAX_SAMPLES_PER_SENSOR + 1);
+    }
+
+    #[test]
+    fn range_windows_filter_by_time_preserve_gaps_and_obey_point_limit() {
+        let mut history = ThermalHistory::default();
+        for second in 0..=360 {
+            let timestamp_ms = second * 10_000;
+            history.push(
+                "cpu",
+                timestamp_ms,
+                (second != 359).then_some(second as f32),
+            );
+        }
+        let (snapshot, windows) = history
+            .snapshot_windows("cpu", 3_600_000, 12, &[60, 300, 3_600])
+            .unwrap();
+        assert_eq!(snapshot.stats.sample_count, 360);
+        assert_eq!(windows[0].points.len(), 7);
+        assert_eq!(windows[0].points.last().unwrap().value, Some(360.0));
+        assert!(windows[1].points.len() <= 12);
+        assert!(windows[2].points.len() <= 12);
+        assert!(windows[1].points.iter().any(|point| point.value.is_none()));
+    }
+}

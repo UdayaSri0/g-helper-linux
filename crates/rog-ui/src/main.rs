@@ -24,10 +24,11 @@ use rog_core::{
     DependencyStatus, DeviceCaps, ErrorCategory, FanCaps, FanControlMode, FanCurve, FanCurvePolicy,
     FanCurvePreset, FanCurveReadback, FanDomain, FanInfo, FanMappingConfidence, FanPoint, FanState,
     FanTelemetry, FanWritePolicyDecision, FanWriteSupportState, FeatureAccessState,
-    FeatureAvailability, GpuSwitchState, NamedProfile, PerformanceProfile, PermissionKind,
-    PermissionState, PermissionStatus, PowerSource, PrivilegedCategory, PrivilegedStatus,
-    ProfileSettings, RgbColor, SetupIssue, SetupSeverity, SetupStatus, TelemetrySnapshot,
-    ThermalSensor, TopProcessMem,
+    FeatureAvailability, GpuSwitchState, HistoryPoint, HistoryStats, NamedProfile,
+    PerformanceProfile, PermissionKind, PermissionState, PermissionStatus, PowerSource,
+    PrivilegedCategory, PrivilegedStatus, ProfileSettings, RgbColor, SetupIssue, SetupSeverity,
+    SetupStatus, TelemetrySnapshot, ThermalHistorySnapshot, ThermalHistoryWindow, ThermalSensor,
+    TopProcessMem,
 };
 use serde::Deserialize;
 use tracing::{debug, info, warn};
@@ -6028,13 +6029,67 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     }
     fans_root.append(&fans_controls);
 
+    let thermal_history_range = Rc::new(std::cell::Cell::new(60_u64));
+    let thermal_history_group = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    thermal_history_group.add_css_class("fan-control-panel");
+    let thermal_history_title = gtk::Label::new(Some("Thermal history"));
+    thermal_history_title.set_xalign(0.0);
+    thermal_history_title.add_css_class("title-3");
+    let thermal_history_stats_label = gtk::Label::new(Some("Session statistics unavailable."));
+    thermal_history_stats_label.set_xalign(0.0);
+    thermal_history_stats_label.set_wrap(true);
+    thermal_history_stats_label.add_css_class("dim-label");
+    let thermal_history_range_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let thermal_history_range_label = gtk::Label::new(Some("Time range"));
+    thermal_history_range_label.set_xalign(0.0);
+    let thermal_history_range_combo = gtk::ComboBoxText::new();
+    style_combo_control(&thermal_history_range_combo);
+    for (seconds, label) in [
+        (60, "1 minute"),
+        (300, "5 minutes"),
+        (900, "15 minutes"),
+        (3600, "1 hour"),
+    ] {
+        thermal_history_range_combo.append(Some(&seconds.to_string()), label);
+    }
+    thermal_history_range_combo.set_active_id(Some("60"));
+    {
+        let range = thermal_history_range.clone();
+        thermal_history_range_combo.connect_changed(move |combo| {
+            if let Some(seconds) = combo.active_id().and_then(|id| id.parse::<u64>().ok()) {
+                range.set(seconds);
+            }
+        });
+    }
+    thermal_history_range_row.append(&thermal_history_range_label);
+    thermal_history_range_row.append(&thermal_history_range_combo);
+    let thermal_history_grid = gtk::FlowBox::new();
+    thermal_history_grid.set_selection_mode(gtk::SelectionMode::None);
+    thermal_history_grid.set_min_children_per_line(1);
+    thermal_history_grid.set_max_children_per_line(2);
+    thermal_history_grid.set_homogeneous(true);
+    thermal_history_grid.set_row_spacing(12);
+    thermal_history_grid.set_column_spacing(12);
+    let cooling_cpu_history_graph =
+        HistoryGraph::new("CPU temperature", 30.0, 100.0, "°C", (0.24, 0.76, 0.67));
+    let cooling_gpu_history_graph =
+        HistoryGraph::new("GPU temperature", 30.0, 100.0, "°C", (0.68, 0.48, 0.96));
+    cooling_cpu_history_graph.set_content_height(150);
+    cooling_gpu_history_graph.set_content_height(150);
+    thermal_history_grid.insert(cooling_cpu_history_graph.widget(), -1);
+    thermal_history_grid.insert(cooling_gpu_history_graph.widget(), -1);
+    thermal_history_group.append(&thermal_history_title);
+    thermal_history_group.append(&thermal_history_stats_label);
+    thermal_history_group.append(&thermal_history_range_row);
+    thermal_history_group.append(&thermal_history_grid);
+    fans_root.append(&thermal_history_group);
+
     let advanced_sensors = gtk::Expander::new(Some("Advanced thermal sensors"));
-    let advanced_sensors_label = gtk::Label::new(Some("No kernel temperature sensors discovered."));
-    advanced_sensors_label.set_xalign(0.0);
-    advanced_sensors_label.set_wrap(true);
-    advanced_sensors_label.set_selectable(true);
-    advanced_sensors_label.add_css_class("dim-label");
-    advanced_sensors.set_child(Some(&advanced_sensors_label));
+    let advanced_sensors_list = gtk::ListBox::new();
+    advanced_sensors_list.set_selection_mode(gtk::SelectionMode::None);
+    advanced_sensors_list.add_css_class("boxed-list");
+    let rendered_thermal_sensor_rows = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    advanced_sensors.set_child(Some(&advanced_sensors_list));
     advanced_sensors.set_expanded(false);
     fans_root.append(&advanced_sensors);
 
@@ -8265,9 +8320,33 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         );
 
         if let Some(t) = telemetry {
-            let sensor_summary = thermal_sensors_display_text(&t.thermal_sensors);
-            if advanced_sensors_label.text().as_str() != sensor_summary {
-                advanced_sensors_label.set_text(&sensor_summary);
+            let sensor_rows = thermal_sensor_rows(&t.thermal_sensors, &t.thermal_history);
+            let history_stats = thermal_history_stats_text(&t.thermal_history);
+            if thermal_history_stats_label.text().as_str() != history_stats {
+                thermal_history_stats_label.set_text(&history_stats);
+            }
+            cooling_cpu_history_graph.set_samples(&thermal_history_values(
+                &t.thermal_history,
+                "cpu.package",
+                thermal_history_range.get(),
+            ));
+            cooling_gpu_history_graph.set_samples(&thermal_history_values(
+                &t.thermal_history,
+                "gpu.core",
+                thermal_history_range.get(),
+            ));
+            if *rendered_thermal_sensor_rows.borrow() != sensor_rows {
+                while let Some(row) = advanced_sensors_list.first_child() {
+                    advanced_sensors_list.remove(&row);
+                }
+                for (title, subtitle) in &sensor_rows {
+                    let row = adw::ActionRow::new();
+                    row.set_title(title);
+                    row.set_subtitle(subtitle);
+                    row.set_activatable(false);
+                    advanced_sensors_list.append(&row);
+                }
+                *rendered_thermal_sensor_rows.borrow_mut() = sensor_rows;
             }
             diag_service_nvidia.set_text(
                 t.gpu_telemetry_status
@@ -12456,9 +12535,15 @@ fn push_history(buf: &mut Vec<f32>, value: Option<f32>, max_samples: usize) {
     }
 }
 
-fn thermal_sensors_display_text(sensors: &[ThermalSensor]) -> String {
+fn thermal_sensor_rows(
+    sensors: &[ThermalSensor],
+    histories: &[ThermalHistorySnapshot],
+) -> Vec<(String, String)> {
     if sensors.is_empty() {
-        return "No kernel temperature sensors discovered.".into();
+        return vec![(
+            "Thermal sensors".into(),
+            "No kernel temperature sensors discovered.".into(),
+        )];
     }
     sensors
         .iter()
@@ -12469,10 +12554,86 @@ fn thermal_sensors_display_text(sensors: &[ThermalSensor]) -> String {
                 .filter(|value| value.is_finite())
                 .map(|value| format!("{value:.1} {}", sensor.unit))
                 .unwrap_or_else(|| format!("Unavailable ({})", sensor.availability));
-            format!(
-                "{} — {} — component {} — source sample age unknown",
-                sensor.original_label, reading, sensor.component
+            let stats = histories
+                .iter()
+                .find(|history| history.sensor_id == sensor.id)
+                .map(|history| {
+                    let values = [
+                        ("min", history.stats.minimum),
+                        ("max", history.stats.maximum),
+                        ("avg", history.stats.average),
+                    ]
+                    .into_iter()
+                    .filter_map(|(label, value)| {
+                        value.map(|value| format!("{label} {value:.1} {}", sensor.unit))
+                    })
+                    .collect::<Vec<_>>();
+                    format!(
+                        "{} ({} samples, {} unavailable)",
+                        values.join(", "),
+                        history.stats.sample_count,
+                        history.stats.unavailable_count
+                    )
+                });
+            (
+                sensor.original_label.clone(),
+                format!(
+                    "{} · component {} · source sample age unknown",
+                    reading, sensor.component
+                ) + &stats.map(|stats| format!(" · {stats}")).unwrap_or_default(),
             )
+        })
+        .collect()
+}
+
+fn thermal_history_values(
+    histories: &[ThermalHistorySnapshot],
+    sensor_id: &str,
+    range_seconds: u64,
+) -> Vec<f32> {
+    let Some(history) = histories
+        .iter()
+        .find(|history| history.sensor_id == sensor_id)
+    else {
+        return Vec::new();
+    };
+    let points = history
+        .windows
+        .iter()
+        .find(|window| window.range_seconds == range_seconds)
+        .map(|window| window.points.as_slice())
+        .unwrap_or(&history.points);
+    points
+        .iter()
+        .map(|point| point.value.unwrap_or(f32::NAN))
+        .collect()
+}
+
+fn thermal_history_stats_text(histories: &[ThermalHistorySnapshot]) -> String {
+    [("cpu.package", "CPU"), ("gpu.core", "GPU")]
+        .into_iter()
+        .filter_map(|(id, label)| {
+            let stats = &histories
+                .iter()
+                .find(|history| history.sensor_id == id)?
+                .stats;
+            Some(format!(
+                "{label}: min {} · max {} · avg {} · {} samples · {} unavailable",
+                stats
+                    .minimum
+                    .map(|value| format!("{value:.1} °C"))
+                    .unwrap_or_else(|| "—".into()),
+                stats
+                    .maximum
+                    .map(|value| format!("{value:.1} °C"))
+                    .unwrap_or_else(|| "—".into()),
+                stats
+                    .average
+                    .map(|value| format!("{value:.1} °C"))
+                    .unwrap_or_else(|| "—".into()),
+                stats.sample_count,
+                stats.unavailable_count
+            ))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -12566,6 +12727,7 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
     if let Some(rows) = dbus_decode::rows(&map, dbus_keys::TELEMETRY_THERMAL_SENSORS_KEY) {
         t.thermal_sensors = rows
             .iter()
+            .take(128)
             .filter_map(|row| {
                 Some(ThermalSensor {
                     id: dbus_decode::string(row, "id")?,
@@ -12583,6 +12745,45 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
                     availability: dbus_decode::string(row, "availability")?,
                     identity_confidence: dbus_decode::string(row, "identity_confidence")?,
                     diagnostic_reason: dbus_decode::string(row, "diagnostic_reason"),
+                })
+            })
+            .collect();
+    }
+    if let Some(rows) = dbus_decode::rows(&map, dbus_keys::TELEMETRY_THERMAL_HISTORY_KEY) {
+        t.thermal_history = rows
+            .iter()
+            .take(8)
+            .filter_map(|row| {
+                let windows = dbus_decode::rows(row, "windows")
+                    .unwrap_or_default()
+                    .iter()
+                    .take(4)
+                    .filter_map(|window| {
+                        Some(ThermalHistoryWindow {
+                            range_seconds: dbus_decode::unsigned(window, "range_seconds")?,
+                            points: thermal_history_points_from_dbus(window),
+                        })
+                    })
+                    .collect();
+                Some(ThermalHistorySnapshot {
+                    sensor_id: dbus_decode::string(row, "sensor_id")?,
+                    points: thermal_history_points_from_dbus(row),
+                    stats: HistoryStats {
+                        minimum: dbus_decode::float(row, "minimum")
+                            .map(|value| value as f32)
+                            .filter(|value| value.is_finite()),
+                        maximum: dbus_decode::float(row, "maximum")
+                            .map(|value| value as f32)
+                            .filter(|value| value.is_finite()),
+                        average: dbus_decode::float(row, "average")
+                            .map(|value| value as f32)
+                            .filter(|value| value.is_finite()),
+                        sample_count: dbus_decode::unsigned(row, "sample_count")
+                            .and_then(|value| usize::try_from(value).ok())?,
+                        unavailable_count: dbus_decode::unsigned(row, "unavailable_count")
+                            .and_then(|value| usize::try_from(value).ok())?,
+                    },
+                    windows,
                 })
             })
             .collect();
@@ -12786,6 +12987,22 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
     }
 
     t
+}
+
+fn thermal_history_points_from_dbus(row: &HashMap<String, OwnedValue>) -> Vec<HistoryPoint> {
+    dbus_decode::rows(row, "points")
+        .unwrap_or_default()
+        .iter()
+        .take(60)
+        .filter_map(|point| {
+            Some(HistoryPoint {
+                timestamp_ms: dbus_decode::unsigned(point, "timestamp_ms")?,
+                value: dbus_decode::float(point, "value")
+                    .map(|value| value as f32)
+                    .filter(|value| value.is_finite()),
+            })
+        })
+        .collect()
 }
 
 fn battery_capacity_from_dbus(map: &HashMap<String, OwnedValue>) -> Option<BatteryCapacity> {
@@ -19998,7 +20215,47 @@ mod tests {
     }
 
     #[test]
-    fn advanced_thermal_sensor_text_preserves_unknown_mapping_and_unavailable_state() {
+    fn telemetry_from_dbus_preserves_explicit_thermal_history_gaps() {
+        let available = HashMap::<String, OwnedValue>::from([
+            ("timestamp_ms".into(), OwnedValue::from(10_u64)),
+            ("value".into(), OwnedValue::from(55.0_f64)),
+        ]);
+        let missing = HashMap::<String, OwnedValue>::from([(
+            "timestamp_ms".into(),
+            OwnedValue::from(11_u64),
+        )]);
+        let window = HashMap::<String, OwnedValue>::from([
+            ("range_seconds".into(), OwnedValue::from(60_u64)),
+            (
+                "points".into(),
+                ov(vec![available.clone(), missing.clone()]),
+            ),
+        ]);
+        let row = HashMap::<String, OwnedValue>::from([
+            ("sensor_id".into(), ov("cpu.package".to_string())),
+            ("sample_count".into(), OwnedValue::from(1_u64)),
+            ("unavailable_count".into(), OwnedValue::from(1_u64)),
+            ("minimum".into(), OwnedValue::from(55.0_f64)),
+            ("maximum".into(), OwnedValue::from(55.0_f64)),
+            ("average".into(), OwnedValue::from(55.0_f64)),
+            ("windows".into(), ov(vec![window])),
+        ]);
+        let map = HashMap::from([(
+            dbus_keys::TELEMETRY_THERMAL_HISTORY_KEY.into(),
+            ov(vec![row]),
+        )]);
+
+        let telemetry = telemetry_from_dbus(map);
+        let history = telemetry.thermal_history.first().unwrap();
+        assert_eq!(history.sensor_id, "cpu.package");
+        assert_eq!(history.stats.unavailable_count, 1);
+        assert!(history.points.is_empty());
+        assert_eq!(history.windows[0].range_seconds, 60);
+        assert_eq!(history.windows[0].points.len(), 2);
+    }
+
+    #[test]
+    fn advanced_thermal_sensor_rows_preserve_unknown_mapping_and_unavailable_state() {
         let sensor = ThermalSensor {
             id: "hwmon:fixture:0:temp1".into(),
             original_label: "temp1".into(),
@@ -20014,11 +20271,54 @@ mod tests {
             identity_confidence: "unknown".into(),
             diagnostic_reason: Some("permission denied".into()),
         };
-        let text = thermal_sensors_display_text(&[sensor]);
-        assert!(text.contains("temp1"));
-        assert!(text.contains("Unavailable (permission_denied)"));
-        assert!(text.contains("component unknown"));
-        assert!(text.contains("source sample age unknown"));
+        let history = ThermalHistorySnapshot {
+            sensor_id: sensor.id.clone(),
+            points: vec![],
+            stats: HistoryStats {
+                minimum: None,
+                maximum: None,
+                average: None,
+                sample_count: 0,
+                unavailable_count: 3,
+            },
+            windows: vec![],
+        };
+        let rows = thermal_sensor_rows(&[sensor], &[history]);
+        assert_eq!(rows[0].0, "temp1");
+        assert!(rows[0].1.contains("Unavailable (permission_denied)"));
+        assert!(rows[0].1.contains("component unknown"));
+        assert!(rows[0].1.contains("source sample age unknown"));
+        assert!(rows[0].1.contains("0 samples, 3 unavailable"));
+    }
+
+    #[test]
+    fn thermal_history_range_selection_preserves_gaps() {
+        let series = ThermalHistorySnapshot {
+            sensor_id: "cpu.package".into(),
+            points: vec![HistoryPoint {
+                timestamp_ms: 1,
+                value: Some(40.0),
+            }],
+            stats: HistoryStats::default(),
+            windows: vec![ThermalHistoryWindow {
+                range_seconds: 300,
+                points: vec![
+                    HistoryPoint {
+                        timestamp_ms: 1,
+                        value: Some(40.0),
+                    },
+                    HistoryPoint {
+                        timestamp_ms: 2,
+                        value: None,
+                    },
+                ],
+            }],
+        };
+        let histories = [series];
+        let values = thermal_history_values(&histories, "cpu.package", 300);
+        assert_eq!(values[0], 40.0);
+        assert!(values[1].is_nan());
+        assert!(thermal_history_stats_text(&histories).contains("CPU: min — · max — · avg —"));
     }
 
     #[test]

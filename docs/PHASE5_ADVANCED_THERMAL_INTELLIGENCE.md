@@ -2,9 +2,11 @@
 
 ## Status
 
-Phase 5 is in progress. The first Phase 5A software milestone adds a read-only
-inventory of kernel hwmon temperature inputs and ACPI thermal zones. Thermal
-history, diagnostics, alerts, reports, and the Thermal Intelligence interface
+Phase 5 is in progress. Phase 5A has a read-only inventory of kernel hwmon
+temperature inputs and ACPI thermal zones. Phase 5B has an in-memory daemon
+history engine and bounded range snapshots. Phase 5D has a first Cooling page
+history view and advanced sensor list. Evidence-based diagnostics, alerts,
+reports, a fuller component dashboard, and hardware compatibility expansion
 remain unimplemented. Gate C remains deferred; issues #64 and #65 remain open.
 
 ## Architecture and safety
@@ -21,6 +23,15 @@ characters. The encoder also caps its response at 128 rows. Existing CPU,
 GPU, storage, and fan telemetry sources continue to be collected by their
 current providers; this inventory does not infer that a generic temperature
 belongs to the CPU, GPU, motherboard, memory, or another component.
+
+The session daemon owns one 1-second history update alongside the existing
+collection loop. It retains at most 16 sensor IDs and 3,600 points per ID in
+memory. Missing points are explicit, session statistics survive ring eviction,
+and a detected resume inserts a gap. A timestamp regression clears that
+sensor's retained ring and statistics. Daemon restart clears all history.
+Telemetry exposes at most eight series, with 60 points for each of the 1-, 5-,
+15-, and 60-minute windows. Sensor IDs are limited to 128 bytes in the history
+engine. No history is written to disk.
 
 ## Sensor data contract
 
@@ -56,38 +67,46 @@ physically validated for this milestone.
 
 ## History, diagnostics, GUI, alerts, and CLI
 
-The application currently keeps short CPU/GPU display histories in the UI, but
-Phase 5's daemon-owned multi-range thermal history engine has not been added.
+The Cooling page now has a time-range selector and CPU/GPU temperature graphs,
+session min/max/average/sample statistics, and a collapsed “Advanced thermal
+sensors” section. The graphs use the daemon's bounded history, preserve visible
+gaps, and use the existing theme-aware `HistoryGraph` widget. Sensor rows show
+source labels, available values or unavailable states, unknown component
+mappings, and the source-age limitation. The section adds no hardware controls.
+
 There is no new evidence-based thermal diagnostic engine, notification alert
-configuration, or thermal report command yet. The existing Cooling page now
-contains a collapsed “Advanced thermal sensors” section that displays source
-labels, available values or unavailable states, unknown component mappings,
-and the source-age limitation. It adds no hardware controls.
+configuration, or thermal report command yet. The existing short UI histories
+for CPU utilisation and GPU utilisation remain in place.
 
 ## Performance and test evidence
 
 No separate performance benchmark has been run. Discovery is bounded to 128
-rows and runs within the existing daemon collection loop; exact CPU, memory,
-polling, and D-Bus cost measurements remain outstanding. No thermal stress test
-or live hardware access was performed.
+rows; history is bounded to 16 × 3,600 points, and each D-Bus history response
+contains at most 8 × 4 × 60 points. Exact CPU, memory, polling, GUI redraw, and
+D-Bus byte/latency measurements remain outstanding. No thermal stress test or
+live hardware access was performed.
 
 Fixture tests cover hwmon and ACPI discovery, unit conversion, unknown component
-mapping, malformed readings, missing inputs, and the discovery cap. A daemon
-test covers additive D-Bus serialization and omission of unknown source sample
-age. Locked workspace build, tests, formatting, and Clippy checks passed for
-this milestone. The Cargo audit policy suite passed (17 tests), and `cargo
-audit` completed against the fetched advisory database with four configured
-allowed warnings and no deny-level advisory result. Focused package integration
-and release workflow tests passed. GTK native acceptance could not run because
-`xvfb-run` is unavailable; package build, payload validation, and
-upgrade/rollback review remain outstanding.
+mapping, malformed readings, missing inputs, and the discovery cap. History
+tests cover limits, cumulative statistics, missing samples, timestamp regression,
+window filtering, downsampling, and peak/gap preservation. Daemon tests cover
+disappearance, resume gaps, bounded D-Bus output, and missing values. UI tests
+cover optional decoding, range selection, visible gaps, and unknown mappings.
+
+The initial sensor-inventory milestone passed locked workspace build and tests,
+formatting, Clippy, the Cargo audit policy suite (17 tests), `cargo audit` (four
+configured allowed warnings), and focused package integration/release workflow
+tests. Native GTK acceptance could not run locally because `xvfb-run` is
+unavailable. Final Phase 5 validation, performance benchmarks, package build,
+payload validation, and upgrade/rollback review remain outstanding.
 
 ## Known limitations and next steps
 
 Availability currently describes the read result, not persistent unsupported
-hardware states or device suspend state. D-Bus clients can decode the optional
-field, but the GUI does not render it. The next steps are to improve explicit
-availability states and component mappings from documented source interfaces,
-then implement bounded daemon-owned history, diagnostics, responsive UI,
-optional alerts/reports, and their fixture, GUI, performance, packaging, and
-safety regression coverage.
+hardware states or device suspended state. Component identity is unknown for
+generic hwmon/ACPI readings unless established by an explicit source mapping.
+GPU hotspot, VRAM, vendor throttling, and ASUS platform sensor coverage are not
+added by these milestones. Thermal thresholds and alerts remain absent. Next
+steps are documented source mappings, broader diagnostics, optional
+notifications and reports, and the corresponding cross-vendor fixture, GUI,
+performance, package, and safety regression coverage.

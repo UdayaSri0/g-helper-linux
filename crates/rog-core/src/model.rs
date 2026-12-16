@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::thermal_history::ThermalHistorySnapshot;
 use crate::{RogError, RogResult, ValidationWarning};
 
 /// Native Aura RGB writes remain disabled until a separately reviewed code
@@ -2902,6 +2903,10 @@ pub struct TelemetrySnapshot {
     #[serde(default)]
     pub thermal_sensors: Vec<ThermalSensor>,
 
+    /// Bounded daemon-owned rolling history; absent in older clients/snapshots.
+    #[serde(default)]
+    pub thermal_history: Vec<ThermalHistorySnapshot>,
+
     pub cpu_temp_c: Option<f32>,
     pub gpu_temp_c: Option<f32>,
     pub gpu_usage_percent: Option<f32>,
@@ -2982,6 +2987,7 @@ impl TelemetrySnapshot {
         Self {
             timestamp_ms,
             thermal_sensors: Vec::new(),
+            thermal_history: Vec::new(),
             cpu_temp_c: None,
             gpu_temp_c: None,
             gpu_usage_percent: None,

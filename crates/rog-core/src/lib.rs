@@ -14,6 +14,7 @@ pub mod power_freshness;
 pub mod privileged;
 pub mod setup;
 pub mod storage;
+pub mod thermal_history;
 pub mod thermal_safety;
 
 pub use config::*;
@@ -27,4 +28,5 @@ pub use power_freshness::*;
 pub use privileged::*;
 pub use setup::*;
 pub use storage::*;
+pub use thermal_history::*;
 pub use thermal_safety::*;

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -21,7 +21,7 @@ use rog_core::{
     LightingCaps, LightingDiagnostics, LightingDirection, LightingMode, LightingSpeed,
     LightingState, NamedProfile, PerformanceProfile, PermissionStatus, PolicyAction, PolicyConfig,
     PolicyState, PowerSource, ProfileSettings, RgbColor, SetupIssue, SetupStatus,
-    SuspendGapDetector, TelemetrySnapshot, PRIVILEGED_API_VERSION,
+    SuspendGapDetector, TelemetrySnapshot, ThermalHistory, PRIVILEGED_API_VERSION,
 };
 use rog_providers::asusd::AsusdPlatformProvider;
 use rog_providers::aura::{
@@ -84,6 +84,9 @@ const DBUS_NAME: &str = "io.github.roghelper.Daemon";
 const DBUS_PATH: &str = "/io/github/roghelper/Daemon";
 const DBUS_IFACE: &str = "io.github.roghelper.Daemon1";
 static PROFILE_ID_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const THERMAL_HISTORY_WIRE_SENSORS: usize = 8;
+const THERMAL_HISTORY_WIRE_POINTS: usize = 60;
+const THERMAL_HISTORY_RANGES_SECONDS: &[u64] = &[60, 300, 900, 3_600];
 
 #[derive(Debug)]
 struct SharedState {
@@ -4340,6 +4343,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Telemetry loop.
     let mut ticker = interval(Duration::from_secs(1));
+    let mut thermal_history = ThermalHistory::default();
     let mut last_swap: Option<(u64, u64, u64)> = None; // (ts_ms, pswpin, pswpout)
     let mut next_fan_probe_recovery_ms = 0;
     let mut next_top_update_ms: u64 = 0;
@@ -4415,6 +4419,7 @@ async fn main() -> anyhow::Result<()> {
             _ = ticker.tick() => {
                 let mut warnings = Vec::new();
                 let mut battery_source_sample = None;
+                let mut thermal_resume_gap = false;
                 match (
                     rog_providers::upower::clock_boottime_ms(),
                     rog_providers::upower::clock_monotonic_ms(),
@@ -4422,6 +4427,7 @@ async fn main() -> anyhow::Result<()> {
                     (Ok(boottime_ms), Ok(monotonic_ms)) => {
                         match suspend_gap_detector.observe(boottime_ms, monotonic_ms) {
                             ClockObservation::Resumed { gap_ms } => {
+                                thermal_resume_gap = true;
                                 daemon.invalidate_power_freshness(
                                     FreshnessEvent::ClockResume,
                                     "CLOCK_BOOTTIME resume gap",
@@ -4889,6 +4895,12 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
 
+                update_thermal_history(
+                    &mut thermal_history,
+                    &mut telemetry,
+                    now_ms(),
+                    thermal_resume_gap,
+                );
                 daemon.set_control_state(current_profile, current_gpu_mode, current_battery_limit);
                 daemon.set_telemetry(telemetry, warnings);
                 let policy_telemetry = daemon.read_state().telemetry;
@@ -6726,6 +6738,56 @@ fn cpu_to_dbus(c: &CpuTelemetry) -> HashMap<String, OwnedValue> {
     m
 }
 
+fn update_thermal_history(
+    history: &mut ThermalHistory,
+    telemetry: &mut TelemetrySnapshot,
+    timestamp_ms: u64,
+    resume_gap: bool,
+) {
+    let mut current = BTreeMap::from([
+        ("cpu.package".to_string(), telemetry.cpu_temp_c),
+        ("gpu.core".to_string(), telemetry.gpu_temp_c),
+    ]);
+    for sensor in &telemetry.thermal_sensors {
+        current
+            .entry(sensor.id.clone())
+            .or_insert(sensor.value.filter(|value| value.is_finite()));
+    }
+    let existing = history.sensor_ids().map(str::to_owned).collect::<Vec<_>>();
+    if resume_gap {
+        let gap_timestamp = timestamp_ms.saturating_sub(1);
+        for sensor_id in &existing {
+            history.push(sensor_id, gap_timestamp, None);
+        }
+    }
+    for sensor_id in &existing {
+        history.push(
+            sensor_id,
+            timestamp_ms,
+            current.get(sensor_id).copied().flatten(),
+        );
+    }
+    for (sensor_id, value) in current {
+        if !existing.contains(&sensor_id) {
+            history.push(&sensor_id, timestamp_ms, value);
+        }
+    }
+    telemetry.thermal_history = history
+        .sensor_ids()
+        .take(THERMAL_HISTORY_WIRE_SENSORS)
+        .filter_map(|sensor_id| {
+            let (mut snapshot, windows) = history.snapshot_windows(
+                sensor_id,
+                timestamp_ms,
+                THERMAL_HISTORY_WIRE_POINTS,
+                THERMAL_HISTORY_RANGES_SECONDS,
+            )?;
+            snapshot.windows = windows;
+            Some(snapshot)
+        })
+        .collect();
+}
+
 fn telemetry_to_dbus(t: &TelemetrySnapshot) -> HashMap<String, OwnedValue> {
     let mut m = HashMap::new();
     m.insert("timestamp_ms".to_string(), OwnedValue::from(t.timestamp_ms));
@@ -6796,6 +6858,16 @@ fn telemetry_to_dbus(t: &TelemetrySnapshot) -> HashMap<String, OwnedValue> {
                 .iter()
                 .take(128)
                 .map(thermal_sensor_to_dbus)
+                .collect::<Vec<_>>()),
+        );
+    }
+    if !t.thermal_history.is_empty() {
+        m.insert(
+            dbus_keys::TELEMETRY_THERMAL_HISTORY_KEY.to_string(),
+            ov(t.thermal_history
+                .iter()
+                .take(THERMAL_HISTORY_WIRE_SENSORS)
+                .map(thermal_history_to_dbus)
                 .collect::<Vec<_>>()),
         );
     }
@@ -6988,6 +7060,68 @@ fn telemetry_to_dbus(t: &TelemetrySnapshot) -> HashMap<String, OwnedValue> {
         m.insert("mem_top_processes_rows".to_string(), ov(out_rows));
     }
     m
+}
+
+fn thermal_history_to_dbus(
+    history: &rog_core::ThermalHistorySnapshot,
+) -> HashMap<String, OwnedValue> {
+    let mut row = HashMap::new();
+    row.insert(
+        "sensor_id".into(),
+        ov(history.sensor_id.chars().take(128).collect::<String>()),
+    );
+    for (key, value) in [
+        ("minimum", history.stats.minimum),
+        ("maximum", history.stats.maximum),
+        ("average", history.stats.average),
+    ] {
+        if let Some(value) = value.filter(|value| value.is_finite()) {
+            row.insert(key.into(), OwnedValue::from(value as f64));
+        }
+    }
+    row.insert(
+        "sample_count".into(),
+        OwnedValue::from(history.stats.sample_count as u64),
+    );
+    row.insert(
+        "unavailable_count".into(),
+        OwnedValue::from(history.stats.unavailable_count as u64),
+    );
+    row.insert(
+        "windows".into(),
+        ov(history
+            .windows
+            .iter()
+            .take(THERMAL_HISTORY_RANGES_SECONDS.len())
+            .map(|window| {
+                let mut window_row = HashMap::<String, OwnedValue>::new();
+                window_row.insert(
+                    "range_seconds".into(),
+                    OwnedValue::from(window.range_seconds),
+                );
+                window_row.insert(
+                    "points".into(),
+                    ov(window
+                        .points
+                        .iter()
+                        .take(THERMAL_HISTORY_WIRE_POINTS)
+                        .map(history_point_to_dbus)
+                        .collect::<Vec<_>>()),
+                );
+                window_row
+            })
+            .collect::<Vec<_>>()),
+    );
+    row
+}
+
+fn history_point_to_dbus(point: &rog_core::HistoryPoint) -> HashMap<String, OwnedValue> {
+    let mut row = HashMap::<String, OwnedValue>::new();
+    row.insert("timestamp_ms".into(), OwnedValue::from(point.timestamp_ms));
+    if let Some(value) = point.value.filter(|value| value.is_finite()) {
+        row.insert("value".into(), OwnedValue::from(value as f64));
+    }
+    row
 }
 
 fn thermal_sensor_to_dbus(sensor: &rog_core::ThermalSensor) -> HashMap<String, OwnedValue> {
@@ -10072,6 +10206,71 @@ mod tests {
         assert_eq!(value_as_str(&rows[0], "component"), "unknown");
         assert_eq!(f64::try_from(&rows[0]["value"]).ok(), Some(51.0));
         assert!(!rows[0].contains_key("hardware_sample_age_ms"));
+    }
+
+    #[test]
+    fn daemon_history_records_disappearance_resume_gap_and_reappearance() {
+        let mut history = ThermalHistory::default();
+        let mut telemetry = TelemetrySnapshot::empty_now(0);
+        telemetry.cpu_temp_c = Some(50.0);
+        update_thermal_history(&mut history, &mut telemetry, 100, false);
+
+        telemetry.cpu_temp_c = None;
+        update_thermal_history(&mut history, &mut telemetry, 200, false);
+
+        telemetry.cpu_temp_c = Some(60.0);
+        update_thermal_history(&mut history, &mut telemetry, 300, true);
+        let cpu = telemetry
+            .thermal_history
+            .iter()
+            .find(|series| series.sensor_id == "cpu.package")
+            .unwrap();
+        assert_eq!(cpu.stats.sample_count, 2);
+        assert_eq!(cpu.stats.unavailable_count, 2);
+        assert_eq!(cpu.points.last().unwrap().value, Some(60.0));
+        assert!(cpu.points.iter().any(|point| point.value.is_none()));
+    }
+
+    #[test]
+    fn thermal_history_dbus_response_caps_series_and_points_and_keeps_gaps() {
+        let mut telemetry = TelemetrySnapshot::empty_now(42);
+        for index in 0..THERMAL_HISTORY_WIRE_SENSORS + 1 {
+            telemetry
+                .thermal_history
+                .push(rog_core::ThermalHistorySnapshot {
+                    sensor_id: format!("sensor-{index}"),
+                    points: (0..THERMAL_HISTORY_WIRE_POINTS + 1)
+                        .map(|point| rog_core::HistoryPoint {
+                            timestamp_ms: point as u64,
+                            value: (point != 3).then_some(50.0),
+                        })
+                        .collect(),
+                    stats: rog_core::HistoryStats {
+                        minimum: Some(50.0),
+                        maximum: Some(50.0),
+                        average: Some(50.0),
+                        sample_count: THERMAL_HISTORY_WIRE_POINTS,
+                        unavailable_count: 1,
+                    },
+                    windows: vec![rog_core::ThermalHistoryWindow {
+                        range_seconds: 60,
+                        points: (0..THERMAL_HISTORY_WIRE_POINTS + 1)
+                            .map(|point| rog_core::HistoryPoint {
+                                timestamp_ms: point as u64,
+                                value: (point != 3).then_some(50.0),
+                            })
+                            .collect(),
+                    }],
+                });
+        }
+        let map = telemetry_to_dbus(&telemetry);
+        let series = rows_from_value(&map[dbus_keys::TELEMETRY_THERMAL_HISTORY_KEY]);
+        assert_eq!(series.len(), THERMAL_HISTORY_WIRE_SENSORS);
+        let windows = rows_from_value(&series[0]["windows"]);
+        assert_eq!(u64_from_map(&windows[0], "range_seconds"), Some(60));
+        let points = rows_from_value(&windows[0]["points"]);
+        assert_eq!(points.len(), THERMAL_HISTORY_WIRE_POINTS);
+        assert!(!points[3].contains_key("value"));
     }
 
     #[test]
