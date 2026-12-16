@@ -6028,6 +6028,16 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     }
     fans_root.append(&fans_controls);
 
+    let advanced_sensors = gtk::Expander::new(Some("Advanced thermal sensors"));
+    let advanced_sensors_label = gtk::Label::new(Some("No kernel temperature sensors discovered."));
+    advanced_sensors_label.set_xalign(0.0);
+    advanced_sensors_label.set_wrap(true);
+    advanced_sensors_label.set_selectable(true);
+    advanced_sensors_label.add_css_class("dim-label");
+    advanced_sensors.set_child(Some(&advanced_sensors_label));
+    advanced_sensors.set_expanded(false);
+    fans_root.append(&advanced_sensors);
+
     let curve_card = gtk::Box::new(gtk::Orientation::Vertical, 10);
     curve_card.add_css_class("fan-curve-card");
     let curve_title = gtk::Label::new(Some("Fan Curve Preview"));
@@ -8255,6 +8265,10 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         );
 
         if let Some(t) = telemetry {
+            let sensor_summary = thermal_sensors_display_text(&t.thermal_sensors);
+            if advanced_sensors_label.text().as_str() != sensor_summary {
+                advanced_sensors_label.set_text(&sensor_summary);
+            }
             diag_service_nvidia.set_text(
                 t.gpu_telemetry_status
                     .as_deref()
@@ -12440,6 +12454,28 @@ fn push_history(buf: &mut Vec<f32>, value: Option<f32>, max_samples: usize) {
         let drop_n = buf.len() - max_samples;
         buf.drain(..drop_n);
     }
+}
+
+fn thermal_sensors_display_text(sensors: &[ThermalSensor]) -> String {
+    if sensors.is_empty() {
+        return "No kernel temperature sensors discovered.".into();
+    }
+    sensors
+        .iter()
+        .take(128)
+        .map(|sensor| {
+            let reading = sensor
+                .value
+                .filter(|value| value.is_finite())
+                .map(|value| format!("{value:.1} {}", sensor.unit))
+                .unwrap_or_else(|| format!("Unavailable ({})", sensor.availability));
+            format!(
+                "{} — {} — component {} — source sample age unknown",
+                sensor.original_label, reading, sensor.component
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn gpu_history_has_finite_samples(temperatures: &[f32], utilization: &[f32]) -> bool {
@@ -19959,6 +19995,30 @@ mod tests {
         assert_eq!(sensor.component, "unknown");
         assert_eq!(sensor.value, Some(51.0));
         assert_eq!(sensor.hardware_sample_age_ms, None);
+    }
+
+    #[test]
+    fn advanced_thermal_sensor_text_preserves_unknown_mapping_and_unavailable_state() {
+        let sensor = ThermalSensor {
+            id: "hwmon:fixture:0:temp1".into(),
+            original_label: "temp1".into(),
+            name: "temp1".into(),
+            component: "unknown".into(),
+            value: None,
+            unit: "°C".into(),
+            provider: "hwmon:fixture".into(),
+            collected_at_ms: 1,
+            last_successful_at_ms: None,
+            hardware_sample_age_ms: None,
+            availability: "permission_denied".into(),
+            identity_confidence: "unknown".into(),
+            diagnostic_reason: Some("permission denied".into()),
+        };
+        let text = thermal_sensors_display_text(&[sensor]);
+        assert!(text.contains("temp1"));
+        assert!(text.contains("Unavailable (permission_denied)"));
+        assert!(text.contains("component unknown"));
+        assert!(text.contains("source sample age unknown"));
     }
 
     #[test]

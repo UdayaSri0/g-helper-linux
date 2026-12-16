@@ -29,8 +29,9 @@ display name, component mapping, optional numeric value, unit, provider,
 collection timestamp, last successful collection timestamp, optional source
 sample age, availability, identity confidence, and diagnostic reason. Component
 and identity confidence remain `unknown` unless a source mapping is established.
-Sysfs does not supply the physical sensor sample age, so it is left unset; a
-successful read is not described as a fresh hardware sample.
+Sysfs does not supply the physical sensor sample age, so it is left unset; the
+GUI identifies the age as unknown and a successful read is not described as a
+fresh hardware sample.
 
 Malformed values and temporary read failures remain visible as unavailable
 rows. Temperature values are interpreted as millidegrees Celsius and accepted
@@ -58,9 +59,10 @@ physically validated for this milestone.
 The application currently keeps short CPU/GPU display histories in the UI, but
 Phase 5's daemon-owned multi-range thermal history engine has not been added.
 There is no new evidence-based thermal diagnostic engine, notification alert
-configuration, thermal report command, or advanced sensor view yet. The current
-Cooling page and existing sensor cards remain unchanged; the new sensor list is
-available in the optional daemon telemetry payload but is not yet displayed.
+configuration, or thermal report command yet. The existing Cooling page now
+contains a collapsed “Advanced thermal sensors” section that displays source
+labels, available values or unavailable states, unknown component mappings,
+and the source-age limitation. It adds no hardware controls.
 
 ## Performance and test evidence
 
