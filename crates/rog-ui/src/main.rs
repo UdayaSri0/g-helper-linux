@@ -12760,10 +12760,11 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
             })
             .collect();
     }
-    if let Some(rows) = dbus_decode::rows(&map, dbus_keys::TELEMETRY_THERMAL_SENSORS_KEY) {
+    if let Some(rows) =
+        dbus_decode::bounded_rows(&map, dbus_keys::TELEMETRY_THERMAL_SENSORS_KEY, 128)
+    {
         t.thermal_sensors = rows
             .iter()
-            .take(128)
             .filter_map(|row| {
                 Some(ThermalSensor {
                     id: dbus_decode::string(row, "id")?,
@@ -12785,15 +12786,14 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
             })
             .collect();
     }
-    if let Some(rows) = dbus_decode::rows(&map, dbus_keys::TELEMETRY_THERMAL_HISTORY_KEY) {
+    if let Some(rows) = dbus_decode::bounded_rows(&map, dbus_keys::TELEMETRY_THERMAL_HISTORY_KEY, 8)
+    {
         t.thermal_history = rows
             .iter()
-            .take(8)
             .filter_map(|row| {
-                let windows = dbus_decode::rows(row, "windows")
+                let windows = dbus_decode::bounded_rows(row, "windows", 4)
                     .unwrap_or_default()
                     .iter()
-                    .take(4)
                     .filter_map(|window| {
                         Some(ThermalHistoryWindow {
                             range_seconds: dbus_decode::unsigned(window, "range_seconds")?,
@@ -12824,10 +12824,11 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
             })
             .collect();
     }
-    if let Some(rows) = dbus_decode::rows(&map, dbus_keys::TELEMETRY_THERMAL_DIAGNOSTICS_KEY) {
+    if let Some(rows) =
+        dbus_decode::bounded_rows(&map, dbus_keys::TELEMETRY_THERMAL_DIAGNOSTICS_KEY, 64)
+    {
         t.thermal_diagnostics = rows
             .iter()
-            .take(64)
             .filter_map(|row| {
                 Some(ThermalDiagnosticEvent {
                     timestamp_ms: dbus_decode::unsigned(row, "timestamp_ms")?,
@@ -13046,10 +13047,9 @@ fn bounded_thermal_text(value: String) -> String {
 }
 
 fn thermal_history_points_from_dbus(row: &HashMap<String, OwnedValue>) -> Vec<HistoryPoint> {
-    dbus_decode::rows(row, "points")
+    dbus_decode::bounded_rows(row, "points", 60)
         .unwrap_or_default()
         .iter()
-        .take(60)
         .filter_map(|point| {
             Some(HistoryPoint {
                 timestamp_ms: dbus_decode::unsigned(point, "timestamp_ms")?,

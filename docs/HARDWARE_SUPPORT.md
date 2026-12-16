@@ -18,6 +18,11 @@ Important rule:
 
 The current code is capability-aware and degrades cleanly when services, permissions, or sysfs endpoints are missing, but that is not the same thing as broad hardware validation.
 
+Phase 5 adds read-only inventory for kernel hwmon temperature inputs and ACPI thermal zones, plus
+bounded in-memory history and advisory diagnostics. Generic labels are not mapped to CPU, GPU, VRM,
+memory, or other components without explicit evidence. These software fixtures are not additional
+machine validation; no new sensor has been physically verified by this work.
+
 ## Current Evidence Status
 
 Recorded machine validation entries:

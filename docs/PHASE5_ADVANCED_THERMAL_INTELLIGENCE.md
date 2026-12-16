@@ -18,7 +18,8 @@ unprivileged UI-to-session-daemon D-Bus path transports the optional
 only `temp*_input` and ACPI zone `temp` files for reading; it never opens fan
 control endpoints. The production custom fan-write allowlist is unchanged.
 
-The provider retains at most 128 readings in deterministic identifier order.
+The provider inspects at most 512 temperature candidates and retains at most
+128 readings in deterministic identifier order.
 hwmon and ACPI IDs hash the canonical sysfs `device` relationship and channel,
 so class-directory renumbering does not change IDs when that relationship is
 available. The digest keeps absolute sysfs paths out of the identifier. Such
@@ -95,20 +96,43 @@ The daemon now records bounded advisory events for sensor availability
 transitions, unavailable fan telemetry, observed resume gaps, and sustained
 temperature rises. The trend criterion is explicitly observational; events do
 not establish a thermal safety limit or overheating. No supported CPU/GPU
-thermal throttle event source is currently available. Notification alert
-preferences, thermal report CLI commands, and recovery notifications remain
-unimplemented. The existing short UI histories for CPU utilisation and GPU
-utilisation remain in place.
+thermal throttle event source is currently available. The `rog-helper
+thermal-report` command reads the daemon's current snapshot without starting a
+new poller and supports `--json`; it omits raw sensor IDs, paths, GPU UUIDs, and
+bus IDs by default. Notification preferences and delivery remain unimplemented.
+Recovery status appears in advisory events, but no notifications are sent. The
+existing short UI histories for CPU utilisation and GPU utilisation remain in
+place.
 
 ## Performance and test evidence
 
-No separate performance benchmark has been run. Discovery is bounded to 128
-rows; history is bounded to 16 × 3,600 points, and each D-Bus history response
-contains at most 8 × 4 × 60 points. Downsampled observations carry a
-`break_before` flag when omitted samples include a gap, so the GUI preserves a
-line break even when a missing point cannot fit in the budget. Exact CPU,
-memory, polling, GUI redraw, and
-D-Bus byte/latency measurements remain outstanding. No thermal stress test or
+The reproducible release fixture benchmark is
+`cargo run -p rog-cli --example thermal_fixture_bench --release --locked`. On
+the 2026-12-16 local development runner, one run measured a 128-reading scan at
+2.14 ms mean, a full 16-series history update at 0.75 µs per daemon tick, and
+four-range snapshot/downsampling at 92.2 µs per series (about 0.74 ms for eight
+series). The fixture process RSS increased by 1,660 KiB while filling all
+16 × 3,600 history slots. Fixture scans use temporary files and canonical
+device symlinks; no physical sensor was opened. These measurements satisfy a
+5 ms local budget for one full inventory scan plus eight history snapshots.
+They are a single-run development measurement, not a distribution or a
+before/after comparison. The existing one-second collection loop remains in
+place; topology is still rescanned each tick because the measured fixture cost
+is below that budget.
+
+A separate maximum-shape response fixture encoded 128 sensor rows, 8 × 4 × 60
+chart points, and 64 diagnostic events into 369,672 D-Bus bytes. In a release
+test profile, 100 encode-and-serialize runs averaged 4.71 ms; the fixture
+enforces a 512 KiB response budget.
+
+Discovery inspects at most 512 temperature candidates and retains 128 rows;
+history is bounded to 16 × 3,600 points, and
+each D-Bus history response contains at most 8 × 4 × 60 points. Thermal UI and
+CLI decoders limit row conversion to the corresponding wire caps. Downsampled
+observations carry a `break_before` flag when omitted samples include a gap, so
+the GUI preserves a line break even when a missing point cannot fit in the
+budget. D-Bus decoding, full daemon CPU, UI redraw cost, GPU power-state impact,
+and missing/slow-device scheduling remain unmeasured. No thermal stress test or
 live hardware access was performed.
 
 Fixture tests cover hwmon and ACPI discovery, unit conversion, unknown component
@@ -122,8 +146,8 @@ The initial sensor-inventory milestone passed locked workspace build and tests,
 formatting, Clippy, the Cargo audit policy suite (17 tests), `cargo audit` (four
 configured allowed warnings), and focused package integration/release workflow
 tests. Native GTK acceptance could not run locally because `xvfb-run` is
-unavailable. Final Phase 5 validation, performance benchmarks, package build,
-payload validation, and upgrade/rollback review remain outstanding.
+unavailable. Detailed before/after performance comparisons, native GTK
+acceptance, final package build, and upgrade/rollback review remain outstanding.
 
 ## Known limitations and next steps
 

@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rog_core::ThermalSensor;
 
 const MAX_SENSORS: usize = 128;
+const MAX_SENSOR_CANDIDATES: usize = 512;
 
 #[derive(Debug, Clone)]
 pub struct ThermalSensorProvider {
@@ -34,10 +35,11 @@ impl ThermalSensorProvider {
     pub fn read_sensors(&mut self) -> Vec<ThermalSensor> {
         let now = now_ms();
         let mut sensors = BTreeMap::new();
+        let mut candidates = 0;
         if let Ok(devices) = fs::read_dir(&self.hwmon_root) {
             let mut devices = devices.flatten().collect::<Vec<_>>();
             devices.sort_by_key(|device| device.file_name());
-            for device in devices {
+            'hwmon: for device in devices {
                 let path = device.path();
                 let hwname = fs::read_to_string(path.join("name"))
                     .map(|value| value.trim().to_string())
@@ -53,6 +55,10 @@ impl ThermalSensorProvider {
                     if !file.starts_with("temp") || !file.ends_with("_input") {
                         continue;
                     }
+                    if candidates == MAX_SENSOR_CANDIDATES {
+                        break 'hwmon;
+                    }
+                    candidates += 1;
                     let channel = file.trim_end_matches("_input");
                     let label = fs::read_to_string(path.join(format!("{channel}_label")))
                         .ok()
@@ -76,35 +82,41 @@ impl ThermalSensorProvider {
                 }
             }
         }
-        if let Ok(zones) = fs::read_dir(&self.thermal_root) {
-            let mut zones = zones.flatten().collect::<Vec<_>>();
-            zones.sort_by_key(|zone| zone.file_name());
-            for zone in zones {
-                let path = zone.path();
-                let name = zone.file_name().to_string_lossy().into_owned();
-                if !name.starts_with("thermal_zone") {
-                    continue;
-                }
-                let original = fs::read_to_string(path.join("type"))
-                    .ok()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| name.clone());
-                let (identity, confidence) = device_identity(&path, "thermal");
-                let key = format!("thermal:{identity}:temp");
-                let sensor = || {
-                    sensor(
-                        key.clone(),
-                        bounded(original),
-                        "ACPI thermal zone",
-                        "thermal",
-                        confidence,
-                        now,
-                        read_temperature(&path.join("temp")),
-                    )
-                };
-                if !sensors.contains_key(&key) {
-                    retain_bounded(&mut sensors, key.clone(), sensor());
+        if candidates < MAX_SENSOR_CANDIDATES {
+            if let Ok(zones) = fs::read_dir(&self.thermal_root) {
+                let mut zones = zones.flatten().collect::<Vec<_>>();
+                zones.sort_by_key(|zone| zone.file_name());
+                for zone in zones {
+                    let path = zone.path();
+                    let name = zone.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with("thermal_zone") {
+                        continue;
+                    }
+                    if candidates == MAX_SENSOR_CANDIDATES {
+                        break;
+                    }
+                    candidates += 1;
+                    let original = fs::read_to_string(path.join("type"))
+                        .ok()
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| name.clone());
+                    let (identity, confidence) = device_identity(&path, "thermal");
+                    let key = format!("thermal:{identity}:temp");
+                    let sensor = || {
+                        sensor(
+                            key.clone(),
+                            bounded(original),
+                            "ACPI thermal zone",
+                            "thermal",
+                            confidence,
+                            now,
+                            read_temperature(&path.join("temp")),
+                        )
+                    };
+                    if !sensors.contains_key(&key) {
+                        retain_bounded(&mut sensors, key.clone(), sensor());
+                    }
                 }
             }
         }

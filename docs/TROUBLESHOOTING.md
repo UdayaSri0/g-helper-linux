@@ -51,7 +51,13 @@ rog-helper fans
 rog-helper fan-caps
 rog-helper caps
 rog-helper lighting-diagnostics
+rog-helper thermal-report
+rog-helper thermal-report --json
 ```
+
+The thermal report reads the existing session-daemon snapshot. Sensor identifiers, absolute hardware
+paths, GPU UUIDs, and bus IDs are omitted from its output by default. Boottime history timestamps are
+elapsed-time coordinates and are not wall-clock event dates.
 
 Interpret fan rows as RPM endpoints. `fresh_numeric` plus `0` means the kernel returned a fresh
 numeric zero; `malformed_numeric`, `permission_denied`, `source_removed`, `read_error`, or an expired

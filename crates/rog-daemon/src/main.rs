@@ -10389,6 +10389,79 @@ mod tests {
     }
 
     #[test]
+    fn thermal_dbus_max_fixture_payload_is_bounded_and_measured() {
+        use std::time::Instant;
+        use zbus::zvariant::{serialized::Context, Endian};
+
+        let mut telemetry = TelemetrySnapshot::empty_now(42);
+        for index in 0..128 {
+            telemetry.thermal_sensors.push(rog_core::ThermalSensor {
+                id: format!("fixture:{index:03}"),
+                original_label: "t".repeat(256),
+                name: "n".repeat(256),
+                component: "unknown".into(),
+                value: Some(55.0),
+                unit: "°C".into(),
+                provider: "p".repeat(256),
+                collected_at_ms: 42,
+                last_successful_at_ms: Some(42),
+                hardware_sample_age_ms: None,
+                availability: "available".into(),
+                identity_confidence: "medium".into(),
+                diagnostic_reason: Some("r".repeat(256)),
+            });
+        }
+        for index in 0..8 {
+            telemetry
+                .thermal_history
+                .push(rog_core::ThermalHistorySnapshot {
+                    sensor_id: format!("fixture:{index}"),
+                    points: Vec::new(),
+                    stats: rog_core::HistoryStats::default(),
+                    windows: (0..4)
+                        .map(|window| rog_core::ThermalHistoryWindow {
+                            range_seconds: [60, 300, 900, 3600][window],
+                            points: (0..60)
+                                .map(|point| rog_core::HistoryPoint {
+                                    timestamp_ms: point,
+                                    value: Some(55.0),
+                                    break_before: point == 30,
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                });
+        }
+        for _ in 0..64 {
+            telemetry
+                .thermal_diagnostics
+                .push(rog_core::ThermalDiagnosticEvent {
+                    timestamp_ms: 42,
+                    source: "cpu.package".into(),
+                    severity: "information".into(),
+                    evidence: "e".repeat(256),
+                    explanation: "x".repeat(256),
+                    limitations: "l".repeat(256),
+                });
+        }
+
+        let map = telemetry_to_dbus(&telemetry);
+        let context = Context::new_dbus(Endian::Little, 0);
+        let bytes = zbus::zvariant::to_bytes(context, &map).unwrap();
+        let payload_size = bytes.bytes().len();
+        assert!(payload_size <= 512 * 1024, "payload={payload_size}");
+        let start = Instant::now();
+        for _ in 0..100 {
+            let encoded = telemetry_to_dbus(&telemetry);
+            std::hint::black_box(zbus::zvariant::to_bytes(context, &encoded).unwrap());
+        }
+        eprintln!(
+            "thermal max fixture D-Bus payload: {payload_size} bytes; encoder mean: {:?}",
+            start.elapsed() / 100
+        );
+    }
+
+    #[test]
     fn telemetry_to_dbus_encodes_battery_capacity_as_a_valid_unit_pair() {
         let mut telemetry = TelemetrySnapshot::empty_now(42);
         telemetry.battery_capacity =

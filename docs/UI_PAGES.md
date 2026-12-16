@@ -404,6 +404,9 @@ Current page. The internal page identifier remains `fans` for compatibility.
 - large CPU/GPU temperature gauges that sit side by side on normal laptop widths and stack on narrow windows
 - status pills, rotor cards, and detected-fan cards reduce their column counts at narrower widths; Cooling side gutters scale from 24 px to 16 px
 - operating MHz display in the CPU/GPU gauge cards when telemetry is available
+- Thermal Intelligence includes a 1/5/15/60 minute CPU/GPU history selector, session statistics, an
+  expandable labeled kernel sensor inventory, and recent advisory diagnostics. Unknown sensor
+  mappings and unavailable samples remain explicit; the history adds no monitoring controls.
 - animated fan rotors in the hero dashboard, scaled from live RPM telemetry, limited to 20 FPS, paused while unmapped, and reduced with GTK's animation setting
 - capability warning banner
 - sync toggle remains modeled for compatibility but is capability-disabled on the current curve-only

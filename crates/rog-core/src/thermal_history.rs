@@ -161,7 +161,8 @@ impl ThermalHistory {
     pub fn stats(&self, sensor_id: &str) -> HistoryStats {
         self.sensors
             .get(sensor_id)
-            .map_or_default(|sensor| sensor.stats)
+            .map(|sensor| sensor.stats)
+            .unwrap_or_default()
     }
 
     /// Reduce to at most `limit` points, preserving each bucket's minimum and maximum.
@@ -252,6 +253,7 @@ mod tests {
     #[test]
     fn bounds_and_stats_preserve_missing_points() {
         let mut history = ThermalHistory::default();
+        assert_eq!(history.stats("missing"), HistoryStats::default());
         assert!(history.push("cpu", 1, Some(40.0)));
         assert!(history.push("cpu", 2, None));
         assert!(history.push("cpu", 3, Some(60.0)));
