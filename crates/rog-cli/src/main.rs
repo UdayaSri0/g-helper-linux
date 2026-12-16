@@ -973,7 +973,7 @@ async fn cmd_fans() -> anyhow::Result<()> {
         println!("  No fan hwmon inputs are exposed. This can be normal on some laptops/kernels.");
     }
     for fan in &fans {
-        print_fan_info(fan);
+        print_fan_info(fan, &fans);
     }
     println!();
     println!("Notes:");
@@ -1636,7 +1636,7 @@ fn print_fan_caps(caps: &FanCaps) {
     }
 }
 
-fn print_fan_info(fan: &FanInfo) {
+fn print_fan_info(fan: &FanInfo, fans: &[FanInfo]) {
     println!("  {} [{}]", fan.label, fan.id);
     println!(
         "    rpm: {}",
@@ -1656,7 +1656,31 @@ fn print_fan_info(fan: &FanInfo) {
     println!("    manual_percent: {}", fan.supports_manual_percent);
     println!("    rpm_target: {}", fan.supports_manual_rpm_target);
     println!("    curve: {}", fan.supports_curve);
-    println!("    auto_restore: {}", fan.supports_auto);
+    println!("    auto_interface_detected: {}", fan.supports_auto);
+    println!(
+        "    driver_reported_auto: {}",
+        fan.curve_readback
+            .as_ref()
+            .is_some_and(|readback| readback.enable_mode == 2)
+    );
+    println!(
+        "    routine_auto_request: {}",
+        if fan.backend == "asus-wmi-curve" {
+            if rog_core::asus_auto_request_is_reported_noop(fans, Some(&fan.id)) {
+                "no-op only; firmware state unverified"
+            } else {
+                "restricted; reset may reapply global thermal profile"
+            }
+        } else if fan.supports_auto {
+            "backend interface available; operation scope backend-specific"
+        } else {
+            "unsupported"
+        }
+    );
+    println!(
+        "    emergency_recovery_available: {}",
+        fan.fan_write_policy.recovery_available
+    );
     println!("    direct_write_ready: {}", fan.direct_write);
     println!("    helper_write_ready: {}", fan.privileged_write);
     println!("    authorization: {}", fan.authorization);

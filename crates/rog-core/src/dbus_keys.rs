@@ -13,8 +13,8 @@ pub const KBD_BACKLIGHT_ACCESS_PREFIX: &str = "kbd_backlight_access";
 ///
 /// This is intentionally separate from the configuration and privileged-helper
 /// versions: the UI uses it to detect an older process left running after a
-/// package upgrade.
-pub const DAEMON_API_VERSION: u32 = 1;
+/// package upgrade. Epoch 2 marks the fan safety-routing contract.
+pub const DAEMON_API_VERSION: u32 = 2;
 
 pub mod storage {
     pub const STATUS: &str = "status";
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(cpu_caps::CONTROL_ACCESS, CPU_CONTROL_ACCESS_KEY);
         assert_eq!(lighting::RGB_HEX, "rgb_hex");
         assert_eq!(daemon_info::API_VERSION, "api_version");
-        assert_eq!(DAEMON_API_VERSION, 1);
+        assert_eq!(DAEMON_API_VERSION, 2);
         assert_eq!(fan_curves::DUTY_PERCENT_COMPAT, "duty_percent");
         assert_eq!(
             privileged_status::HELPER_INSTALLED,

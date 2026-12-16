@@ -175,7 +175,7 @@ def main() -> int:
             value in dev_installer
             for value in ("SetAuraEffect", "RecoverFansIfArmed", "GetCapabilities", '!= "3"')
         ),
-        "development privileged installer must verify the live privileged API v3 contract",
+        "development privileged installer must verify the live privileged API v4 contract",
     )
     tarball_builder = text("packaging/scripts/build-tarball.sh")
     require(

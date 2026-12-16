@@ -5985,7 +5985,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let fan_auto_button = gtk::Button::with_label("Return to Auto");
     style_apply_button(&fan_auto_button);
     fan_auto_button.set_tooltip_text(Some(
-        "Return to Auto becomes active when a controllable fan backend is detected.",
+        "Routine Auto requests send no reset command only when CPU, GPU, and Mid all report Auto. Otherwise this kernel operation is restricted because it can reapply a global thermal profile. Marker-scoped emergency recovery remains available.",
     ));
     let fan_copy_diag_button = gtk::Button::with_label("Copy fan diagnostics");
     style_apply_button(&fan_copy_diag_button);
@@ -6117,6 +6117,9 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         ));
         curve_actions.append(button);
     }
+    curve_auto.set_tooltip_text(Some(
+        "This routine request sends no reset command only when CPU, GPU, and Mid all report driver Auto. If recovery is armed, the helper uses marker-scoped emergency recovery regardless of cached modes. Driver readback does not independently verify firmware state.",
+    ));
     curve_card.append(&curve_title);
     curve_card.append(&curve_status);
     curve_card.append(&curve_channel_tabs);
@@ -6632,6 +6635,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                     .fans
                     .iter()
                     .any(|fan| fan.id == fan_id && fan_auto_recovery_available(fan))
+                    && fan_auto_action_available(
+                        &state.fan_state.fans,
+                        Some(&fan_id),
+                        state.fan_state.guardian_status.as_ref(),
+                    )
                 {
                     state.pending_fan_action = Some(PendingFanAction::Auto { fan_id });
                     state.action_error = None;
@@ -8085,12 +8093,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         fan_boost_10.set_sensitive(fan_state.caps.has_fan_boost);
         fan_boost_15.set_sensitive(fan_state.caps.has_fan_boost);
         fan_stop_boost.set_sensitive(matches!(fan_state.mode, FanControlMode::FullSpeedBoost));
-        fan_auto_button.set_sensitive(
-            fan_state
-                .fans
-                .iter()
-                .any(|fan| fan.supports_auto && fan.fan_write_policy.recovery_available),
-        );
+        fan_auto_button.set_sensitive(fan_auto_action_available(
+            &fan_state.fans,
+            None,
+            fan_state.guardian_status.as_ref(),
+        ));
         fan_mode_combo.set_sensitive(
             fan_state.caps.has_fan_manual_percent
                 || fan_state.caps.fan_curve_writable
@@ -8106,7 +8113,13 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         }
         curve_import.set_sensitive(selected_fan.is_some_and(fan_curve_import_available));
         curve_auto.set_sensitive(
-            !curve_apply_in_progress && selected_fan.is_some_and(fan_auto_recovery_available),
+            !curve_apply_in_progress
+                && selected_fan.is_some_and(fan_auto_recovery_available)
+                && fan_auto_action_available(
+                    &fan_state.fans,
+                    selected_id.as_deref(),
+                    fan_state.guardian_status.as_ref(),
+                ),
         );
         curve_apply.set_sensitive(fan_curve_apply_enabled(
             selected_writable && !curve_apply_in_progress,
@@ -16676,6 +16689,26 @@ fn fan_auto_recovery_available(fan: &FanInfo) -> bool {
     fan.supports_auto && fan.fan_write_policy.recovery_available
 }
 
+fn fan_auto_action_available(
+    fans: &[FanInfo],
+    target: Option<&str>,
+    guardian: Option<&rog_core::FanGuardianStatus>,
+) -> bool {
+    let Some(guardian) = guardian.filter(|status| status.available) else {
+        return false;
+    };
+    if guardian.recovery_armed {
+        return target.map_or_else(
+            || fans.iter().any(fan_auto_recovery_available),
+            |id| {
+                fans.iter()
+                    .any(|fan| fan.id == id && fan_auto_recovery_available(fan))
+            },
+        );
+    }
+    rog_core::asus_auto_request_is_reported_noop(fans, target)
+}
+
 fn fan_curve_tab_available(fans: &[FanInfo], fan_id: &str) -> bool {
     matches!(fan_id, "asus-wmi:cpu" | "asus-wmi:gpu" | "asus-wmi:mid")
         && fans
@@ -16934,7 +16967,7 @@ fn append_fan_write_policy_diagnostics(
 
 fn fan_mode_label_text(mode: FanControlMode) -> &'static str {
     match mode {
-        FanControlMode::Auto => "Auto / BIOS Default",
+        FanControlMode::Auto => "Driver-reported Auto / BIOS (firmware unverified)",
         FanControlMode::ManualPercent => "Manual Percentage",
         FanControlMode::ManualRpmTarget => "Manual RPM Target",
         FanControlMode::Curve => "Custom Curve",
@@ -16953,7 +16986,8 @@ fn fan_guardian_summary(state: &FanState, selected: Option<&FanInfo>) -> String 
             .to_string();
     }
     let control_state = match guardian.state.as_str() {
-        "firmware_auto" => "Firmware Auto",
+        "unarmed" => "No active custom curve · driver-reported mode is shown below; firmware state is unverified",
+        "driver_reported_auto" => "Driver reported Auto · firmware state unverified",
         "custom_active" => "Custom curve active · guardian reports active",
         "monitoring_degraded" => "Monitoring degraded · recovery pending",
         "recovery_required" | "recovering" => "Recovery in progress",
@@ -16992,8 +17026,16 @@ fn fan_guardian_summary(state: &FanState, selected: Option<&FanInfo>) -> String 
     } else {
         "Not armed"
     };
+    let driver_mode = selected
+        .and_then(|fan| fan.curve_readback.as_ref())
+        .map(|readback| match readback.enable_mode {
+            2 => "Driver-reported Auto; firmware state unverified",
+            1 => "Driver reports custom curve mode",
+            _ => "Driver mode is unknown or unsupported",
+        })
+        .unwrap_or("Driver mode readback unavailable");
     format!(
-        "Thermal Guardian: Available\nCurrent mode: {control_state}\nRecovery marker: {marker}\nRecovery attempts: {}\nAuto recovery route: {recovery}\nPhysical validation: {validation}\nLast recovery: {last_recovery}",
+        "Thermal Guardian: Available\nGuardian state: {control_state}\nSelected channel: {driver_mode}\nSensor collection is recent; hardware sample age is unavailable from this backend\nRecovery marker: {marker}\nRecovery attempts: {}\nAuto recovery route: {recovery}\nPhysical validation: {validation}\nLast recovery: {last_recovery}",
         guardian.recovery_attempts
     )
 }
@@ -18491,18 +18533,91 @@ mod tests {
         let mut state = FanState::from_fans(Vec::new());
         state.guardian_status = Some(rog_core::FanGuardianStatus {
             available: true,
-            state: "firmware_auto".to_string(),
+            state: "driver_reported_auto".to_string(),
             recovery_armed: false,
             recovery_attempts: 0,
             last_recovery_result: "driver_reported_auto".to_string(),
         });
         let summary = fan_guardian_summary(&state, None);
-        assert!(summary.contains("Firmware Auto"));
+        assert!(summary.contains("Driver reported Auto"));
         assert!(summary.contains("Physical validation: Required"));
         assert!(summary.contains("firmware response unverified"));
         assert!(!summary.contains("safe"));
         state.guardian_status = None;
         assert!(fan_guardian_summary(&state, None).contains("Current mode: unknown"));
+    }
+
+    #[test]
+    fn routine_auto_gui_gate_requires_complete_reported_auto_or_armed_recovery() {
+        let mut fans = ["asus-wmi:cpu", "asus-wmi:gpu", "asus-wmi:mid"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let mut fan = FanInfo::read_only_from_telemetry(
+                    index as u32 + 1,
+                    &rog_core::FanTelemetry {
+                        stable_id: id.to_string(),
+                        hwmon_device: "fixture".to_string(),
+                        hwmon_path: "/fixture".to_string(),
+                        input_path: "/fixture/fan_input".to_string(),
+                        raw_label: Some(id.to_string()),
+                        display_label: id.to_string(),
+                        rpm: Some(2000),
+                        source: "fixture".to_string(),
+                        sampled_at_ms: 1,
+                        freshness: "fresh".to_string(),
+                        telemetry_available: true,
+                        telemetry_reason: "fixture".to_string(),
+                    },
+                );
+                fan.backend = "asus-wmi-curve".to_string();
+                fan.mapping_confidence = FanMappingConfidence::HardwareLabel;
+                fan.pwm_endpoint_verified = true;
+                fan.supports_auto = true;
+                fan.fan_write_policy.recovery_available = true;
+                fan.curve_readback = Some(rog_core::FanCurveReadback {
+                    curve: rog_core::FanCurve {
+                        domain: rog_core::FanDomain::Cpu,
+                        points: Vec::new(),
+                    },
+                    raw_pwm: Vec::new(),
+                    enable_mode: 2,
+                });
+                fan
+            })
+            .collect::<Vec<_>>();
+        let guardian = rog_core::FanGuardianStatus {
+            available: true,
+            state: "unarmed".to_string(),
+            recovery_armed: false,
+            recovery_attempts: 0,
+            last_recovery_result: "not_run".to_string(),
+        };
+        assert!(fan_auto_action_available(
+            &fans,
+            Some("asus-wmi:cpu"),
+            Some(&guardian)
+        ));
+        fans[2].curve_readback.as_mut().unwrap().enable_mode = 1;
+        assert!(!fan_auto_action_available(
+            &fans,
+            Some("asus-wmi:cpu"),
+            Some(&guardian)
+        ));
+        let armed = rog_core::FanGuardianStatus {
+            recovery_armed: true,
+            ..guardian
+        };
+        assert!(fan_auto_action_available(
+            &fans,
+            Some("asus-wmi:cpu"),
+            Some(&armed)
+        ));
+        assert!(!fan_auto_action_available(
+            &fans,
+            Some("asus-wmi:cpu"),
+            None
+        ));
     }
 
     #[test]

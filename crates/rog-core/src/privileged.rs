@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 pub const PRIVILEGED_DBUS_NAME: &str = "io.github.roghelper.Privileged";
 pub const PRIVILEGED_DBUS_PATH: &str = "/io/github/roghelper/Privileged";
 pub const PRIVILEGED_DBUS_INTERFACE: &str = "io.github.roghelper.Privileged1";
-/// Version 2 adds the path-free, high-level native Aura effect operation.
-pub const PRIVILEGED_API_VERSION: u32 = 3;
+/// Version 4 separates routine Auto requests from marker-scoped recovery and
+/// blocks legacy global-profile resets from newer clients.
+pub const PRIVILEGED_API_VERSION: u32 = 4;
 
 pub const POLKIT_ACTION_CPU_CONTROL: &str = "io.github.roghelper.cpu.control";
 pub const POLKIT_ACTION_BATTERY_CONTROL: &str = "io.github.roghelper.battery.control";

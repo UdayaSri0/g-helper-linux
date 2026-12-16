@@ -187,7 +187,7 @@ def validate_current_package(package: Package) -> None:
             raise TestFailure(f"current package does not own /{relative}")
     helper = package.tree / "usr/libexec/rog-helper-privileged"
     if b"SetAuraEffect" not in helper.read_bytes():
-        raise TestFailure("current API-v3 privileged helper does not expose SetAuraEffect (introduced in v2)")
+        raise TestFailure("current API-v4 privileged helper does not expose SetAuraEffect (introduced in v2)")
     depends = query_field(package.deb, "Depends")
     dependency_names = {
         alternative.strip().split()[0]

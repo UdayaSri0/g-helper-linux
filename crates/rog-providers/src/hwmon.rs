@@ -229,6 +229,28 @@ impl HwmonTelemetryProvider {
             .lock()
             .map_err(|_| RogError::Unexpected("fan write lock is unavailable".to_string()))?;
         let channels = self.verified_asus_curve_channels()?;
+        select_verified_channels(&channels, fan_id)?;
+        let fans = self.list_fans()?;
+        if rog_core::asus_auto_request_is_reported_noop(&fans, fan_id) {
+            // Driver readback is cached and is not firmware confirmation. This
+            // routine path intentionally performs no mode-3 reset when the
+            // complete recognized set already reports Auto.
+            return Ok(());
+        }
+        Err(RogError::NotSupported(
+            "routine ASUS Auto reset is blocked unless CPU, GPU, and Mid all report verified Auto; the reset command can reapply a global thermal profile. Marker-scoped emergency recovery remains available".to_string(),
+        ))
+    }
+
+    /// Force Auto on selected verified ASUS channels for marker-scoped
+    /// emergency recovery only. This deliberately bypasses the routine no-op
+    /// guard and must never be called for a discretionary UI request.
+    pub fn recover_fans_to_auto(&self, fan_id: Option<&str>) -> RogResult<()> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| RogError::Unexpected("fan write lock is unavailable".to_string()))?;
+        let channels = self.verified_asus_curve_channels()?;
         let selected = select_verified_channels(&channels, fan_id)?;
         let mut failures = Vec::new();
         for channel in selected {
@@ -608,7 +630,7 @@ fn read_fan_inputs(hwname: &str, hwpath: &Path, sampled_at_ms: u64) -> Vec<FanTe
         let raw_label = fan_label(hwpath, fname);
         let (rpm, telemetry_reason) = match fs::read_to_string(&path) {
             Ok(raw) => match raw.trim().parse::<u32>() {
-                Ok(value) => (Some(value), "fresh_numeric"),
+                Ok(value) => (Some(value), "numeric_source_age_unknown"),
                 Err(_) => (None, "malformed_numeric"),
             },
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -671,7 +693,7 @@ fn read_fan_infos(_hwname: &str, hwpath: &Path) -> Vec<FanInfo> {
         let raw_label = fan_label(hwpath, fname);
         let (rpm, telemetry_reason) = match fs::read_to_string(&path) {
             Ok(raw) => match raw.trim().parse::<u32>() {
-                Ok(value) => (Some(value), "fresh_numeric"),
+                Ok(value) => (Some(value), "numeric_source_age_unknown"),
                 Err(_) => (None, "malformed_numeric"),
             },
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -1626,7 +1648,10 @@ mod tests {
 
         assert_eq!(snapshot.fan_rows[0].rpm, Some(0));
         assert!(snapshot.fan_rows[0].telemetry_available);
-        assert_eq!(snapshot.fan_rows[0].telemetry_reason, "fresh_numeric");
+        assert_eq!(
+            snapshot.fan_rows[0].telemetry_reason,
+            "numeric_source_age_unknown"
+        );
         assert_eq!(snapshot.fan_rows[1].rpm, None);
         assert!(!snapshot.fan_rows[1].telemetry_available);
         assert_eq!(snapshot.fan_rows[1].telemetry_reason, "malformed_numeric");
@@ -1637,7 +1662,10 @@ mod tests {
             .read_snapshot()
             .unwrap();
         assert_eq!(changed.fan_rows[0].rpm, Some(2400));
-        assert_eq!(changed.fan_rows[0].telemetry_reason, "fresh_numeric");
+        assert_eq!(
+            changed.fan_rows[0].telemetry_reason,
+            "numeric_source_age_unknown"
+        );
 
         let _ = fs::remove_dir_all(root);
     }
@@ -2143,7 +2171,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn verified_curve_write_converts_percent_and_can_reset_auto() {
+    fn verified_curve_write_converts_percent_and_emergency_recovery_can_reset_auto() {
         let (root, curve_path) = verified_asus_fixture("write-curve");
         let provider = verified_test_provider(&root);
         let curve = FanCurve {
@@ -2168,7 +2196,79 @@ mod tests {
                 .trim(),
             "1"
         );
+        provider.recover_fans_to_auto(Some("asus-wmi:cpu")).unwrap();
+        assert_eq!(
+            fs::read_to_string(curve_path.join("pwm1_enable"))
+                .unwrap()
+                .trim(),
+            "3"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn routine_auto_request_with_incomplete_channel_set_is_rejected_without_write() {
+        let (root, curve_path) = verified_asus_fixture("routine-auto-noop-incomplete");
+        let provider = HwmonTelemetryProvider::new(root.clone());
+        let before = fs::read(curve_path.join("pwm1_enable")).unwrap();
+        let error = provider
+            .set_fan_auto(Some("asus-wmi:cpu"))
+            .expect_err("missing GPU and Mid state must fail closed");
+        assert!(error
+            .to_string()
+            .contains("routine ASUS Auto reset is blocked"));
+        assert_eq!(fs::read(curve_path.join("pwm1_enable")).unwrap(), before);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn routine_auto_request_is_a_noop_for_complete_mode_two_fixture() {
+        let (root, curve_path) = verified_asus_fixture("routine-auto-noop-complete");
+        for (index, label) in [(2, "gpu_fan"), (3, "mid_fan")] {
+            fs::write(
+                root.join("hwmon0").join(format!("fan{index}_input")),
+                "2500\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("hwmon0").join(format!("fan{index}_label")),
+                format!("{label}\n"),
+            )
+            .unwrap();
+            fs::write(curve_path.join(format!("pwm{index}_enable")), "2\n").unwrap();
+            for point in 1..=ASUS_WMI_CURVE_POINTS {
+                fs::write(
+                    curve_path.join(format!("pwm{index}_auto_point{point}_temp")),
+                    format!("{}\n", 35 + point * 5),
+                )
+                .unwrap();
+                fs::write(
+                    curve_path.join(format!("pwm{index}_auto_point{point}_pwm")),
+                    format!("{}\n", 20 + point * 10),
+                )
+                .unwrap();
+            }
+        }
+        let provider = HwmonTelemetryProvider::new(root.clone());
+        let before = (1..=3)
+            .map(|index| fs::read(curve_path.join(format!("pwm{index}_enable"))).unwrap())
+            .collect::<Vec<_>>();
         provider.set_fan_auto(Some("asus-wmi:cpu")).unwrap();
+        let after = (1..=3)
+            .map(|index| fs::read(curve_path.join(format!("pwm{index}_enable"))).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(after, before, "routine Auto must not issue reset writes");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emergency_recovery_does_not_skip_reset_for_mode_two_cache() {
+        let (root, curve_path) = verified_asus_fixture("emergency-auto-forces-reset");
+        let provider = HwmonTelemetryProvider::new(root.clone());
+        provider.recover_fans_to_auto(Some("asus-wmi:cpu")).unwrap();
         assert_eq!(
             fs::read_to_string(curve_path.join("pwm1_enable"))
                 .unwrap()

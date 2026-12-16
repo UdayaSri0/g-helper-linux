@@ -183,7 +183,7 @@ across restart and stop/start cycles. Marker replacement uses a same-directory t
 file, `sync_all`, atomic rename, and directory sync. The marker records exact semantic fan IDs;
 recovery leaves that exact set armed if any recorded channel is missing or fails Auto.
 
-API v3 exposes `RecoverFansIfArmed`, which performs the dedicated `fans.recover` PolicyKit check
+API v4 exposes `RecoverFansIfArmed`, which performs the dedicated `fans.recover` PolicyKit check
 with user interaction disabled. The packaged policy permits this narrow Auto-only operation for an
 active local session, so daemon recovery does not depend on prior interactive authorization or a
 reused D-Bus sender identity. The method can consume only the root-owned marker and return those

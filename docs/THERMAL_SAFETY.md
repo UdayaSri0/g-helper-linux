@@ -3,7 +3,7 @@
 ## Current safety boundary
 
 The production ASUS custom-curve write allowlist is empty. Readable curve values and a reachable
-API-v3 helper do not authorize writes. A hardware record must include an exact fan identity,
+API-v4 helper do not authorize writes. A hardware record must include an exact fan identity,
 high-temperature and terminal-duty envelope, and minimum RPM evidence before the record can be
 accepted. Fixtures remain test-only.
 

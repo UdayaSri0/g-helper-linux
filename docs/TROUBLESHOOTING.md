@@ -622,8 +622,8 @@ Expected behavior:
 - `has_aura: true` only when an exact verified asusd or native Aura/RGB provider is selected
 - `has_kbd_backlight: true` can still be true for brightness-only sysfs support
 - the Lighting page enables the RGB picker only when `supports_rgb` is true
-- helper API v1 is intentionally incompatible with native Aura; current packages require API v3
-  (Aura was added in v2 and marker-gated fan recovery in v3)
+- helper API v1 is intentionally incompatible with native Aura; current packages require API v4
+  (Aura was added in v2, marker-gated fan recovery in v3, and guarded routine Auto semantics in v4)
   and `SetAuraEffect`, plus the root-only `/dev/rog-helper-aura` alias
 - `authorization=not_checked` with a ready write path enables local editing; only Apply may prompt
 - if asusd is present but no verified contract matches, Diagnostics should keep the interface diagnostic-only

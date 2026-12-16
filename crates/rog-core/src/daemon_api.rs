@@ -40,6 +40,7 @@ mod tests {
     fn daemon_identity_requires_exact_api_and_package_versions() {
         let info = DaemonApiInfo::current("0.4.0");
         assert!(info.is_compatible_with(crate::dbus_keys::DAEMON_API_VERSION, "0.4.0"));
+        assert!(!info.is_compatible_with(1, "0.4.0"));
         assert!(!info.is_compatible_with(crate::dbus_keys::DAEMON_API_VERSION + 1, "0.4.0"));
         assert!(!info.is_compatible_with(crate::dbus_keys::DAEMON_API_VERSION, "0.3.0"));
     }

@@ -318,17 +318,29 @@ impl PrivilegedService {
                 "fan mapping is not safe for Auto control".to_string(),
             )));
         }
-        self.authorize_fans(connection, &header).await?;
-        let _transaction = self.lock_fan_mutation().map_err(map_fan_error)?;
-        if let Some(fan_id) = target {
-            self.fans
-                .set_fan_auto(Some(fan_id))
-                .map_err(map_fan_error)?;
-            self.disarm_fan_channel(fan_id).map_err(map_fan_error)?;
-        } else {
-            self.reset_all_fans_to_auto().map_err(map_fan_error)?;
+        if self.fan_safety_marker_exists().map_err(map_fan_error)? {
+            self.authorize_fans_noninteractive(connection, &header)
+                .await?;
+            return self
+                .restore_fans_if_armed_for_active_session()
+                .map_err(map_fan_error);
         }
-        Ok(())
+        let _transaction = self.lock_fan_mutation().map_err(map_fan_error)?;
+        if self.fan_safety_marker_exists().map_err(map_fan_error)? {
+            drop(_transaction);
+            self.authorize_fans_noninteractive(connection, &header)
+                .await?;
+            return self
+                .restore_fans_if_armed_for_active_session()
+                .map_err(map_fan_error);
+        }
+        let current = self.fans.list_fans().map_err(map_fan_error)?;
+        if rog_core::asus_auto_request_is_reported_noop(&current, target) {
+            return Ok(());
+        }
+        Err(map_fan_error(RogError::NotSupported(
+            "routine ASUS Auto reset is unavailable unless all recognized channels report driver Auto; the kernel reset can reapply a global thermal profile. Emergency marker recovery remains available".to_string(),
+        )))
     }
 
     async fn set_fan_curve(
@@ -453,9 +465,29 @@ impl PrivilegedService {
                 "no verified fan Auto interface is available".to_string(),
             )));
         }
-        self.authorize_fans(connection, &header).await?;
+        if self.fan_safety_marker_exists().map_err(map_fan_error)? {
+            self.authorize_fans_noninteractive(connection, &header)
+                .await?;
+            return self
+                .restore_fans_if_armed_for_active_session()
+                .map_err(map_fan_error);
+        }
         let _transaction = self.lock_fan_mutation().map_err(map_fan_error)?;
-        self.reset_all_fans_to_auto().map_err(map_fan_error)
+        if self.fan_safety_marker_exists().map_err(map_fan_error)? {
+            drop(_transaction);
+            self.authorize_fans_noninteractive(connection, &header)
+                .await?;
+            return self
+                .restore_fans_if_armed_for_active_session()
+                .map_err(map_fan_error);
+        }
+        let current = self.fans.list_fans().map_err(map_fan_error)?;
+        if rog_core::asus_auto_request_is_reported_noop(&current, None) {
+            return Ok(());
+        }
+        Err(map_fan_error(RogError::NotSupported(
+            "routine ASUS all-channel Auto reset is unavailable unless CPU, GPU, and Mid all report driver Auto; the kernel reset can reapply a global thermal profile. Emergency marker recovery remains available".to_string(),
+        )))
     }
 
     /// Fail-safe recovery never opens an authentication prompt and can only
@@ -591,6 +623,12 @@ impl PrivilegedService {
     }
 
     fn fan_supervision_ready(&self, fan_id: &str) -> bool {
+        // The current hwmon provider timestamps collection in userspace but
+        // exposes no source-side sample timestamp/validity contract. A fresh
+        // read of cached sysfs data is insufficient for custom control.
+        if !hwmon_source_sample_age_verified() {
+            return false;
+        }
         let Ok(policy) = self.fans.fan_write_policy(fan_id) else {
             return false;
         };
@@ -635,7 +673,7 @@ impl PrivilegedService {
             Err(_) => return unknown_active_cooling_observation(),
         };
         if armed.is_empty() {
-            return evaluate_fan_guardian_observation(&[], None, None, None);
+            return evaluate_fan_guardian_observation(&[], None, None, None, false);
         }
         let sampled_at = Instant::now();
         let fans = self.fans.list_fans().ok();
@@ -645,8 +683,13 @@ impl PrivilegedService {
             fans.as_deref(),
             temperatures.as_ref(),
             Some(sampled_at.elapsed()),
+            false, // hwmon read time is known; source-side update age is not.
         )
     }
+}
+
+fn hwmon_source_sample_age_verified() -> bool {
+    false
 }
 
 fn unknown_active_cooling_observation() -> CoolingObservation {
@@ -655,6 +698,7 @@ fn unknown_active_cooling_observation() -> CoolingObservation {
         identity_verified: false,
         suspended: false,
         sample_age: None,
+        source_age_verified: false,
         temperatures_available: false,
         terminal_temperature_reached: false,
         fan_rpm_available: false,
@@ -668,6 +712,7 @@ fn evaluate_fan_guardian_observation(
     fans: Option<&[FanInfo]>,
     temperatures: Option<&std::collections::BTreeMap<String, f32>>,
     sample_age: Option<Duration>,
+    source_age_verified: bool,
 ) -> CoolingObservation {
     if armed.is_empty() {
         return CoolingObservation {
@@ -675,6 +720,7 @@ fn evaluate_fan_guardian_observation(
             identity_verified: true,
             suspended: false,
             sample_age: None,
+            source_age_verified: false,
             temperatures_available: false,
             terminal_temperature_reached: false,
             fan_rpm_available: false,
@@ -683,6 +729,9 @@ fn evaluate_fan_guardian_observation(
         };
     }
 
+    // Identity/value validity is distinct from source-side sample freshness.
+    // The state machine debounces the latter while still failing closed on
+    // missing identity or malformed values.
     let mut valid = fans.is_some() && temperatures.is_some();
     let mut temperatures_available = temperatures.is_some();
     let mut rpm_available = true;
@@ -773,6 +822,7 @@ fn evaluate_fan_guardian_observation(
         identity_verified: valid,
         suspended: false,
         sample_age,
+        source_age_verified,
         temperatures_available,
         terminal_temperature_reached: temperatures_available && terminal_crossed,
         fan_rpm_available: rpm_available,
@@ -921,12 +971,12 @@ impl PrivilegedService {
             write_fan_safety_marker_ids(&self.fan_safety_marker, &armed)
         };
         if result.is_ok() && armed.is_empty() {
-            self.mark_firmware_auto();
+            self.mark_driver_reported_auto();
         }
         result
     }
 
-    fn mark_firmware_auto(&self) {
+    fn mark_driver_reported_auto(&self) {
         self.guardian_recovery_attempts.store(0, Ordering::Relaxed);
         self.set_last_recovery_result("driver_reported_auto");
         if let Ok(mut safety) = self.cooling_safety.lock() {
@@ -957,22 +1007,13 @@ impl PrivilegedService {
         }
     }
 
-    fn reset_all_fans_to_auto(&self) -> rog_core::RogResult<()> {
-        let result = if self.fan_safety_marker_exists()? {
-            self.restore_fans_if_armed_unlocked()
-        } else {
-            self.fans.set_fan_auto(None)
-        };
-        if result.is_ok() {
-            self.mark_firmware_auto();
-        }
-        result
-    }
-
     fn restore_fans_if_armed(&self) -> rog_core::RogResult<()> {
         let _transaction = self.lock_fan_transaction()?;
+        if !self.fan_safety_marker_exists()? {
+            return Ok(());
+        }
         self.restore_fans_if_armed_unlocked()?;
-        self.mark_firmware_auto();
+        self.mark_driver_reported_auto();
         Ok(())
     }
 
@@ -982,7 +1023,7 @@ impl PrivilegedService {
             &self.fan_safety_marker,
         )?)?;
         self.restore_fans_if_armed_unlocked()?;
-        self.mark_firmware_auto();
+        self.mark_driver_reported_auto();
         Ok(())
     }
 
@@ -1020,11 +1061,11 @@ impl PrivilegedService {
         let available = self.fans.list_fans()?;
         let legacy = armed.iter().any(|id| id == LEGACY_FAN_SAFETY_MARKER_ENTRY);
         if legacy {
-            self.fans.set_fan_auto(None)?;
+            self.fans.recover_fans_to_auto(None)?;
         } else {
             validate_armed_fans_available(&armed, &available)?;
             for fan_id in &armed {
-                self.fans.set_fan_auto(Some(fan_id))?;
+                self.fans.recover_fans_to_auto(Some(fan_id))?;
             }
         }
         let after = self.fans.list_fans()?;
@@ -2339,7 +2380,7 @@ mod tests {
         ));
         let (available, state, armed, attempts, last_result) = service.get_fan_guardian_status();
         assert!(available);
-        assert_eq!(state, "firmware_auto");
+        assert_eq!(state, "unarmed");
         assert!(!armed);
         assert_eq!(attempts, 0);
         assert_eq!(last_result, "not_run");
@@ -2753,18 +2794,38 @@ mod tests {
             Some(&[zero_rpm_fan.clone()]),
             Some(&readings),
             Some(Duration::from_millis(10)),
+            true,
         );
         assert!(observation.temperatures_available);
         assert!(observation.fan_rpm_available);
         assert!(!observation.cooling_expected);
         assert!(!observation.fan_stall_detected);
         assert!(!observation.terminal_temperature_reached);
+        let unknown_source_age = evaluate_fan_guardian_observation(
+            &armed,
+            Some(&[zero_rpm_fan.clone()]),
+            Some(&readings),
+            Some(Duration::from_millis(10)),
+            false,
+        );
+        assert!(unknown_source_age.temperatures_available);
+        assert!(!unknown_source_age.source_age_verified);
+        assert!(unknown_source_age.identity_verified);
+        let mut age_machine = CoolingSafetyMachine::with_state(CoolingSafetyState::CustomActive);
+        for _ in 0..2 {
+            assert_eq!(age_machine.observe(unknown_source_age), CoolingAction::None);
+        }
+        assert_eq!(
+            age_machine.observe(unknown_source_age),
+            CoolingAction::RestoreFirmwareAuto
+        );
         assert!(
             evaluate_fan_guardian_observation(
                 &armed,
                 Some(&[zero_rpm_fan.clone()]),
                 Some(&readings),
                 Some(Duration::from_millis(10)),
+                true,
             )
             .temperatures_available
         );
@@ -2776,6 +2837,7 @@ mod tests {
             Some(&[zero_rpm_fan.clone()]),
             Some(&invalid_sensor_readings),
             Some(Duration::from_millis(10)),
+            true,
         );
         assert!(!invalid_sensor.temperatures_available);
         assert!(!invalid_sensor.identity_verified);
@@ -2787,6 +2849,7 @@ mod tests {
             Some(&[zero_rpm_fan.clone()]),
             Some(&high_readings),
             Some(Duration::from_millis(10)),
+            true,
         );
         assert!(observation.cooling_expected);
         assert!(observation.fan_stall_detected);
@@ -2806,6 +2869,7 @@ mod tests {
             Some(&[fan]),
             Some(&terminal_readings),
             Some(Duration::from_millis(10)),
+            true,
         );
         assert!(terminal.terminal_temperature_reached);
         assert_eq!(
@@ -2818,6 +2882,7 @@ mod tests {
             Some(&[zero_rpm_fan]),
             None,
             Some(Duration::from_millis(10)),
+            true,
         );
         assert!(!missing.temperatures_available);
         assert!(!missing.identity_verified);
