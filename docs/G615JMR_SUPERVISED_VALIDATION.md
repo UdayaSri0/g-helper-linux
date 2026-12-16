@@ -70,11 +70,21 @@ and Setup & Access pages, including permissions and hardware support. The RGB ha
 “Available” is a non-blocking wording issue; the separate RGB write state correctly says physical
 validation is required. No GUI operation or hardware write was performed for this review.
 
-During the live snapshot, systemd also reported `NeedDaemonReload=yes`; the effective active service
-properties matched the reviewed watchdog and restart settings. No daemon reload or service
-reconfiguration was performed. Recheck effective settings immediately before Gate C and stop if they
-do not match. The root-only `/run/rog-helper` marker must be checked again immediately before Gate C;
-do not clear or modify a present marker.
+The Dec 15 final preflight rechecked the installed unit against its package manifest: `NeedDaemonReload=no`,
+no drop-ins, and no systemd delta override. The helper was inactive before the owner-authorized,
+read-only D-Bus status activation; this is normal for a `Type=dbus` on-demand service. After activation,
+systemd reported it active with the expected 15-second watchdog, 5-second restart delay, five starts
+per 300 seconds, and zero restarts. No daemon reload or service reconfiguration was performed. The
+session daemon was also active and API-compatible. The owner supplied `MARKER_ABSENT` immediately
+before activation; Guardian status afterward was `firmware_auto`, available, unarmed, with zero
+recovery attempts. Repeat the root-only marker check immediately before any Gate C click; do not
+clear or modify a present marker.
+
+One `setup-check` invocation reported an `nvidia-smi` timeout. A bounded direct query then succeeded,
+the application sensor reported a GPU temperature, and the GPU PCI functions reported active. This
+was a transient query failure, not evidence of a suspended GPU or persistently missing telemetry.
+Treat any recurrence as a stop condition and require fresh working CPU and GPU readings immediately
+before the operation.
 
 ### Diagnostic caveats found by source review
 
@@ -96,38 +106,39 @@ physical-validation gate. The fan Auto matrix mismatch does not gate the typed A
 Preserve any report in redacted form; do not commit serials, hardware UUIDs, or private diagnostic
 dumps.
 
-## Gate C — separately approved Auto restoration experiment
+## Gate C — deferred after independent safety review
 
-Proceed only after Gate B passes and a human separately authorizes this physical test. Reconfirm the
-exact machine, BIOS and kernel; fresh CPU/GPU temperatures and all three fan RPMs; enable-mode readback
-2 for CPU/GPU/Mid; an absent recovery marker; compatible, running helper/API; and available guardian.
-The current read-only readings are CPU 60°C, GPU 44°C and CPU/GPU/Mid 2200/2500/2300 RPM, but refresh
-them immediately before the operation.
+Gate C is **not authorized**. The owner has withheld approval pending independent safety review. Keep
+the installed `.4` candidate and the production custom-curve allowlist unchanged. The proposed GUI
+action, if a maintainer later determines that it has sufficient validation value and the owner
+separately approves it, is **Cooling → Fan Curve Preview → CPU → Restore Auto / BIOS**. Do not use
+Safe Controls **Return to Auto**, which selects all recognized ASUS channels.
 
-For the first, smallest-scope test, select the **CPU** tab in Fan Curve Preview and click **Restore
-Auto / BIOS** once. That selected-channel button queues `SetFanAuto("asus-wmi:cpu")`; it targets only
-the verified ASUS CPU channel. It does not target GPU, Mid, or the unidentified ACPI endpoint. The
-separate Safe Controls **Return to Auto** button queues an empty target and resets every recognized,
-verified ASUS Auto channel; do not use it for this single-channel experiment. Both operations are
-hardware writes even when current mode is already Auto; the implementation does not skip the write.
+The application route passes `SetFanAuto("asus-wmi:cpu")` and the provider selects the verified CPU
+curve channel. It excludes the unidentified ACPI endpoint. However, the exact installed Ubuntu
+7.3.0-15.15 ASUS WMI source shows that the backend writes `3` to `pwm1_enable`, whose semantics are
+“Auto + reset the fan curve data to defaults.” This machine exposes the driver's
+`throttle_thermal_policy` interface and reports the Balanced platform profile. With that interface
+available, the kernel handler reapplies the **global current thermal profile** and clears its cached
+enabled flags for CPU, GPU, and Mid. The GUI's CPU semantic target therefore does not establish a
+CPU-only physical effect. The operation is not just a no-op confirmation of current mode 2.
 
-The session daemon uses the verified hwmon Auto backend and falls back to the typed privileged helper
-when direct access is denied or a marked custom channel is owned. The helper revalidates the semantic
-fan ID and verified endpoint, then requests interactive PolicyKit action
-`io.github.roghelper.fans.control` on the explicit click. It writes the ASUS Auto reset command and
-checks enable readback; the driver is expected to report mode 2 after the command (the fixture also
-accepts 3). A successful method return alone is not physical validation. The whole-set recovery path
-verifies all recorded channels before clearing an armed marker; a selected-channel Auto request
-disarms only that channel after its readback, leaving any other recorded IDs armed. This experiment
-requires the marker absent and must not arm or clear one.
+The kernel's `pwm_enable` show method reports an in-memory enabled flag. A post-operation mode 2 would
+not independently confirm firmware acceptance. The exact operation's hardware effect, including how
+the global profile reapplication affects the shared cooling system on this model, remains unknown.
+Because all three recognized fans already report Auto, the experiment would provide limited evidence
+about the UI/API/authorization route and ordinary telemetry continuity. It would not validate recovery
+from active custom cooling, independent firmware readback, or an isolated CPU-only fan action. The
+independent review recommends keeping Gate C deferred unless a concrete validation need justifies
+these effects and maintainers review the global-profile behavior.
 
-Record operator approval and timestamp, the selected CPU tab, PolicyKit result, displayed operation
-result, CPU mode readback, all three RPMs and CPU/GPU temperatures immediately and over the following
-minutes. Stop on identity drift, stale or missing telemetry, mode other than 2, unexpected RPM loss,
-rising temperature, lost helper/guardian readiness, authorization denial, or operation error. If the
-operation fails, do not retry; stop demanding workloads, preserve recovery state and diagnostics,
-follow critical recovery instructions, and shut down safely if temperatures continue rising. Since all
-fans already report Auto, this test cannot prove recovery from an active custom curve.
+If Gate C is reconsidered, revalidate exact machine identity, fresh CPU/GPU telemetry and all three
+RPMs, mode 2 for every recognized channel, helper/API and guardian readiness, and an absent recovery
+marker immediately before any action. Explicit owner approval for that single operation is required.
+Record authorization and UI result, but treat mode readback as driver-cache evidence only. Stop on
+identity drift, stale or missing telemetry, unexpected RPM behavior, rising temperature, service or
+guardian error, or authorization failure; do not retry. Preserve diagnostic and recovery state and
+follow the documented safe shutdown guidance if cooling becomes unsafe.
 
 ## Gate D — future conservative custom-curve experiment
 
