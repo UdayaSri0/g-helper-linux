@@ -3728,6 +3728,7 @@ async fn main() -> anyhow::Result<()> {
         warn!("UPower unavailable at startup; retrying: {error}");
     }
     let hwmon = HwmonTelemetryProvider::default();
+    let thermal_sensors = rog_providers::thermal_sensors::ThermalSensorProvider::default();
     let cpu = CpuTelemetryProvider::default();
     let nvidia = NvidiaSmiTelemetryProvider::default();
     let memory = MemoryTelemetryProvider::default();
@@ -4455,6 +4456,7 @@ async fn main() -> anyhow::Result<()> {
                     warnings.push(format!("hwmon unavailable: {e}"));
                     TelemetrySnapshot::empty_now(now_ms())
                 });
+                telemetry.thermal_sensors = thermal_sensors.read_sensors();
 
                 // Best-effort memory (RAM/swap) telemetry from procfs.
                 match memory.read_snapshot() {
@@ -6787,6 +6789,16 @@ fn telemetry_to_dbus(t: &TelemetrySnapshot) -> HashMap<String, OwnedValue> {
             ov(t.fan_rows.iter().map(fan_row_to_dbus).collect::<Vec<_>>()),
         );
     }
+    if !t.thermal_sensors.is_empty() {
+        m.insert(
+            dbus_keys::TELEMETRY_THERMAL_SENSORS_KEY.to_string(),
+            ov(t.thermal_sensors
+                .iter()
+                .take(128)
+                .map(thermal_sensor_to_dbus)
+                .collect::<Vec<_>>()),
+        );
+    }
     if let Some(ps) = t.power_source {
         m.insert("power_source".to_string(), ov(power_source_to_str(ps)));
     }
@@ -6976,6 +6988,45 @@ fn telemetry_to_dbus(t: &TelemetrySnapshot) -> HashMap<String, OwnedValue> {
         m.insert("mem_top_processes_rows".to_string(), ov(out_rows));
     }
     m
+}
+
+fn thermal_sensor_to_dbus(sensor: &rog_core::ThermalSensor) -> HashMap<String, OwnedValue> {
+    let mut row = HashMap::new();
+    for (key, value) in [
+        ("id", &sensor.id),
+        ("original_label", &sensor.original_label),
+        ("name", &sensor.name),
+        ("component", &sensor.component),
+        ("unit", &sensor.unit),
+        ("provider", &sensor.provider),
+        ("availability", &sensor.availability),
+        ("identity_confidence", &sensor.identity_confidence),
+    ] {
+        row.insert(
+            key.to_string(),
+            ov(value.chars().take(256).collect::<String>()),
+        );
+    }
+    row.insert(
+        "collected_at_ms".into(),
+        OwnedValue::from(sensor.collected_at_ms),
+    );
+    if let Some(value) = sensor.value.filter(|value| value.is_finite()) {
+        row.insert("value".into(), OwnedValue::from(value as f64));
+    }
+    if let Some(value) = sensor.last_successful_at_ms {
+        row.insert("last_successful_at_ms".into(), OwnedValue::from(value));
+    }
+    if let Some(value) = sensor.hardware_sample_age_ms {
+        row.insert("hardware_sample_age_ms".into(), OwnedValue::from(value));
+    }
+    if let Some(value) = &sensor.diagnostic_reason {
+        row.insert(
+            "diagnostic_reason".into(),
+            ov(value.chars().take(256).collect::<String>()),
+        );
+    }
+    row
 }
 
 fn fan_row_to_dbus(fan: &FanTelemetry) -> HashMap<String, OwnedValue> {
@@ -9994,6 +10045,33 @@ mod tests {
         assert_eq!(u64_from_map(row, dbus_keys::FAN_ROW_RPM_KEY), Some(3210));
         assert_eq!(u64_from_map(&map, "gpu_core_clock_mhz"), Some(2100));
         assert_eq!(u64_from_map(&map, "gpu_memory_clock_mhz"), Some(7000));
+    }
+
+    #[test]
+    fn telemetry_to_dbus_emits_bounded_additive_thermal_sensor_rows() {
+        let mut telemetry = TelemetrySnapshot::empty_now(42);
+        telemetry.thermal_sensors.push(rog_core::ThermalSensor {
+            id: "acpi:thermal_zone0".into(),
+            original_label: "x86_pkg_temp".into(),
+            name: "x86_pkg_temp".into(),
+            component: "unknown".into(),
+            value: Some(51.0),
+            unit: "°C".into(),
+            provider: "thermal:ACPI thermal zone".into(),
+            collected_at_ms: 42,
+            last_successful_at_ms: Some(42),
+            hardware_sample_age_ms: None,
+            availability: "available".into(),
+            identity_confidence: "unknown".into(),
+            diagnostic_reason: None,
+        });
+
+        let map = telemetry_to_dbus(&telemetry);
+        let rows = rows_from_value(&map[dbus_keys::TELEMETRY_THERMAL_SENSORS_KEY]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(value_as_str(&rows[0], "component"), "unknown");
+        assert_eq!(f64::try_from(&rows[0]["value"]).ok(), Some(51.0));
+        assert!(!rows[0].contains_key("hardware_sample_age_ms"));
     }
 
     #[test]

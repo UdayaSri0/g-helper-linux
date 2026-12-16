@@ -18,6 +18,7 @@ pub mod setup_assistant;
 pub mod storage;
 pub mod storage_health;
 pub mod supergfx;
+pub mod thermal_sensors;
 pub mod upower;
 
 pub mod traits;

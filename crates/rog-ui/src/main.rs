@@ -27,7 +27,7 @@ use rog_core::{
     FeatureAvailability, GpuSwitchState, NamedProfile, PerformanceProfile, PermissionKind,
     PermissionState, PermissionStatus, PowerSource, PrivilegedCategory, PrivilegedStatus,
     ProfileSettings, RgbColor, SetupIssue, SetupSeverity, SetupStatus, TelemetrySnapshot,
-    TopProcessMem,
+    ThermalSensor, TopProcessMem,
 };
 use serde::Deserialize;
 use tracing::{debug, info, warn};
@@ -12527,6 +12527,30 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
             })
             .collect();
     }
+    if let Some(rows) = dbus_decode::rows(&map, dbus_keys::TELEMETRY_THERMAL_SENSORS_KEY) {
+        t.thermal_sensors = rows
+            .iter()
+            .filter_map(|row| {
+                Some(ThermalSensor {
+                    id: dbus_decode::string(row, "id")?,
+                    original_label: dbus_decode::string(row, "original_label")?,
+                    name: dbus_decode::string(row, "name")?,
+                    component: dbus_decode::string(row, "component")?,
+                    value: dbus_decode::float(row, "value")
+                        .map(|value| value as f32)
+                        .filter(|value| value.is_finite()),
+                    unit: dbus_decode::string(row, "unit")?,
+                    provider: dbus_decode::string(row, "provider")?,
+                    collected_at_ms: dbus_decode::unsigned(row, "collected_at_ms")?,
+                    last_successful_at_ms: dbus_decode::unsigned(row, "last_successful_at_ms"),
+                    hardware_sample_age_ms: dbus_decode::unsigned(row, "hardware_sample_age_ms"),
+                    availability: dbus_decode::string(row, "availability")?,
+                    identity_confidence: dbus_decode::string(row, "identity_confidence")?,
+                    diagnostic_reason: dbus_decode::string(row, "diagnostic_reason"),
+                })
+            })
+            .collect();
+    }
     if let Some(v) = dbus_decode::float(&map, dbus_keys::telemetry::BATTERY_PERCENT) {
         t.battery_percent = Some(v as f32);
     }
@@ -19901,6 +19925,40 @@ mod tests {
         assert_eq!(telemetry.gpu_usage_percent, Some(32.0));
         assert_eq!(telemetry.gpu_vram_total_bytes, Some(8_589_934_592));
         assert_eq!(telemetry.gpu_name.as_deref(), Some("NVIDIA Test GPU"));
+    }
+
+    #[test]
+    fn telemetry_from_dbus_parses_optional_thermal_sensor_rows() {
+        let mut row = HashMap::new();
+        for (key, value) in [
+            ("id", "acpi:thermal_zone0"),
+            ("original_label", "x86_pkg_temp"),
+            ("name", "x86_pkg_temp"),
+            ("component", "unknown"),
+            ("unit", "°C"),
+            ("provider", "thermal:ACPI thermal zone"),
+            ("availability", "available"),
+            ("identity_confidence", "unknown"),
+        ] {
+            row.insert(key.to_string(), ov(value.to_string()));
+        }
+        row.insert("value".into(), OwnedValue::from(51.0_f64));
+        row.insert("collected_at_ms".into(), OwnedValue::from(42_u64));
+        let mut map = HashMap::new();
+        map.insert(
+            dbus_keys::TELEMETRY_THERMAL_SENSORS_KEY.into(),
+            ov(vec![row]),
+        );
+
+        let telemetry = telemetry_from_dbus(map);
+        let sensor = telemetry
+            .thermal_sensors
+            .first()
+            .expect("thermal sensor should decode");
+        assert_eq!(sensor.original_label, "x86_pkg_temp");
+        assert_eq!(sensor.component, "unknown");
+        assert_eq!(sensor.value, Some(51.0));
+        assert_eq!(sensor.hardware_sample_age_ms, None);
     }
 
     #[test]

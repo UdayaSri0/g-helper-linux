@@ -2898,6 +2898,10 @@ impl SetupStatus {
 pub struct TelemetrySnapshot {
     pub timestamp_ms: u64,
 
+    /// Read-only temperature inventory from generic kernel sensor interfaces.
+    #[serde(default)]
+    pub thermal_sensors: Vec<ThermalSensor>,
+
     pub cpu_temp_c: Option<f32>,
     pub gpu_temp_c: Option<f32>,
     pub gpu_usage_percent: Option<f32>,
@@ -2977,6 +2981,7 @@ impl TelemetrySnapshot {
     pub fn empty_now(timestamp_ms: u64) -> Self {
         Self {
             timestamp_ms,
+            thermal_sensors: Vec::new(),
             cpu_temp_c: None,
             gpu_temp_c: None,
             gpu_usage_percent: None,
@@ -3047,6 +3052,23 @@ impl TelemetrySnapshot {
             mem_top_processes_rows: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThermalSensor {
+    pub id: String,
+    pub original_label: String,
+    pub name: String,
+    pub component: String,
+    pub value: Option<f32>,
+    pub unit: String,
+    pub provider: String,
+    pub collected_at_ms: u64,
+    pub last_successful_at_ms: Option<u64>,
+    pub hardware_sample_age_ms: Option<u64>,
+    pub availability: String,
+    pub identity_confidence: String,
+    pub diagnostic_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
