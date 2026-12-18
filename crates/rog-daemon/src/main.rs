@@ -4346,6 +4346,8 @@ async fn main() -> anyhow::Result<()> {
     let mut ticker = interval(Duration::from_secs(1));
     let mut thermal_history = ThermalHistory::default();
     let mut thermal_diagnostics = ThermalDiagnosticEngine::default();
+    let mut last_thermal_history = Vec::new();
+    let mut thermal_history_clock_discontinuity = false;
     let mut last_swap: Option<(u64, u64, u64)> = None; // (ts_ms, pswpin, pswpout)
     let mut next_fan_probe_recovery_ms = 0;
     let mut next_top_update_ms: u64 = 0;
@@ -4353,6 +4355,7 @@ async fn main() -> anyhow::Result<()> {
     let mut cached_top_text: Option<String> = None;
     let mut next_nvidia_update_ms: u64 = 0;
     let mut cached_nvidia = None;
+    let mut cached_nvidia_sampled_at_ms = None;
     let mut nvidia_status = "nvidia-smi not checked yet".to_string();
     let mut nvidia_warning: Option<String> = None;
     let mut next_fan_guardian_update_ms = 0;
@@ -4422,11 +4425,12 @@ async fn main() -> anyhow::Result<()> {
                 let mut warnings = Vec::new();
                 let mut battery_source_sample = None;
                 let mut thermal_resume_gap = false;
+                let history_timestamp_ms = rog_providers::upower::clock_boottime_ms().ok();
                 match (
-                    rog_providers::upower::clock_boottime_ms(),
+                    history_timestamp_ms,
                     rog_providers::upower::clock_monotonic_ms(),
                 ) {
-                    (Ok(boottime_ms), Ok(monotonic_ms)) => {
+                    (Some(boottime_ms), Ok(monotonic_ms)) => {
                         match suspend_gap_detector.observe(boottime_ms, monotonic_ms) {
                             ClockObservation::Resumed { gap_ms } => {
                                 thermal_resume_gap = true;
@@ -4449,6 +4453,7 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                     _ => {
+                        thermal_history_clock_discontinuity |= history_timestamp_ms.is_none();
                         suspend_gap_detector.reset();
                         daemon.invalidate_power_freshness(
                             FreshnessEvent::ClockAnomaly,
@@ -4464,6 +4469,8 @@ async fn main() -> anyhow::Result<()> {
                     warnings.push(format!("hwmon unavailable: {e}"));
                     TelemetrySnapshot::empty_now(now_ms())
                 });
+                let mut gpu_temp_collected_at_ms =
+                    telemetry.gpu_temp_c.map(|_| telemetry.timestamp_ms);
                 telemetry.thermal_sensors = thermal_sensors.read_sensors();
 
                 // Best-effort memory (RAM/swap) telemetry from procfs.
@@ -4584,10 +4591,12 @@ async fn main() -> anyhow::Result<()> {
                                 )
                             };
                             cached_nvidia = Some(sample);
+                            cached_nvidia_sampled_at_ms = Some(poll_now_ms);
                             nvidia_warning = None;
                         }
                         Ok(None) => {
                             cached_nvidia = None;
+                            cached_nvidia_sampled_at_ms = None;
                             nvidia_status =
                                 "nvidia-smi unavailable or no NVIDIA GPU is currently queryable"
                                     .to_string();
@@ -4595,6 +4604,7 @@ async fn main() -> anyhow::Result<()> {
                         }
                         Err(error) => {
                             cached_nvidia = None;
+                            cached_nvidia_sampled_at_ms = None;
                             nvidia_status = format!("nvidia-smi telemetry unavailable: {error}");
                             nvidia_warning = Some(nvidia_status.clone());
                         }
@@ -4621,9 +4631,13 @@ async fn main() -> anyhow::Result<()> {
                             .temps_c
                             .insert("nvidia-smi:gpu_temp".to_string(), temp);
                         // hwmon remains the primary source when it already reported a GPU temp.
-                        telemetry.gpu_temp_c.get_or_insert(temp);
+                        if telemetry.gpu_temp_c.is_none() {
+                            telemetry.gpu_temp_c = Some(temp);
+                            gpu_temp_collected_at_ms = cached_nvidia_sampled_at_ms;
+                        }
                     }
                 }
+                telemetry.gpu_temp_collected_at_ms = gpu_temp_collected_at_ms;
 
                 let upower_was_disconnected = upower.is_none();
                 let upower_connect_error = if upower_was_disconnected {
@@ -4897,19 +4911,23 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
 
-                let history_timestamp_ms = rog_providers::upower::clock_boottime_ms()
-                    .unwrap_or_else(|_| now_ms());
-                update_thermal_history(
+                if let Some(history_timestamp_ms) = record_thermal_history_at_boottime(
                     &mut thermal_history,
                     &mut telemetry,
                     history_timestamp_ms,
-                    thermal_resume_gap,
-                );
-                telemetry.thermal_diagnostics = thermal_diagnostics
-                    .observe(&telemetry, history_timestamp_ms, thermal_resume_gap)
-                    .iter()
-                    .cloned()
-                    .collect();
+                    thermal_resume_gap || thermal_history_clock_discontinuity,
+                ) {
+                    last_thermal_history.clone_from(&telemetry.thermal_history);
+                    telemetry.thermal_diagnostics = thermal_diagnostics
+                        .observe(&telemetry, history_timestamp_ms, thermal_resume_gap)
+                        .iter()
+                        .cloned()
+                        .collect();
+                    thermal_history_clock_discontinuity = false;
+                } else {
+                    telemetry.thermal_history.clone_from(&last_thermal_history);
+                    telemetry.thermal_diagnostics = thermal_diagnostics.events().iter().cloned().collect();
+                }
                 daemon.set_control_state(current_profile, current_gpu_mode, current_battery_limit);
                 daemon.set_telemetry(telemetry, warnings);
                 let policy_telemetry = daemon.read_state().telemetry;
@@ -6810,6 +6828,17 @@ fn update_thermal_history(
         .collect();
 }
 
+fn record_thermal_history_at_boottime(
+    history: &mut ThermalHistory,
+    telemetry: &mut TelemetrySnapshot,
+    boottime_ms: Option<u64>,
+    discontinuity: bool,
+) -> Option<u64> {
+    let timestamp_ms = boottime_ms?;
+    update_thermal_history(history, telemetry, timestamp_ms, discontinuity);
+    Some(timestamp_ms)
+}
+
 fn telemetry_to_dbus(t: &TelemetrySnapshot) -> HashMap<String, OwnedValue> {
     let mut m = HashMap::new();
     m.insert("timestamp_ms".to_string(), OwnedValue::from(t.timestamp_ms));
@@ -6819,6 +6848,12 @@ fn telemetry_to_dbus(t: &TelemetrySnapshot) -> HashMap<String, OwnedValue> {
     }
     if let Some(v) = t.gpu_temp_c {
         m.insert("gpu_temp_c".to_string(), OwnedValue::from(v as f64));
+    }
+    if let Some(v) = t.gpu_temp_collected_at_ms {
+        m.insert(
+            dbus_keys::telemetry::GPU_TEMP_COLLECTED_AT_MS.to_string(),
+            OwnedValue::from(v),
+        );
     }
     if let Some(v) = t.gpu_usage_percent {
         m.insert("gpu_usage_percent".to_string(), OwnedValue::from(v as f64));
@@ -10174,6 +10209,8 @@ mod tests {
     #[test]
     fn telemetry_to_dbus_emits_structured_fan_rows() {
         let mut telemetry = TelemetrySnapshot::empty_now(42);
+        telemetry.gpu_temp_c = Some(58.0);
+        telemetry.gpu_temp_collected_at_ms = Some(41);
         telemetry.gpu_usage_percent = Some(32.0);
         telemetry.gpu_vram_used_bytes = Some(2_147_483_648);
         telemetry.gpu_vram_total_bytes = Some(8_589_934_592);
@@ -10236,6 +10273,8 @@ mod tests {
     #[test]
     fn telemetry_to_dbus_emits_bounded_additive_thermal_sensor_rows() {
         let mut telemetry = TelemetrySnapshot::empty_now(42);
+        telemetry.gpu_temp_c = Some(63.0);
+        telemetry.gpu_temp_collected_at_ms = Some(40);
         telemetry.thermal_sensors.push(rog_core::ThermalSensor {
             id: "acpi:thermal_zone0".into(),
             original_label: "x86_pkg_temp".into(),
@@ -10253,6 +10292,10 @@ mod tests {
         });
 
         let map = telemetry_to_dbus(&telemetry);
+        assert_eq!(
+            u64_from_map(&map, dbus_keys::telemetry::GPU_TEMP_COLLECTED_AT_MS),
+            Some(40)
+        );
         let rows = rows_from_value(&map[dbus_keys::TELEMETRY_THERMAL_SENSORS_KEY]);
         assert_eq!(rows.len(), 1);
         assert_eq!(value_as_str(&rows[0], "component"), "unknown");
@@ -10281,6 +10324,32 @@ mod tests {
         assert_eq!(cpu.stats.unavailable_count, 2);
         assert_eq!(cpu.points.last().unwrap().value, Some(60.0));
         assert!(cpu.points.iter().any(|point| point.value.is_none()));
+    }
+
+    #[test]
+    fn history_skips_missing_boottime_and_resumes_with_an_explicit_gap() {
+        let mut history = ThermalHistory::default();
+        let mut telemetry = TelemetrySnapshot::empty_now(0);
+        telemetry.cpu_temp_c = Some(50.0);
+        record_thermal_history_at_boottime(&mut history, &mut telemetry, Some(100), false);
+        telemetry.cpu_temp_c = Some(60.0);
+        assert_eq!(
+            record_thermal_history_at_boottime(&mut history, &mut telemetry, None, false),
+            None,
+        );
+        assert_eq!(history.samples("cpu.package").unwrap().len(), 1);
+
+        assert_eq!(
+            record_thermal_history_at_boottime(&mut history, &mut telemetry, Some(300), true),
+            Some(300)
+        );
+        let cpu = history.samples("cpu.package").unwrap();
+        assert_eq!(cpu.len(), 3);
+        assert_eq!(cpu[0].timestamp_ms, 100);
+        assert_eq!(cpu[0].value, Some(50.0));
+        assert_eq!(cpu[1].value, None);
+        assert_eq!(cpu[2].timestamp_ms, 300);
+        assert_eq!(cpu[2].value, Some(60.0));
     }
 
     #[test]
@@ -10394,6 +10463,8 @@ mod tests {
         use zbus::zvariant::{serialized::Context, Endian};
 
         let mut telemetry = TelemetrySnapshot::empty_now(42);
+        telemetry.gpu_temp_c = Some(58.0);
+        telemetry.gpu_temp_collected_at_ms = Some(41);
         for index in 0..128 {
             telemetry.thermal_sensors.push(rog_core::ThermalSensor {
                 id: format!("fixture:{index:03}"),

@@ -247,6 +247,7 @@ pub mod telemetry {
     pub const TIMESTAMP_MS: &str = "timestamp_ms";
     pub const CPU_TEMP_C: &str = "cpu_temp_c";
     pub const GPU_TEMP_C: &str = "gpu_temp_c";
+    pub const GPU_TEMP_COLLECTED_AT_MS: &str = "gpu_temp_collected_at_ms";
     pub const GPU_USAGE_PERCENT: &str = "gpu_usage_percent";
     pub const GPU_VRAM_USED_BYTES: &str = "gpu_vram_used_bytes";
     pub const GPU_VRAM_TOTAL_BYTES: &str = "gpu_vram_total_bytes";

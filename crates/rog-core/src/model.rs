@@ -2914,6 +2914,9 @@ pub struct TelemetrySnapshot {
 
     pub cpu_temp_c: Option<f32>,
     pub gpu_temp_c: Option<f32>,
+    /// Collection time of the current GPU temperature value, if its source is known.
+    #[serde(default)]
+    pub gpu_temp_collected_at_ms: Option<u64>,
     pub gpu_usage_percent: Option<f32>,
     pub gpu_vram_used_bytes: Option<u64>,
     pub gpu_vram_total_bytes: Option<u64>,
@@ -2996,6 +2999,7 @@ impl TelemetrySnapshot {
             thermal_diagnostics: Vec::new(),
             cpu_temp_c: None,
             gpu_temp_c: None,
+            gpu_temp_collected_at_ms: None,
             gpu_usage_percent: None,
             gpu_vram_used_bytes: None,
             gpu_vram_total_bytes: None,

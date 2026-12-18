@@ -76,6 +76,13 @@ impl ThermalHistory {
         if sensor
             .points
             .back()
+            .is_some_and(|last| timestamp_ms == last.timestamp_ms)
+        {
+            return false;
+        }
+        if sensor
+            .points
+            .back()
             .is_some_and(|last| timestamp_ms < last.timestamp_ms)
         {
             sensor.points.clear();
@@ -231,7 +238,7 @@ fn downsample_points(samples: &[HistoryPoint], limit: usize) -> Vec<HistoryPoint
             point.break_before = position > 0
                 && samples[previous + 1..=index]
                     .iter()
-                    .any(|sample| sample.value.is_none());
+                    .any(|sample| sample.value.is_none() || sample.break_before);
             previous = index;
             point
         })
@@ -276,6 +283,18 @@ mod tests {
         );
         assert!(!history.push("", 0, Some(1.0)));
         assert!(!history.push("nan", 0, Some(f32::NAN)));
+    }
+
+    #[test]
+    fn duplicate_timestamps_are_rejected_without_reordering_samples() {
+        let mut history = ThermalHistory::default();
+        assert!(history.push("cpu.package", 10, Some(40.0)));
+        assert!(!history.push("cpu.package", 10, Some(90.0)));
+        assert!(history.push("cpu.package", 11, Some(41.0)));
+        let samples = history.samples("cpu.package").unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].value, Some(40.0));
+        assert_eq!(samples[1].value, Some(41.0));
     }
 
     #[test]
@@ -441,6 +460,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn downsample_preserves_explicit_break_markers_between_samples() {
+        let samples = vec![
+            HistoryPoint {
+                timestamp_ms: 1,
+                value: Some(40.0),
+                break_before: false,
+            },
+            HistoryPoint {
+                timestamp_ms: 2,
+                value: Some(80.0),
+                break_before: true,
+            },
+            HistoryPoint {
+                timestamp_ms: 3,
+                value: Some(50.0),
+                break_before: false,
+            },
+        ];
+        let points = downsample_points(&samples, 2);
+        assert!(points[1].break_before);
     }
 
     #[test]

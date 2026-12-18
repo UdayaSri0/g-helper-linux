@@ -404,9 +404,10 @@ Current page. The internal page identifier remains `fans` for compatibility.
 - large CPU/GPU temperature gauges that sit side by side on normal laptop widths and stack on narrow windows
 - status pills, rotor cards, and detected-fan cards reduce their column counts at narrower widths; Cooling side gutters scale from 24 px to 16 px
 - operating MHz display in the CPU/GPU gauge cards when telemetry is available
-- Thermal Intelligence includes a 1/5/15/60 minute CPU/GPU history selector, session statistics, an
-  expandable labeled kernel sensor inventory, and recent advisory diagnostics. Unknown sensor
-  mappings and unavailable samples remain explicit; the history adds no monitoring controls.
+- Thermal Intelligence includes 1/5/15/60 minute CPU/GPU temperature charts with elapsed-time axes,
+  session statistics, an expandable labeled kernel sensor inventory with provider, identity
+  confidence and collection time, and recent advisory diagnostics. Unknown mappings, unavailable
+  samples and unknown hardware sample age remain explicit; no history control changes hardware.
 - animated fan rotors in the hero dashboard, scaled from live RPM telemetry, limited to 20 FPS, paused while unmapped, and reduced with GTK's animation setting
 - capability warning banner
 - sync toggle remains modeled for compatibility but is capability-disabled on the current curve-only
@@ -414,6 +415,10 @@ Current page. The internal page identifier remains `fans` for compatibility.
   manual-percent backend
 - manual percentage slider remains disabled because generic PWM support is deliberately withheld
 - 5/10/15 minute boost actions remain disabled because no verified manual-percent backend exists
+
+Settings includes default-off desktop thermal notifications. Users may explicitly configure CPU/GPU
+temperature thresholds and sensor-availability or trend notices. Thresholds are notification
+preferences, not safety limits; notices require recent collection timestamps and remain advisory.
 - Return to Auto action
 - mapped CPU/GPU/Mid channels have separate selector tabs and show the selected channel's RPM and
   current backend curve where available; read-only fan cards remain visible

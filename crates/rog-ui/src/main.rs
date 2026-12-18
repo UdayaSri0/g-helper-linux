@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use adw::prelude::*;
 use gtk::gdk;
@@ -15,6 +15,7 @@ use gtk::glib;
 use gtk4 as gtk;
 use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{ToolTip, Tray, TrayMethods};
+use rog_core::thermal_notifications::ThermalNotificationEngine;
 use rog_core::{
     config_path, config_to_toml, dbus_keys, legacy_ui_config_path, load_config, parse_config,
     parse_legacy_ui_config, profile_settings_to_toml, profile_to_toml, validate_config, AppConfig,
@@ -4134,6 +4135,95 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     );
     settings_page.append(&dashboard_settings_group);
 
+    let thermal_notifications_group = adw::PreferencesGroup::builder()
+        .title("Thermal Notifications")
+        .description("Optional desktop notices use daemon-collected readings. Thresholds are your preferences, not hardware safety limits; hardware sample age may be unknown.")
+        .build();
+    let thermal_notifications_enabled = settings_switch_row(
+        &thermal_notifications_group,
+        "Enable Desktop Notifications",
+        "Notifications are off by default and never change hardware state.",
+        app_settings.thermal_notifications.enabled,
+    );
+    let cpu_thermal_notification_enabled = gtk::Switch::new();
+    cpu_thermal_notification_enabled.set_valign(gtk::Align::Center);
+    cpu_thermal_notification_enabled.set_active(
+        app_settings
+            .thermal_notifications
+            .cpu_temperature_threshold_c
+            .is_some(),
+    );
+    let cpu_thermal_notification_threshold = gtk::SpinButton::with_range(1.0, 250.0, 1.0);
+    style_spin_control(&cpu_thermal_notification_threshold, 3);
+    cpu_thermal_notification_threshold.set_numeric(true);
+    cpu_thermal_notification_threshold.set_value(f64::from(
+        app_settings
+            .thermal_notifications
+            .cpu_temperature_threshold_c
+            .unwrap_or(90),
+    ));
+    cpu_thermal_notification_threshold.set_sensitive(cpu_thermal_notification_enabled.is_active());
+    let cpu_thermal_notification_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    cpu_thermal_notification_box.append(&cpu_thermal_notification_enabled);
+    cpu_thermal_notification_box.append(&cpu_thermal_notification_threshold);
+    let cpu_thermal_notification_row = adw::ActionRow::builder()
+        .title("CPU temperature threshold")
+        .subtitle("Two fresh daemon observations above this value trigger one notice.")
+        .build();
+    cpu_thermal_notification_row.add_suffix(&cpu_thermal_notification_box);
+    cpu_thermal_notification_row.set_activatable(false);
+    thermal_notifications_group.add(&cpu_thermal_notification_row);
+
+    let gpu_thermal_notification_enabled = gtk::Switch::new();
+    gpu_thermal_notification_enabled.set_valign(gtk::Align::Center);
+    gpu_thermal_notification_enabled.set_active(
+        app_settings
+            .thermal_notifications
+            .gpu_temperature_threshold_c
+            .is_some(),
+    );
+    let gpu_thermal_notification_threshold = gtk::SpinButton::with_range(1.0, 250.0, 1.0);
+    style_spin_control(&gpu_thermal_notification_threshold, 3);
+    gpu_thermal_notification_threshold.set_numeric(true);
+    gpu_thermal_notification_threshold.set_value(f64::from(
+        app_settings
+            .thermal_notifications
+            .gpu_temperature_threshold_c
+            .unwrap_or(90),
+    ));
+    gpu_thermal_notification_threshold.set_sensitive(gpu_thermal_notification_enabled.is_active());
+    let gpu_thermal_notification_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    gpu_thermal_notification_box.append(&gpu_thermal_notification_enabled);
+    gpu_thermal_notification_box.append(&gpu_thermal_notification_threshold);
+    let gpu_thermal_notification_row = adw::ActionRow::builder()
+        .title("GPU temperature threshold")
+        .subtitle("Two fresh daemon observations above this value trigger one notice.")
+        .build();
+    gpu_thermal_notification_row.add_suffix(&gpu_thermal_notification_box);
+    gpu_thermal_notification_row.set_activatable(false);
+    thermal_notifications_group.add(&gpu_thermal_notification_row);
+
+    let thermal_sensor_notifications = settings_switch_row(
+        &thermal_notifications_group,
+        "Sensor availability changes",
+        "Notify when a reported thermal sensor becomes unavailable or recovers.",
+        app_settings.thermal_notifications.sensor_availability,
+    );
+    let thermal_trend_notifications = settings_switch_row(
+        &thermal_notifications_group,
+        "Observed temperature trends",
+        "Notify about evidence-based rising trends; this is not an overheating diagnosis.",
+        app_settings.thermal_notifications.temperature_trends,
+    );
+    let thermal_recovery_notifications = settings_switch_row(
+        &thermal_notifications_group,
+        "Recovery notices",
+        "Notify when a temperature alert or sensor availability state recovers.",
+        app_settings.thermal_notifications.recovery_notifications,
+    );
+    settings_page.append(&thermal_notifications_group);
+    let thermal_notifications_syncing = Rc::new(std::cell::Cell::new(false));
+
     let control_settings_group = adw::PreferencesGroup::builder()
         .title("Control Preferences")
         .description("Remembered values are suggestions only and are never applied at startup.")
@@ -4693,6 +4783,129 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
+        });
+    }
+    {
+        let shared = shared.clone();
+        thermal_notifications_enabled.connect_state_set(move |_, enabled| {
+            match persist_settings_change(&shared, |settings| {
+                settings.thermal_notifications.enabled = enabled;
+            }) {
+                Ok(_) => glib::Propagation::Proceed,
+                Err(error) => {
+                    if let Ok(mut state) = shared.lock() {
+                        state.pending_toast = Some((error, true));
+                    }
+                    glib::Propagation::Stop
+                }
+            }
+        });
+    }
+    for (switch, spin, is_cpu) in [
+        (
+            cpu_thermal_notification_enabled.clone(),
+            cpu_thermal_notification_threshold.clone(),
+            true,
+        ),
+        (
+            gpu_thermal_notification_enabled.clone(),
+            gpu_thermal_notification_threshold.clone(),
+            false,
+        ),
+    ] {
+        let shared_for_switch = shared.clone();
+        let shared_for_error = shared.clone();
+        let spin_for_switch = spin.clone();
+        let syncing = thermal_notifications_syncing.clone();
+        switch.connect_state_set(move |switch, enabled| {
+            if syncing.get() {
+                return glib::Propagation::Proceed;
+            }
+            spin_for_switch.set_sensitive(enabled);
+            let threshold =
+                enabled.then_some(spin_for_switch.value().round().clamp(1.0, 250.0) as u16);
+            match persist_settings_change(&shared_for_switch, |settings| {
+                if is_cpu {
+                    settings.thermal_notifications.cpu_temperature_threshold_c = threshold;
+                } else {
+                    settings.thermal_notifications.gpu_temperature_threshold_c = threshold;
+                }
+            }) {
+                Ok(_) => glib::Propagation::Proceed,
+                Err(error) => {
+                    if let Ok(mut state) = shared_for_error.lock() {
+                        state.pending_toast = Some((error, true));
+                    }
+                    switch.set_active(!enabled);
+                    glib::Propagation::Stop
+                }
+            }
+        });
+        let shared_for_value = shared.clone();
+        let syncing = thermal_notifications_syncing.clone();
+        spin.connect_value_changed(move |spin| {
+            if syncing.get() || !switch.is_active() {
+                return;
+            }
+            let threshold = spin.value().round().clamp(1.0, 250.0) as u16;
+            if let Err(error) = persist_settings_change(&shared_for_value, |settings| {
+                if is_cpu {
+                    settings.thermal_notifications.cpu_temperature_threshold_c = Some(threshold);
+                } else {
+                    settings.thermal_notifications.gpu_temperature_threshold_c = Some(threshold);
+                }
+            }) {
+                if let Ok(mut state) = shared_for_value.lock() {
+                    state.pending_toast = Some((error, true));
+                }
+            }
+        });
+    }
+    for (switch, availability) in [
+        (thermal_sensor_notifications.clone(), true),
+        (thermal_trend_notifications.clone(), false),
+    ] {
+        let shared = shared.clone();
+        let syncing = thermal_notifications_syncing.clone();
+        switch.connect_state_set(move |_, enabled| {
+            if syncing.get() {
+                return glib::Propagation::Proceed;
+            }
+            match persist_settings_change(&shared, |settings| {
+                if availability {
+                    settings.thermal_notifications.sensor_availability = enabled;
+                } else {
+                    settings.thermal_notifications.temperature_trends = enabled;
+                }
+            }) {
+                Ok(_) => glib::Propagation::Proceed,
+                Err(error) => {
+                    if let Ok(mut state) = shared.lock() {
+                        state.pending_toast = Some((error, true));
+                    }
+                    glib::Propagation::Stop
+                }
+            }
+        });
+    }
+    {
+        let shared = shared.clone();
+        let syncing = thermal_notifications_syncing.clone();
+        thermal_recovery_notifications.connect_state_set(move |_, enabled| {
+            if syncing.get() {
+                return glib::Propagation::Proceed;
+            }
+            match persist_settings_change(&shared, |settings| {
+                settings.thermal_notifications.recovery_notifications = enabled;
+            }) {
+                Ok(_) => glib::Propagation::Proceed,
+                Err(error) => {
+                    if let Ok(mut state) = shared.lock() {
+                        state.pending_toast = Some((error, true));
+                    }
+                    glib::Propagation::Stop
+                }
+            }
         });
     }
     {
@@ -6946,6 +7159,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let last_cpu_governors = std::rc::Rc::new(std::cell::RefCell::<Vec<String>>::new(Vec::new()));
     let last_cpu_epp = std::rc::Rc::new(std::cell::RefCell::<Vec<String>>::new(Vec::new()));
     let last_rendered_revision = std::rc::Rc::new(std::cell::Cell::new(None::<u64>));
+    let mut thermal_notification_engine = ThermalNotificationEngine::default();
     let last_lighting_apply_success = std::rc::Rc::new(std::cell::Cell::new(0_u64));
     let last_dashboard_layout = std::rc::Rc::new(std::cell::Cell::new(None::<DashboardLayout>));
     let last_fan_layout = std::rc::Rc::new(std::cell::Cell::new(None::<FanLayout>));
@@ -7167,6 +7381,19 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             return glib::ControlFlow::Break;
         }
 
+        if let Some(telemetry) = telemetry.as_ref() {
+            if let Some(notification) = thermal_notification_engine.observe(
+                telemetry,
+                &settings.thermal_notifications,
+                now_ms(),
+                Instant::now(),
+            ) {
+                let desktop_notification = gtk::gio::Notification::new(&notification.title);
+                desktop_notification.set_body(Some(&notification.body));
+                app_clone.send_notification(Some(notification.id), &desktop_notification);
+            }
+        }
+
         update_dashboard_flow_layout(
             dash.width(),
             &primary_metrics_grid,
@@ -7242,6 +7469,41 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         close_behavior_combo.set_active_id(Some(settings.ui.close_behavior.id()));
         launch_on_login_switch.set_active(settings.ui.launch_on_login);
         start_minimized_switch.set_active(settings.ui.start_minimized_to_tray);
+        thermal_notifications_syncing.set(true);
+        thermal_notifications_enabled.set_active(settings.thermal_notifications.enabled);
+        cpu_thermal_notification_enabled.set_active(
+            settings
+                .thermal_notifications
+                .cpu_temperature_threshold_c
+                .is_some(),
+        );
+        cpu_thermal_notification_threshold.set_value(f64::from(
+            settings
+                .thermal_notifications
+                .cpu_temperature_threshold_c
+                .unwrap_or(90),
+        ));
+        cpu_thermal_notification_threshold
+            .set_sensitive(cpu_thermal_notification_enabled.is_active());
+        gpu_thermal_notification_enabled.set_active(
+            settings
+                .thermal_notifications
+                .gpu_temperature_threshold_c
+                .is_some(),
+        );
+        gpu_thermal_notification_threshold.set_value(f64::from(
+            settings
+                .thermal_notifications
+                .gpu_temperature_threshold_c
+                .unwrap_or(90),
+        ));
+        gpu_thermal_notification_threshold
+            .set_sensitive(gpu_thermal_notification_enabled.is_active());
+        thermal_sensor_notifications.set_active(settings.thermal_notifications.sensor_availability);
+        thermal_trend_notifications.set_active(settings.thermal_notifications.temperature_trends);
+        thermal_recovery_notifications
+            .set_active(settings.thermal_notifications.recovery_notifications);
+        thermal_notifications_syncing.set(false);
         display_backend.set_text(&format!(
             "{} ({})",
             display_snapshot.backend, display_snapshot.session_type
@@ -8334,12 +8596,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             if thermal_history_stats_label.text().as_str() != history_stats {
                 thermal_history_stats_label.set_text(&history_stats);
             }
-            cooling_cpu_history_graph.set_samples(&thermal_history_values(
+            cooling_cpu_history_graph.set_history_points(&thermal_history_points(
                 &t.thermal_history,
                 "cpu.package",
                 thermal_history_range.get(),
             ));
-            cooling_gpu_history_graph.set_samples(&thermal_history_values(
+            cooling_gpu_history_graph.set_history_points(&thermal_history_points(
                 &t.thermal_history,
                 "gpu.core",
                 thermal_history_range.get(),
@@ -12610,39 +12872,38 @@ fn thermal_sensor_rows(
             (
                 sensor.original_label.clone(),
                 format!(
-                    "{} · component {} · source sample age unknown",
-                    reading, sensor.component
+                    "{} · component {} · provider {} · identity confidence {} · collected {} · source sample age {}",
+                    reading,
+                    sensor.component,
+                    sensor.provider,
+                    sensor.identity_confidence,
+                    format_timestamp_local((sensor.collected_at_ms / 1000) as i64),
+                    sensor.hardware_sample_age_ms
+                        .map(|age| format!("{age} ms"))
+                        .unwrap_or_else(|| "unknown".into()),
                 ) + &stats.map(|stats| format!(" · {stats}")).unwrap_or_default(),
             )
         })
         .collect()
 }
 
-fn thermal_history_values(
+fn thermal_history_points(
     histories: &[ThermalHistorySnapshot],
     sensor_id: &str,
     range_seconds: u64,
-) -> Vec<f32> {
+) -> Vec<HistoryPoint> {
     let Some(history) = histories
         .iter()
         .find(|history| history.sensor_id == sensor_id)
     else {
         return Vec::new();
     };
-    let points = history
+    history
         .windows
         .iter()
         .find(|window| window.range_seconds == range_seconds)
-        .map(|window| window.points.as_slice())
-        .unwrap_or(&history.points);
-    let mut values = Vec::with_capacity(points.len().saturating_mul(2));
-    for point in points {
-        if point.break_before {
-            values.push(f32::NAN);
-        }
-        values.push(point.value.unwrap_or(f32::NAN));
-    }
-    values
+        .map(|window| window.points.clone())
+        .unwrap_or_else(|| history.points.clone())
 }
 
 fn thermal_history_stats_text(histories: &[ThermalHistorySnapshot]) -> String {
@@ -12691,6 +12952,8 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
     if let Some(v) = dbus_decode::float(&map, dbus_keys::telemetry::GPU_TEMP_C) {
         t.gpu_temp_c = Some(v as f32);
     }
+    t.gpu_temp_collected_at_ms =
+        dbus_decode::unsigned(&map, dbus_keys::telemetry::GPU_TEMP_COLLECTED_AT_MS);
     if let Some(v) = dbus_decode::float(&map, dbus_keys::telemetry::GPU_USAGE_PERCENT) {
         let usage = v as f32;
         if usage.is_finite() && (0.0..=100.0).contains(&usage) {
@@ -20404,11 +20667,8 @@ mod tests {
             }],
         };
         let histories = [series];
-        let values = thermal_history_values(&histories, "cpu.package", 300);
-        assert_eq!(values[0], 40.0);
-        assert!(values[1].is_nan());
-        assert!(values[2].is_nan());
-        assert_eq!(values[3], 45.0);
+        let points = thermal_history_points(&histories, "cpu.package", 300);
+        assert_eq!(points, histories[0].windows[0].points);
         assert!(thermal_history_stats_text(&histories).contains("CPU: min — · max — · avg —"));
     }
 

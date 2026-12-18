@@ -537,13 +537,21 @@ async fn cmd_thermal_report(json: bool) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!("Thermal report (daemon-collected, read-only)");
+        for component in ["cpu", "gpu"] {
+            let reading = report["primary"][component]["temperature_c"]
+                .as_f64()
+                .map(|value| format!("{value:.1} °C"))
+                .unwrap_or_else(|| "Unavailable".into());
+            println!("{} temperature: {reading}", component.to_ascii_uppercase());
+        }
         if let Some(sensors) = report["sensors"].as_array() {
             for sensor in sensors {
                 println!(
-                    "{}: {} · {} · {}",
+                    "{}: {} · {} · provider {} · identity {}",
                     terminal_safe(sensor["label"].as_str().unwrap_or("Thermal sensor")),
                     terminal_safe(sensor["reading"].as_str().unwrap_or("unavailable")),
                     terminal_safe(sensor["availability"].as_str().unwrap_or("unknown")),
+                    terminal_safe(sensor["provider"].as_str().unwrap_or("unknown")),
                     sensor["identity_confidence"].as_str().unwrap_or("unknown")
                 );
             }
@@ -622,7 +630,23 @@ fn thermal_report_from_dbus(
     fn text(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
         map.get(key)
             .and_then(|value| <&str>::try_from(value).ok())
-            .map(|value| value.chars().take(256).collect())
+            .map(|value| {
+                if value.starts_with('/') || value.contains("/sys/") {
+                    "redacted hardware path".into()
+                } else {
+                    value
+                        .chars()
+                        .take(256)
+                        .map(|character| {
+                            if character.is_control() {
+                                ' '
+                            } else {
+                                character
+                            }
+                        })
+                        .collect()
+                }
+            })
     }
     fn number(map: &HashMap<String, OwnedValue>, key: &str) -> Option<f64> {
         map.get(key)
@@ -647,9 +671,11 @@ fn thermal_report_from_dbus(
         .map(|row| {
             let value = number(&row, "value");
             let unit = text(&row, "unit").unwrap_or_default();
+            let label = text(&row, "original_label").unwrap_or_else(|| "Thermal sensor".into());
             serde_json::json!({
-                "label": text(&row, "original_label").unwrap_or_else(|| "Thermal sensor".into()),
+                "label": if label.starts_with('/') || label.contains("/sys/") { "Thermal sensor".into() } else { label },
                 "component": text(&row, "component").unwrap_or_else(|| "unknown".into()),
+                "provider": text(&row, "provider").unwrap_or_else(|| "unknown".into()),
                 "reading": value.map(|value| format!("{value:.1} {unit}")).unwrap_or_else(|| "Unavailable".into()),
                 "value": value,
                 "unit": unit,
@@ -659,9 +685,36 @@ fn thermal_report_from_dbus(
                 "collection_age_ms": integer(telemetry, "timestamp_ms").zip(integer(&row, "collected_at_ms")).map(|(now, sampled)| now.saturating_sub(sampled)),
                 "last_successful_at_ms": integer(&row, "last_successful_at_ms"),
                 "hardware_sample_age_ms": integer(&row, "hardware_sample_age_ms"),
+                "diagnostic_reason": text(&row, "diagnostic_reason"),
             })
         })
         .collect::<Vec<_>>();
+
+    let primary = [
+        ("cpu", dbus_keys::telemetry::CPU_TEMP_C, "timestamp_ms"),
+        (
+            "gpu",
+            dbus_keys::telemetry::GPU_TEMP_C,
+            dbus_keys::telemetry::GPU_TEMP_COLLECTED_AT_MS,
+        ),
+    ]
+    .into_iter()
+    .map(|(component, key, timestamp_key)| {
+        let temperature = telemetry
+            .get(key)
+            .and_then(|value| f64::try_from(value).ok())
+            .filter(|value| value.is_finite());
+        (
+            component.to_string(),
+            serde_json::json!({
+                "temperature_c": temperature,
+                "availability": if temperature.is_some() { "available" } else { "unavailable_or_unsupported" },
+                "collection_timestamp_ms": integer(telemetry, timestamp_key),
+                "hardware_sample_age": "unknown",
+            }),
+        )
+    })
+    .collect::<serde_json::Map<_, _>>();
 
     let histories = rows(telemetry, dbus_keys::TELEMETRY_THERMAL_HISTORY_KEY, 8)
         .into_iter()
@@ -743,6 +796,7 @@ fn thermal_report_from_dbus(
         .collect::<Vec<_>>();
     serde_json::json!({
         "telemetry_timestamp_ms": integer(telemetry, "timestamp_ms"),
+        "primary": primary,
         "sensors": sensors,
         "fans": fans,
         "history": histories,
@@ -2626,7 +2680,10 @@ mod tests {
                 "id".into(),
                 owned("/sys/devices/private-serial-123/hwmon0/temp1"),
             ),
-            ("original_label".into(), owned("temp1")),
+            (
+                "original_label".into(),
+                owned("/sys/devices/private-serial-123/temp1"),
+            ),
             ("component".into(), owned("unknown")),
             ("unit".into(), owned("°C")),
             ("availability".into(), owned("available")),
@@ -2635,14 +2692,31 @@ mod tests {
             ("collected_at_ms".into(), OwnedValue::from(42_u64)),
         ]);
         let mut telemetry = HashMap::new();
+        telemetry.insert("cpu_temp_c".into(), OwnedValue::from(61.0_f64));
+        telemetry.insert("timestamp_ms".into(), OwnedValue::from(42_u64));
         telemetry.insert(
             dbus_keys::TELEMETRY_THERMAL_SENSORS_KEY.into(),
             owned(vec![sensor]),
         );
+        let fan = HashMap::<String, OwnedValue>::from([(
+            "display_label".into(),
+            owned("/sys/devices/private-serial-123/fan1_input"),
+        )]);
+        telemetry.insert(dbus_keys::TELEMETRY_FAN_ROWS_KEY.into(), owned(vec![fan]));
         let report = thermal_report_from_dbus(&telemetry).to_string();
-        assert!(report.contains("temp1"));
+        assert!(report.contains("61.0"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&report).unwrap()["primary"]["cpu"]
+                ["availability"],
+            "available"
+        );
+        assert!(report.contains("redacted hardware path"));
         assert!(!report.contains("private-serial-123"));
         assert!(!report.contains("/sys/devices"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&report).unwrap()["fans"][0]["label"],
+            "redacted hardware path"
+        );
     }
 
     #[test]

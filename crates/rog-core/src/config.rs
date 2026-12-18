@@ -116,6 +116,17 @@ pub struct AutomationPreferences {
     pub future_fields: BTreeMap<String, toml::Value>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThermalNotificationPreferences {
+    pub enabled: bool,
+    pub cpu_temperature_threshold_c: Option<u16>,
+    pub gpu_temperature_threshold_c: Option<u16>,
+    pub sensor_availability: bool,
+    pub temperature_trends: bool,
+    pub recovery_notifications: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileFanRole {
@@ -203,6 +214,7 @@ pub struct AppConfig {
     pub dashboard: DashboardPreferences,
     pub controls: ControlPreferences,
     pub automation: AutomationPreferences,
+    pub thermal_notifications: ThermalNotificationPreferences,
     pub profiles: Vec<NamedProfile>,
     #[serde(flatten)]
     pub future_fields: BTreeMap<String, toml::Value>,
@@ -216,6 +228,7 @@ impl Default for AppConfig {
             dashboard: DashboardPreferences::default(),
             controls: ControlPreferences::default(),
             automation: AutomationPreferences::default(),
+            thermal_notifications: ThermalNotificationPreferences::default(),
             profiles: Vec::new(),
             future_fields: BTreeMap::new(),
         }
@@ -499,6 +512,20 @@ pub fn parse_config(contents: &str) -> ConfigLoad {
         }
     }
 
+    if let Some(notifications) = root.get("thermal_notifications") {
+        match notifications.clone().try_into::<ThermalNotificationPreferences>() {
+            Ok(preferences) => match validate_thermal_notification_preferences(&preferences) {
+                Ok(()) => config.thermal_notifications = preferences,
+                Err(error) => warnings.push(format!(
+                    "Invalid thermal notification preferences; notifications remain disabled: {error}"
+                )),
+            },
+            Err(error) => warnings.push(format!(
+                "Invalid thermal notification preferences; notifications remain disabled: {error}"
+            )),
+        }
+    }
+
     if let Some(raw_profiles) = root.get("profiles") {
         if let Some(profiles) = raw_profiles.as_array() {
             for (index, raw_profile) in profiles.iter().enumerate() {
@@ -527,6 +554,7 @@ pub fn parse_config(contents: &str) -> ConfigLoad {
             "dashboard",
             "controls",
             "automation",
+            "thermal_notifications",
             "profiles",
         ],
         &mut config.future_fields,
@@ -668,6 +696,23 @@ pub fn validate_config(config: &AppConfig) -> Result<(), String> {
         }
     }
     validate_automation_preferences(&config.automation)?;
+    validate_thermal_notification_preferences(&config.thermal_notifications)?;
+    Ok(())
+}
+
+fn validate_thermal_notification_preferences(
+    preferences: &ThermalNotificationPreferences,
+) -> Result<(), String> {
+    for (name, threshold) in [
+        ("CPU", preferences.cpu_temperature_threshold_c),
+        ("GPU", preferences.gpu_temperature_threshold_c),
+    ] {
+        if threshold.is_some_and(|value| !(1..=250).contains(&value)) {
+            return Err(format!(
+                "{name} notification threshold must be between 1 and 250 °C."
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -982,6 +1027,43 @@ mod tests {
         assert!(!config.automation.enabled);
         assert!(!config.automation.manual_override);
         assert_eq!(config.automation.battery_return_threshold_percent, None);
+        assert!(!config.thermal_notifications.enabled);
+        assert_eq!(
+            config.thermal_notifications.cpu_temperature_threshold_c,
+            None
+        );
+    }
+
+    #[test]
+    fn thermal_notification_preferences_are_opt_in_validated_and_round_trip() {
+        let config = AppConfig {
+            thermal_notifications: ThermalNotificationPreferences {
+                enabled: true,
+                cpu_temperature_threshold_c: Some(95),
+                gpu_temperature_threshold_c: Some(90),
+                sensor_availability: true,
+                temperature_trends: false,
+                recovery_notifications: true,
+            },
+            ..AppConfig::default()
+        };
+        let encoded = config_to_toml(&config).unwrap();
+        assert_eq!(
+            parse_config(&encoded).config.thermal_notifications,
+            config.thermal_notifications
+        );
+
+        let invalid = parse_config(
+            "version = 3\n[thermal_notifications]\nenabled = true\ncpu_temperature_threshold_c = 251\n",
+        );
+        assert_eq!(
+            invalid.config.thermal_notifications,
+            ThermalNotificationPreferences::default()
+        );
+        assert!(invalid
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("thermal notification")));
     }
 
     #[test]
