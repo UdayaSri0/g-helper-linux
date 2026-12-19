@@ -215,9 +215,9 @@ each D-Bus history response contains at most 8 × 4 × 60 points. Thermal UI and
 CLI decoders limit row conversion to the corresponding wire caps. Downsampled
 observations carry a `break_before` flag when omitted samples include a gap, so
 the GUI preserves a line break even when a missing point cannot fit in the
-budget. Full daemon CPU, long-run memory growth, GTK compositor redraw cost,
-poll-loop responsiveness under slow hardware, and GPU power-state impact remain
-unmeasured. No thermal stress test or live hardware access was performed.
+budget. Fixture results do not measure compositor redraw cost, poll-loop
+responsiveness under slow hardware, or GPU power-state impact. No thermal
+stress test or physical control operation was performed.
 
 Fixture tests cover hwmon and ACPI discovery, unit conversion, unknown component
 mapping, malformed readings, missing inputs, and the discovery cap. History
@@ -235,7 +235,60 @@ installed here; the isolated Ubuntu native GTK CI job passed. The package
 lifecycle model and an actual dpkg lifecycle in a user namespace with a
 disposable root cover install, reinstall, exact Phase 4 to Phase 5 upgrade,
 rollback, remove and purge. Maintainer service commands were stubbed inside
-that root; no host package database or service was touched.
+that root; no host package database was changed by those lifecycle tests.
+
+## Live owner acceptance snapshot
+
+On 2026-12-19 the owner-installed Phase 5 package was verified read-only. The
+installed version and package checksums matched the reviewed candidate. The
+previously running session daemon was still the deleted Phase 4 executable.
+After confirming the recovery marker absent and fan control read-only, the
+user service was reloaded and deliberately restarted once. The new session
+daemon hash matched the installed package, and no unexpected service restart
+was observed. The privileged helper answered API v4 requests and its watchdog
+was configured, but the running helper executable hash remains unverified
+pending the owner's authenticated read-only `/proc` check.
+
+One existing daemon-backed collector recorded 21 successful snapshots over
+ten minutes, with no missing reports or collection timestamp regression.
+Hardware sample age was unknown. During that window the GUI process averaged
+32.19% and peaked at 37.7% of one logical CPU, with RSS increasing from 217.7
+to 225.4 MiB. The session daemon averaged 2.33% of one logical CPU and RSS
+increased from 24.2 to 28.4 MiB. AT-SPI inspection and navigation occurred
+during part of the interval, so this is a live observation rather than an
+isolated rendering benchmark. Sustained GUI CPU use requires investigation
+before acceptance. A follow-up 20-second sample while the About page was stationary
+measured 18.4% of one logical CPU with stable 234.9 MiB RSS. A final redacted CLI thermal JSON report was 198,639 bytes
+and returned in 19.14 ms. This measures CLI output size and round-trip time,
+not D-Bus wire size or isolated encode/decode cost.
+
+The owner-supplied screenshots show the Cooling safety state, history, fan
+telemetry, sensor inventory, and notification settings. No physical fan
+operation occurred. The screenshots are not checked into the repository.
+Automatic GNOME portal capture returned cancellation. Only dark, wide-window
+screenshots and the one-minute history range were available for visual review.
+
+This acceptance found blockers that prevent integration into `Dev`:
+
+- The CPU status helper returns `Throttling` at a fixed 95 °C threshold. It
+  does not consume an explicit driver throttle flag or counter, although the
+  project has no supported throttle event source. A temperature threshold
+  must not be presented as confirmed throttling.
+- The Cooling page visibly exposes `Return to Auto / BIOS` while the reported
+  control mode is read-only and the Guardian is unarmed. No action was
+  activated. Gate this operation on a valid supported recovery state and
+  disable it otherwise.
+- The CLI writes the general fan-control mode (`read_only`) to
+  `driver_reported_mode`, while the GUI derives driver-reported Auto from a
+  curve enable-mode readback. Separate control eligibility from driver
+  readback and continue to mark firmware state unconfirmed.
+- The measured GUI CPU use is high and needs an isolated redraw/animation
+  investigation.
+
+Focused fixes and regression tests are required before another candidate is
+accepted. Physical fan mapping and firmware behavior remain unverified. Gate C
+remains deferred. The detailed, redacted runtime evidence is kept outside the
+repository at the owner's Phase 5 acceptance directory.
 
 ## Known limitations and next steps
 
@@ -245,7 +298,9 @@ generic hwmon/ACPI readings unless established by an explicit source mapping.
 GPU hotspot, VRAM, vendor throttling, and ASUS platform sensor coverage are not
 added by these milestones. Role-specific RPM history uses only the exact
 verified ASUS semantic channels; other endpoints stay unidentified. Collection
-timestamps do not establish hardware sample age. Remaining work includes
-native GTK CI acceptance, package lifecycle and mixed-version review, final
-performance acceptance, and owner review. No physical thermal validation is
+timestamps do not establish hardware sample age. Remaining work includes the
+CPU status correction, safe gating of Return to Auto, accurate CLI cooling-mode
+semantics, focused GUI resource investigation, accessible screenshots across
+themes/window sizes/ranges, privileged-helper process hash verification, and
+owner review of a corrected candidate. No physical thermal validation is
 implied.
