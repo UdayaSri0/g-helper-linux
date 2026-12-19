@@ -28,8 +28,8 @@ use rog_core::{
     FeatureAvailability, GpuSwitchState, HistoryPoint, HistoryStats, NamedProfile,
     PerformanceProfile, PermissionKind, PermissionState, PermissionStatus, PowerSource,
     PrivilegedCategory, PrivilegedStatus, ProfileSettings, RgbColor, SetupIssue, SetupSeverity,
-    SetupStatus, TelemetrySnapshot, ThermalDiagnosticEvent, ThermalHistorySnapshot,
-    ThermalHistoryWindow, ThermalSensor, TopProcessMem,
+    SetupStatus, TelemetrySnapshot, ThermalDiagnosticEvent, ThermalHistoryMetric,
+    ThermalHistorySnapshot, ThermalHistoryWindow, ThermalSensor, TopProcessMem,
 };
 use serde::Deserialize;
 use tracing::{debug, info, warn};
@@ -4137,7 +4137,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
 
     let thermal_notifications_group = adw::PreferencesGroup::builder()
         .title("Thermal Notifications")
-        .description("Optional desktop notices use daemon-collected readings. Thresholds are your preferences, not hardware safety limits; hardware sample age may be unknown.")
+        .description("Optional desktop notices use daemon-collected readings. They continue while this app is hidden or running in the background, and stop when it exits. Thresholds are your preferences, not hardware safety limits; this is not an emergency monitor and hardware sample age may be unknown.")
         .build();
     let thermal_notifications_enabled = settings_switch_row(
         &thermal_notifications_group,
@@ -6252,6 +6252,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     thermal_history_stats_label.set_xalign(0.0);
     thermal_history_stats_label.set_wrap(true);
     thermal_history_stats_label.add_css_class("dim-label");
+    let thermal_history_selection_help = gtk::Label::new(Some(
+        "Select up to 3 additional available temperature sensors. CPU/GPU and recognized CPU/GPU/Mid RPM series have priority within the 8-series D-Bus budget.",
+    ));
+    thermal_history_selection_help.set_xalign(0.0);
+    thermal_history_selection_help.set_wrap(true);
+    thermal_history_selection_help.add_css_class("dim-label");
     let thermal_history_range_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let thermal_history_range_label = gtk::Label::new(Some("Time range"));
     thermal_history_range_label.set_xalign(0.0);
@@ -6268,9 +6274,13 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     thermal_history_range_combo.set_active_id(Some("60"));
     {
         let range = thermal_history_range.clone();
+        let shared = shared.clone();
         thermal_history_range_combo.connect_changed(move |combo| {
             if let Some(seconds) = combo.active_id().and_then(|id| id.parse::<u64>().ok()) {
                 range.set(seconds);
+                if let Ok(mut state) = shared.lock() {
+                    state.mark_render_dirty();
+                }
             }
         });
     }
@@ -6287,14 +6297,44 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         HistoryGraph::new("CPU temperature", 30.0, 100.0, "°C", (0.24, 0.76, 0.67));
     let cooling_gpu_history_graph =
         HistoryGraph::new("GPU temperature", 30.0, 100.0, "°C", (0.68, 0.48, 0.96));
+    let cooling_cpu_fan_history_graph =
+        HistoryGraph::new("CPU fan RPM", 0.0, 6000.0, "RPM", (0.25, 0.68, 0.92));
+    let cooling_gpu_fan_history_graph =
+        HistoryGraph::new("GPU fan RPM", 0.0, 6000.0, "RPM", (0.52, 0.62, 0.94));
+    let cooling_mid_fan_history_graph =
+        HistoryGraph::new("Mid fan RPM", 0.0, 6000.0, "RPM", (0.68, 0.62, 0.42));
+    let cooling_selected_history_graphs = (0..rog_core::MAX_SELECTED_THERMAL_HISTORY_SENSORS)
+        .map(|index| {
+            let graph = HistoryGraph::new(
+                &format!("Additional temperature {}", index + 1),
+                0.0,
+                120.0,
+                "°C",
+                (0.44, 0.70, 0.48),
+            );
+            graph.set_content_height(150);
+            graph.widget().set_visible(false);
+            graph
+        })
+        .collect::<Vec<_>>();
     cooling_cpu_history_graph.set_content_height(150);
     cooling_gpu_history_graph.set_content_height(150);
+    cooling_cpu_fan_history_graph.set_content_height(150);
+    cooling_gpu_fan_history_graph.set_content_height(150);
+    cooling_mid_fan_history_graph.set_content_height(150);
     thermal_history_grid.insert(cooling_cpu_history_graph.widget(), -1);
     thermal_history_grid.insert(cooling_gpu_history_graph.widget(), -1);
+    thermal_history_grid.insert(cooling_cpu_fan_history_graph.widget(), -1);
+    thermal_history_grid.insert(cooling_gpu_fan_history_graph.widget(), -1);
+    thermal_history_grid.insert(cooling_mid_fan_history_graph.widget(), -1);
+    for graph in &cooling_selected_history_graphs {
+        thermal_history_grid.insert(graph.widget(), -1);
+    }
     thermal_history_group.append(&thermal_history_title);
     thermal_history_group.append(&thermal_history_stats_label);
     thermal_history_group.append(&thermal_history_range_row);
     thermal_history_group.append(&thermal_history_grid);
+    thermal_history_group.append(&thermal_history_selection_help);
     fans_root.append(&thermal_history_group);
 
     let advanced_sensors = gtk::Expander::new(Some("Advanced thermal sensors"));
@@ -6302,6 +6342,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     advanced_sensors_list.set_selection_mode(gtk::SelectionMode::None);
     advanced_sensors_list.add_css_class("boxed-list");
     let rendered_thermal_sensor_rows = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    let thermal_sensor_controls = Rc::new(RefCell::new(HashMap::<
+        String,
+        (adw::ActionRow, gtk::CheckButton),
+    >::new()));
+    let thermal_sensor_selection_syncing = Rc::new(std::cell::Cell::new(false));
     advanced_sensors.set_child(Some(&advanced_sensors_list));
     advanced_sensors.set_expanded(false);
     fans_root.append(&advanced_sensors);
@@ -7392,6 +7437,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 desktop_notification.set_body(Some(&notification.body));
                 app_clone.send_notification(Some(notification.id), &desktop_notification);
             }
+        } else {
+            thermal_notification_engine.invalidate();
         }
 
         update_dashboard_flow_layout(
@@ -8591,8 +8638,18 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         );
 
         if let Some(t) = telemetry {
-            let sensor_rows = thermal_sensor_rows(&t.thermal_sensors, &t.thermal_history);
-            let history_stats = thermal_history_stats_text(&t.thermal_history);
+            let mut sensor_rows = thermal_sensor_rows(&t.thermal_sensors, &t.thermal_history);
+            for id in &settings.thermal_history.selected_sensor_ids {
+                if !t.thermal_sensors.iter().any(|sensor| &sensor.id == id) {
+                    sensor_rows.push((
+                        id.clone(),
+                        "Previously selected temperature sensor".into(),
+                        "Unavailable; it will resume tracking if the same sensor ID returns. Turn off to remove this selection.".into(),
+                    ));
+                }
+            }
+            let history_stats =
+                thermal_history_stats_text(&t.thermal_history, thermal_history_range.get());
             if thermal_history_stats_label.text().as_str() != history_stats {
                 thermal_history_stats_label.set_text(&history_stats);
             }
@@ -8606,18 +8663,152 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                 "gpu.core",
                 thermal_history_range.get(),
             ));
-            if *rendered_thermal_sensor_rows.borrow() != sensor_rows {
+            for (graph, id, label) in [
+                (
+                    &cooling_cpu_fan_history_graph,
+                    "fan.rpm.asus-wmi:cpu",
+                    "CPU fan RPM",
+                ),
+                (
+                    &cooling_gpu_fan_history_graph,
+                    "fan.rpm.asus-wmi:gpu",
+                    "GPU fan RPM",
+                ),
+                (
+                    &cooling_mid_fan_history_graph,
+                    "fan.rpm.asus-wmi:mid",
+                    "Mid fan RPM",
+                ),
+            ] {
+                let history = t
+                    .thermal_history
+                    .iter()
+                    .find(|series| series.sensor_id == id);
+                graph.widget().set_visible(history.is_some());
+                graph.set_title(if history.is_some() {
+                    label
+                } else {
+                    "Fan RPM unavailable"
+                });
+                graph.set_history_points(&thermal_history_points(
+                    &t.thermal_history,
+                    id,
+                    thermal_history_range.get(),
+                ));
+            }
+            for (index, graph) in cooling_selected_history_graphs.iter().enumerate() {
+                let selected_id = settings.thermal_history.selected_sensor_ids.get(index);
+                let sensor = selected_id
+                    .and_then(|id| t.thermal_sensors.iter().find(|sensor| &sensor.id == id));
+                graph.widget().set_visible(sensor.is_some());
+                if let Some(sensor) = sensor {
+                    graph.set_title(&format!("{} temperature", sensor.original_label));
+                    graph.set_history_points(&thermal_history_points(
+                        &t.thermal_history,
+                        &sensor.id,
+                        thermal_history_range.get(),
+                    ));
+                } else {
+                    graph.set_history_points(&[]);
+                }
+            }
+            let sensor_signature = sensor_rows
+                .iter()
+                .map(|(id, title, _)| (id.clone(), title.clone()))
+                .collect::<Vec<_>>();
+            if *rendered_thermal_sensor_rows.borrow() != sensor_signature {
                 while let Some(row) = advanced_sensors_list.first_child() {
                     advanced_sensors_list.remove(&row);
                 }
-                for (title, subtitle) in &sensor_rows {
+                thermal_sensor_controls.borrow_mut().clear();
+                for (id, title, subtitle) in &sensor_rows {
                     let row = adw::ActionRow::new();
                     row.set_title(title);
                     row.set_subtitle(subtitle);
                     row.set_activatable(false);
+                    let checkbox = gtk::CheckButton::new();
+                    checkbox.set_tooltip_text(Some(
+                        "Include this available temperature sensor in thermal history",
+                    ));
+                    checkbox.set_active(settings.thermal_history.selected_sensor_ids.contains(id));
+                    let selected = settings.thermal_history.selected_sensor_ids.contains(id);
+                    checkbox.set_sensitive(
+                        selected
+                            || (thermal_sensor_is_selectable(&t.thermal_sensors, id)
+                                && settings.thermal_history.selected_sensor_ids.len()
+                                    < rog_core::MAX_SELECTED_THERMAL_HISTORY_SENSORS),
+                    );
+                    row.add_suffix(&checkbox);
+                    let shared = shared_clone.clone();
+                    let syncing = thermal_sensor_selection_syncing.clone();
+                    let sensor_id = id.clone();
+                    checkbox.connect_toggled(move |checkbox| {
+                        if syncing.get() {
+                            return;
+                        }
+                        let active = checkbox.is_active();
+                        match persist_settings_change(&shared, |settings| {
+                            let selected = &mut settings.thermal_history.selected_sensor_ids;
+                            if active {
+                                if !selected.contains(&sensor_id)
+                                    && selected.len() < rog_core::MAX_SELECTED_THERMAL_HISTORY_SENSORS
+                                {
+                                    selected.push(sensor_id.clone());
+                                }
+                            } else {
+                                selected.retain(|id| id != &sensor_id);
+                            }
+                        }) {
+                            Ok(settings) => {
+                                if active
+                                    && !settings
+                                        .thermal_history
+                                        .selected_sensor_ids
+                                        .contains(&sensor_id)
+                                {
+                                    if let Ok(mut state) = shared.lock() {
+                                        state.pending_toast = Some((
+                                            format!(
+                                                "Select at most {} additional temperature sensors for history.",
+                                                rog_core::MAX_SELECTED_THERMAL_HISTORY_SENSORS
+                                            ),
+                                            true,
+                                        ));
+                                    }
+                                    checkbox.set_active(false);
+                                }
+                            }
+                            Err(error) => {
+                                if let Ok(mut state) = shared.lock() {
+                                    state.pending_toast = Some((error, true));
+                                }
+                                checkbox.set_active(!active);
+                            }
+                        }
+                    });
                     advanced_sensors_list.append(&row);
+                    thermal_sensor_controls
+                        .borrow_mut()
+                        .insert(id.clone(), (row, checkbox));
                 }
-                *rendered_thermal_sensor_rows.borrow_mut() = sensor_rows;
+                *rendered_thermal_sensor_rows.borrow_mut() = sensor_signature;
+            } else {
+                for (id, title, subtitle) in &sensor_rows {
+                    if let Some((row, checkbox)) = thermal_sensor_controls.borrow().get(id) {
+                        row.set_title(title);
+                        row.set_subtitle(subtitle);
+                        let selected = settings.thermal_history.selected_sensor_ids.contains(id);
+                        thermal_sensor_selection_syncing.set(true);
+                        checkbox.set_active(selected);
+                        thermal_sensor_selection_syncing.set(false);
+                        checkbox.set_sensitive(
+                            selected
+                                || (thermal_sensor_is_selectable(&t.thermal_sensors, id)
+                                    && settings.thermal_history.selected_sensor_ids.len()
+                                        < rog_core::MAX_SELECTED_THERMAL_HISTORY_SENSORS),
+                        );
+                    }
+                }
             }
             if *rendered_thermal_diagnostics.borrow() != t.thermal_diagnostics {
                 while let Some(row) = thermal_diagnostics_list.first_child() {
@@ -12832,9 +13023,10 @@ fn push_history(buf: &mut Vec<f32>, value: Option<f32>, max_samples: usize) {
 fn thermal_sensor_rows(
     sensors: &[ThermalSensor],
     histories: &[ThermalHistorySnapshot],
-) -> Vec<(String, String)> {
+) -> Vec<(String, String, String)> {
     if sensors.is_empty() {
         return vec![(
+            "thermal:none".into(),
             "Thermal sensors".into(),
             "No kernel temperature sensors discovered.".into(),
         )];
@@ -12870,6 +13062,7 @@ fn thermal_sensor_rows(
                     )
                 });
             (
+                sensor.id.clone(),
                 sensor.original_label.clone(),
                 format!(
                     "{} · component {} · provider {} · identity confidence {} · collected {} · source sample age {}",
@@ -12885,6 +13078,18 @@ fn thermal_sensor_rows(
             )
         })
         .collect()
+}
+
+fn thermal_sensor_is_selectable(sensors: &[ThermalSensor], id: &str) -> bool {
+    sensors.iter().any(|sensor| {
+        sensor.id == id
+            && (sensor.id.starts_with("hwmon:") || sensor.id.starts_with("thermal:"))
+            && sensor.unit == "°C"
+            && sensor.availability == "available"
+            && sensor.value.is_some_and(f32::is_finite)
+            && !matches!(sensor.id.as_str(), "cpu.package" | "gpu.core")
+            && !sensor.id.starts_with("fan.rpm.")
+    })
 }
 
 fn thermal_history_points(
@@ -12906,34 +13111,72 @@ fn thermal_history_points(
         .unwrap_or_else(|| history.points.clone())
 }
 
-fn thermal_history_stats_text(histories: &[ThermalHistorySnapshot]) -> String {
-    [("cpu.package", "CPU"), ("gpu.core", "GPU")]
-        .into_iter()
-        .filter_map(|(id, label)| {
-            let stats = &histories
+fn thermal_history_stats_text(histories: &[ThermalHistorySnapshot], range_seconds: u64) -> String {
+    histories
+        .iter()
+        .take(rog_core::MAX_TRANSMITTED_SENSORS)
+        .map(|history| {
+            let unit = match history.metric {
+                ThermalHistoryMetric::TemperatureCelsius => "°C",
+                ThermalHistoryMetric::FanRpm => "RPM",
+            };
+            let selected_window = history
+                .windows
                 .iter()
-                .find(|history| history.sensor_id == id)?
-                .stats;
-            Some(format!(
-                "{label}: min {} · max {} · avg {} · {} samples · {} unavailable",
-                stats
-                    .minimum
-                    .map(|value| format!("{value:.1} °C"))
-                    .unwrap_or_else(|| "—".into()),
-                stats
-                    .maximum
-                    .map(|value| format!("{value:.1} °C"))
-                    .unwrap_or_else(|| "—".into()),
-                stats
-                    .average
-                    .map(|value| format!("{value:.1} °C"))
-                    .unwrap_or_else(|| "—".into()),
-                stats.sample_count,
-                stats.unavailable_count
-            ))
+                .find(|window| window.range_seconds == range_seconds);
+            let window_points = selected_window
+                .map(|window| window.points.as_slice())
+                .unwrap_or(&[]);
+            let values = window_points
+                .iter()
+                .filter_map(|point| point.value.filter(|value| value.is_finite()))
+                .collect::<Vec<_>>();
+            let window_stats = if let Some(stats) = selected_window
+                .map(|window| &window.stats)
+                .filter(|stats| stats.sample_count > 0 || stats.unavailable_count > 0)
+            {
+                format!(
+                    "selected {range_seconds}s min {} · max {} · avg {} · {} samples · {} unavailable",
+                    stats.minimum.map(|value| format!("{value:.1} {unit}")).unwrap_or_else(|| "—".into()),
+                    stats.maximum.map(|value| format!("{value:.1} {unit}")).unwrap_or_else(|| "—".into()),
+                    stats.average.map(|value| format!("{value:.1} {unit}")).unwrap_or_else(|| "—".into()),
+                    stats.sample_count,
+                    stats.unavailable_count,
+                )
+            } else if values.is_empty() {
+                "selected-window stats unavailable".into()
+            } else {
+                format!(
+                    "selected {range_seconds}s chart points min {:.1} {unit} · max {:.1} {unit} · avg {:.1} {unit}",
+                    values.iter().copied().reduce(f32::min).unwrap_or_default(),
+                    values.iter().copied().reduce(f32::max).unwrap_or_default(),
+                    values.iter().map(|value| f64::from(*value)).sum::<f64>()
+                        / values.len() as f64,
+                )
+            };
+            format!(
+                "{}: session min {} · max {} · avg {} · {} samples · {} unavailable; {window_stats}",
+                thermal_history_label(&history.sensor_id),
+                history.stats.minimum.map(|value| format!("{value:.1} {unit}")).unwrap_or_else(|| "—".into()),
+                history.stats.maximum.map(|value| format!("{value:.1} {unit}")).unwrap_or_else(|| "—".into()),
+                history.stats.average.map(|value| format!("{value:.1} {unit}")).unwrap_or_else(|| "—".into()),
+                history.stats.sample_count,
+                history.stats.unavailable_count,
+            )
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn thermal_history_label(sensor_id: &str) -> &str {
+    match sensor_id {
+        "cpu.package" => "CPU",
+        "gpu.core" => "GPU",
+        "fan.rpm.asus-wmi:cpu" => "CPU fan",
+        "fan.rpm.asus-wmi:gpu" => "GPU fan",
+        "fan.rpm.asus-wmi:mid" => "Mid fan",
+        _ => sensor_id,
+    }
 }
 
 fn gpu_history_has_finite_samples(temperatures: &[f32], utilization: &[f32]) -> bool {
@@ -13054,18 +13297,44 @@ fn telemetry_from_dbus(map: HashMap<String, OwnedValue>) -> TelemetrySnapshot {
         t.thermal_history = rows
             .iter()
             .filter_map(|row| {
+                let metric = match dbus_decode::string(row, "metric").as_deref() {
+                    None | Some("temperature_celsius") => ThermalHistoryMetric::TemperatureCelsius,
+                    Some("fan_rpm") => ThermalHistoryMetric::FanRpm,
+                    _ => return None,
+                };
                 let windows = dbus_decode::bounded_rows(row, "windows", 4)
                     .unwrap_or_default()
                     .iter()
                     .filter_map(|window| {
                         Some(ThermalHistoryWindow {
                             range_seconds: dbus_decode::unsigned(window, "range_seconds")?,
+                            stats: HistoryStats {
+                                minimum: dbus_decode::float(window, "minimum")
+                                    .map(|value| value as f32)
+                                    .filter(|value| value.is_finite()),
+                                maximum: dbus_decode::float(window, "maximum")
+                                    .map(|value| value as f32)
+                                    .filter(|value| value.is_finite()),
+                                average: dbus_decode::float(window, "average")
+                                    .map(|value| value as f32)
+                                    .filter(|value| value.is_finite()),
+                                sample_count: dbus_decode::unsigned(window, "sample_count")
+                                    .and_then(|value| usize::try_from(value).ok())
+                                    .unwrap_or_default(),
+                                unavailable_count: dbus_decode::unsigned(
+                                    window,
+                                    "unavailable_count",
+                                )
+                                .and_then(|value| usize::try_from(value).ok())
+                                .unwrap_or_default(),
+                            },
                             points: thermal_history_points_from_dbus(window),
                         })
                     })
                     .collect();
                 Some(ThermalHistorySnapshot {
                     sensor_id: dbus_decode::string(row, "sensor_id")?,
+                    metric,
                     points: thermal_history_points_from_dbus(row),
                     stats: HistoryStats {
                         minimum: dbus_decode::float(row, "minimum")
@@ -20599,6 +20868,132 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_from_dbus_decodes_rpm_units_and_selected_window_statistics() {
+        let window = HashMap::<String, OwnedValue>::from([
+            ("range_seconds".into(), OwnedValue::from(60_u64)),
+            ("minimum".into(), OwnedValue::from(0.0_f64)),
+            ("maximum".into(), OwnedValue::from(1200.0_f64)),
+            ("average".into(), OwnedValue::from(600.0_f64)),
+            ("sample_count".into(), OwnedValue::from(2_u64)),
+            ("unavailable_count".into(), OwnedValue::from(1_u64)),
+            (
+                "points".into(),
+                ov(Vec::<HashMap<String, OwnedValue>>::new()),
+            ),
+        ]);
+        let row = HashMap::<String, OwnedValue>::from([
+            ("sensor_id".into(), ov("fan.rpm.asus-wmi:cpu".to_string())),
+            ("metric".into(), ov("fan_rpm".to_string())),
+            ("sample_count".into(), OwnedValue::from(2_u64)),
+            ("unavailable_count".into(), OwnedValue::from(1_u64)),
+            ("windows".into(), ov(vec![window])),
+        ]);
+        let telemetry = telemetry_from_dbus(HashMap::from([(
+            dbus_keys::TELEMETRY_THERMAL_HISTORY_KEY.into(),
+            ov(vec![row]),
+        )]));
+        let history = telemetry.thermal_history.first().unwrap();
+        assert_eq!(history.metric, ThermalHistoryMetric::FanRpm);
+        assert_eq!(history.windows[0].stats.minimum, Some(0.0));
+        assert_eq!(history.windows[0].stats.sample_count, 2);
+        assert_eq!(history.windows[0].stats.unavailable_count, 1);
+    }
+
+    #[test]
+    fn thermal_telemetry_decode_fixture_benchmark() {
+        use std::time::Instant;
+
+        let sensors = (0..128)
+            .map(|index| {
+                HashMap::<String, OwnedValue>::from([
+                    ("id".into(), ov(format!("hwmon:fixture:{index}:temp1"))),
+                    ("original_label".into(), ov("fixture temperature")),
+                    ("name".into(), ov("fixture")),
+                    ("component".into(), ov("unknown")),
+                    ("value".into(), OwnedValue::from(50.0_f64)),
+                    ("unit".into(), ov("°C")),
+                    ("provider".into(), ov("hwmon:fixture")),
+                    ("collected_at_ms".into(), OwnedValue::from(42_u64)),
+                    ("availability".into(), ov("available")),
+                    ("identity_confidence".into(), ov("medium")),
+                ])
+            })
+            .collect::<Vec<_>>();
+        let histories = (0..8)
+            .map(|index| {
+                let windows = (0..4)
+                    .map(|range| {
+                        let points = (0..60)
+                            .map(|point| {
+                                HashMap::<String, OwnedValue>::from([
+                                    ("timestamp_ms".into(), OwnedValue::from(point as u64)),
+                                    ("value".into(), OwnedValue::from(50.0_f64)),
+                                    ("break_before".into(), OwnedValue::from(point == 30)),
+                                ])
+                            })
+                            .collect::<Vec<_>>();
+                        HashMap::<String, OwnedValue>::from([
+                            (
+                                "range_seconds".into(),
+                                OwnedValue::from([60, 300, 900, 3600][range]),
+                            ),
+                            ("minimum".into(), OwnedValue::from(45.0_f64)),
+                            ("maximum".into(), OwnedValue::from(70.0_f64)),
+                            ("average".into(), OwnedValue::from(55.0_f64)),
+                            ("sample_count".into(), OwnedValue::from(59_u64)),
+                            ("unavailable_count".into(), OwnedValue::from(1_u64)),
+                            ("points".into(), ov(points)),
+                        ])
+                    })
+                    .collect::<Vec<_>>();
+                HashMap::<String, OwnedValue>::from([
+                    ("sensor_id".into(), ov(format!("fixture:{index}"))),
+                    ("metric".into(), ov("temperature_celsius")),
+                    ("minimum".into(), OwnedValue::from(45.0_f64)),
+                    ("maximum".into(), OwnedValue::from(70.0_f64)),
+                    ("average".into(), OwnedValue::from(55.0_f64)),
+                    ("sample_count".into(), OwnedValue::from(3599_u64)),
+                    ("unavailable_count".into(), OwnedValue::from(1_u64)),
+                    ("windows".into(), ov(windows)),
+                ])
+            })
+            .collect::<Vec<_>>();
+        let diagnostics = (0..64)
+            .map(|index| {
+                HashMap::<String, OwnedValue>::from([
+                    ("timestamp_ms".into(), OwnedValue::from(index as u64)),
+                    ("source".into(), ov("cpu.package")),
+                    ("severity".into(), ov("information")),
+                    ("evidence".into(), ov("fixture trend")),
+                    ("explanation".into(), ov("fixture event")),
+                    ("limitations".into(), ov("advisory")),
+                ])
+            })
+            .collect::<Vec<_>>();
+        let map = HashMap::from([
+            ("timestamp_ms".into(), OwnedValue::from(42_u64)),
+            (dbus_keys::TELEMETRY_THERMAL_SENSORS_KEY.into(), ov(sensors)),
+            (
+                dbus_keys::TELEMETRY_THERMAL_HISTORY_KEY.into(),
+                ov(histories),
+            ),
+            (
+                dbus_keys::TELEMETRY_THERMAL_DIAGNOSTICS_KEY.into(),
+                ov(diagnostics),
+            ),
+        ]);
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..100 {
+                std::hint::black_box(telemetry_from_dbus(map.clone()));
+            }
+            samples.push(start.elapsed() / 100);
+        }
+        eprintln!("thermal max D-Bus map decode, 5 × 100: {samples:?}");
+    }
+
+    #[test]
     fn advanced_thermal_sensor_rows_preserve_unknown_mapping_and_unavailable_state() {
         let sensor = ThermalSensor {
             id: "hwmon:fixture:0:temp1".into(),
@@ -20617,6 +21012,7 @@ mod tests {
         };
         let history = ThermalHistorySnapshot {
             sensor_id: sensor.id.clone(),
+            metric: ThermalHistoryMetric::TemperatureCelsius,
             points: vec![],
             stats: HistoryStats {
                 minimum: None,
@@ -20628,17 +21024,19 @@ mod tests {
             windows: vec![],
         };
         let rows = thermal_sensor_rows(&[sensor], &[history]);
-        assert_eq!(rows[0].0, "temp1");
-        assert!(rows[0].1.contains("Unavailable (permission_denied)"));
-        assert!(rows[0].1.contains("component unknown"));
-        assert!(rows[0].1.contains("source sample age unknown"));
-        assert!(rows[0].1.contains("0 samples, 3 unavailable"));
+        assert_eq!(rows[0].0, "hwmon:fixture:0:temp1");
+        assert_eq!(rows[0].1, "temp1");
+        assert!(rows[0].2.contains("Unavailable (permission_denied)"));
+        assert!(rows[0].2.contains("component unknown"));
+        assert!(rows[0].2.contains("source sample age unknown"));
+        assert!(rows[0].2.contains("0 samples, 3 unavailable"));
     }
 
     #[test]
     fn thermal_history_range_selection_preserves_gaps() {
         let series = ThermalHistorySnapshot {
             sensor_id: "cpu.package".into(),
+            metric: ThermalHistoryMetric::TemperatureCelsius,
             points: vec![HistoryPoint {
                 timestamp_ms: 1,
                 value: Some(40.0),
@@ -20647,6 +21045,7 @@ mod tests {
             stats: HistoryStats::default(),
             windows: vec![ThermalHistoryWindow {
                 range_seconds: 300,
+                stats: HistoryStats::default(),
                 points: vec![
                     HistoryPoint {
                         timestamp_ms: 1,
@@ -20669,7 +21068,9 @@ mod tests {
         let histories = [series];
         let points = thermal_history_points(&histories, "cpu.package", 300);
         assert_eq!(points, histories[0].windows[0].points);
-        assert!(thermal_history_stats_text(&histories).contains("CPU: min — · max — · avg —"));
+        let stats = thermal_history_stats_text(&histories, 300);
+        assert!(stats.contains("CPU: session min — · max — · avg —"));
+        assert!(stats.contains("selected 300s chart points"));
     }
 
     #[test]

@@ -345,6 +345,16 @@ impl HistoryGraph {
         &self.area
     }
 
+    pub fn set_title(&self, title: &str) {
+        let changed = self.state.borrow().title != title;
+        if changed {
+            self.state.borrow_mut().title = title.to_string();
+            if self.area.is_mapped() {
+                self.area.queue_draw();
+            }
+        }
+    }
+
     pub fn set_content_height(&self, height: i32) {
         self.area.set_content_height(height);
     }
@@ -553,8 +563,8 @@ fn history_x_positions(sample_count: usize, timestamps_ms: &[u64], width: f64) -
 
 #[cfg(test)]
 mod history_graph_tests {
-    use super::{history_samples_equal, history_x_positions, sparkline_segments, HistoryGraph};
-    use gtk4::prelude::*;
+    use super::*;
+    use std::time::Instant;
 
     #[test]
     fn rolling_history_detects_interior_changes_and_equal_gaps() {
@@ -631,5 +641,67 @@ mod history_graph_tests {
         assert_eq!(graph.state.borrow().samples.len(), 60);
         assert!(graph.state.borrow().break_before[40]);
         assert!(graph.area.hexpands());
+
+        let fan_graph = HistoryGraph::new("CPU fan RPM", 0.0, 6000.0, "RPM", (0.3, 0.7, 0.9));
+        fan_graph.set_history_points(&[
+            rog_core::HistoryPoint {
+                timestamp_ms: 1,
+                value: Some(0.0),
+                break_before: false,
+            },
+            rog_core::HistoryPoint {
+                timestamp_ms: 2,
+                value: None,
+                break_before: false,
+            },
+            rog_core::HistoryPoint {
+                timestamp_ms: 3,
+                value: Some(1800.0),
+                break_before: true,
+            },
+        ]);
+        assert_eq!(fan_graph.state.borrow().unit, "RPM");
+        assert_eq!(fan_graph.state.borrow().samples[0], 0.0);
+        assert!(fan_graph.state.borrow().samples[1].is_nan());
+        assert!(fan_graph.state.borrow().break_before[2]);
+    }
+
+    #[test]
+    fn thermal_graph_fixture_draw_cost() {
+        let state = HistoryGraphState {
+            title: "CPU temperature".into(),
+            samples: (0..60)
+                .map(|index| {
+                    if index == 20 {
+                        f32::NAN
+                    } else {
+                        40.0 + index as f32
+                    }
+                })
+                .collect(),
+            timestamps_ms: (0..60).map(|index| index * 1_000).collect(),
+            break_before: (0..60).map(|index| index == 40).collect(),
+            minimum: 0.0,
+            maximum: 120.0,
+            unit: "°C".into(),
+            color: (0.24, 0.76, 0.67),
+        };
+        let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 900, 190)
+            .expect("fixture surface");
+        let context = Context::new(&surface).expect("fixture cairo context");
+        let mut timings = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..1_000 {
+                context.save().unwrap();
+                context.set_operator(gtk::cairo::Operator::Clear);
+                context.paint().unwrap();
+                context.restore().unwrap();
+                draw_history_graph(&context, 900.0, 190.0, &state);
+            }
+            surface.flush();
+            timings.push(start.elapsed() / 1_000);
+        }
+        eprintln!("thermal graph Cairo fixture draw, 5 × 1000: {timings:?}");
     }
 }
