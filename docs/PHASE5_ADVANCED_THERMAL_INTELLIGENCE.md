@@ -18,7 +18,7 @@ notifications are implemented for currently exposed telemetry.
 | 5C diagnostics | Complete for exposed evidence; hardware throttle counters and vendor-specific limits remain unavailable/deferred. |
 | 5D GUI | Complete for the available telemetry and history; unsupported readings remain unavailable rather than inferred. |
 | 5E alerts and reports | Complete for optional notification-only alerts and the existing thermal report command. |
-| 5F regression acceptance | Partial: local Rust/package checks and CI pass; privileged actual dpkg lifecycle and full hardware validation were not run. |
+| 5F regression acceptance | Complete for software scope: local Rust/package checks, CI, isolated exact-package dpkg lifecycle, and package validation passed; physical validation remains deferred. |
 
 Foundation hardening preserves last-success times through transient failures
 and brief disappearance, disambiguates duplicate identities, and keeps history
@@ -231,9 +231,11 @@ locally because `xvfb-run` is unavailable.
 
 Final command results and package checks are recorded in the acceptance
 manifest. Local display-backed GTK tests require `xvfb-run`, which is not
-installed here; the isolated Ubuntu native GTK CI job passed. The unprivileged
-package lifecycle model covers install, reinstall, upgrade, remove and purge;
-the separate root-only actual dpkg lifecycle test was not run locally.
+installed here; the isolated Ubuntu native GTK CI job passed. The package
+lifecycle model and an actual dpkg lifecycle in a user namespace with a
+disposable root cover install, reinstall, exact Phase 4 to Phase 5 upgrade,
+rollback, remove and purge. Maintainer service commands were stubbed inside
+that root; no host package database or service was touched.
 
 ## Known limitations and next steps
 
