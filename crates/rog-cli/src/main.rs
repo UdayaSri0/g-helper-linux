@@ -532,7 +532,10 @@ async fn cmd_thermal_report(json: bool) -> anyhow::Result<()> {
         .call("GetTelemetry", &())
         .await
         .context("could not read daemon thermal telemetry")?;
-    let report = thermal_report_from_dbus(&telemetry);
+    let fan_state: HashMap<String, zbus::zvariant::OwnedValue> =
+        proxy.call("GetFanState", &()).await.unwrap_or_default();
+    let mut report = thermal_report_from_dbus(&telemetry);
+    thermal_report_add_fan_state(&mut report, &fan_state);
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -556,6 +559,42 @@ async fn cmd_thermal_report(json: bool) -> anyhow::Result<()> {
                 );
             }
         }
+        if let Some(histories) = report["history"].as_array() {
+            for history in histories {
+                println!(
+                    "History {} [{}]: session min {} · max {} · avg {} · {} samples · {} unavailable",
+                    terminal_safe(history["sensor"].as_str().unwrap_or("Thermal sensor")),
+                    terminal_safe(history["unit"].as_str().unwrap_or("unknown")),
+                    history["minimum"].as_f64().map(|value| format!("{value:.1}")).unwrap_or_else(|| "—".into()),
+                    history["maximum"].as_f64().map(|value| format!("{value:.1}")).unwrap_or_else(|| "—".into()),
+                    history["average"].as_f64().map(|value| format!("{value:.1}")).unwrap_or_else(|| "—".into()),
+                    history["sample_count"].as_u64().unwrap_or_default(),
+                    history["unavailable_count"].as_u64().unwrap_or_default(),
+                );
+                if let Some(windows) = history["windows"].as_array() {
+                    for window in windows {
+                        println!(
+                            "  {}s window: min {} · max {} · avg {} · {} samples · {} unavailable",
+                            window["range_seconds"].as_u64().unwrap_or_default(),
+                            window["minimum"]
+                                .as_f64()
+                                .map(|value| format!("{value:.1}"))
+                                .unwrap_or_else(|| "—".into()),
+                            window["maximum"]
+                                .as_f64()
+                                .map(|value| format!("{value:.1}"))
+                                .unwrap_or_else(|| "—".into()),
+                            window["average"]
+                                .as_f64()
+                                .map(|value| format!("{value:.1}"))
+                                .unwrap_or_else(|| "—".into()),
+                            window["sample_count"].as_u64().unwrap_or_default(),
+                            window["unavailable_count"].as_u64().unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+        }
         if let Some(fans) = report["fans"].as_array() {
             for fan in fans {
                 println!(
@@ -568,6 +607,26 @@ async fn cmd_thermal_report(json: bool) -> anyhow::Result<()> {
                     terminal_safe(fan["availability"].as_str().unwrap_or("unknown"))
                 );
             }
+        }
+        if let Some(mode) = report["cooling"]["driver_reported_mode"].as_str() {
+            println!(
+                "Driver-reported cooling mode: {} (firmware state unconfirmed)",
+                terminal_safe(mode)
+            );
+        }
+        if let Some(guardian) = report["cooling"]["guardian"].as_object() {
+            println!(
+                "Thermal guardian: {} · recovery {}",
+                guardian
+                    .get("state")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown"),
+                guardian
+                    .get("recovery_armed")
+                    .and_then(serde_json::Value::as_bool)
+                    .map(|armed| if armed { "armed" } else { "unarmed" })
+                    .unwrap_or("unknown")
+            );
         }
         if let Some(events) = report["events"].as_array() {
             for event in events {
@@ -720,9 +779,18 @@ fn thermal_report_from_dbus(
         .into_iter()
         .filter_map(|row| {
             let sensor_id = text(&row, "sensor_id")?;
+            let metric = match text(&row, "metric").as_deref() {
+                None | Some("temperature_celsius") => "temperature_celsius",
+                Some("fan_rpm") => "fan_rpm",
+                _ => "unknown",
+            };
+            let unit = if metric == "fan_rpm" { "RPM" } else { "°C" };
             let label = match sensor_id.as_str() {
                 "cpu.package" => "CPU package",
                 "gpu.core" => "GPU core",
+                "fan.rpm.asus-wmi:cpu" => "CPU fan",
+                "fan.rpm.asus-wmi:gpu" => "GPU fan",
+                "fan.rpm.asus-wmi:mid" => "Mid fan",
                 _ => "Additional thermal sensor",
             };
             let windows = rows(&row, "windows", 4)
@@ -738,17 +806,25 @@ fn thermal_report_from_dbus(
                         .collect::<Vec<_>>();
                     serde_json::json!({
                         "range_seconds": integer(&window, "range_seconds"),
+                        "minimum": number(&window, "minimum"),
+                        "maximum": number(&window, "maximum"),
+                        "average": number(&window, "average"),
+                        "sample_count": integer(&window, "sample_count"),
+                        "unavailable_count": integer(&window, "unavailable_count"),
                         "points": points,
                     })
                 })
                 .collect::<Vec<_>>();
             Some(serde_json::json!({
                 "sensor": label,
+                "metric": metric,
+                "unit": unit,
                 "minimum": number(&row, "minimum"),
                 "maximum": number(&row, "maximum"),
                 "average": number(&row, "average"),
                 "sample_count": integer(&row, "sample_count"),
                 "unavailable_count": integer(&row, "unavailable_count"),
+                "statistics_scope": "bounded daemon session history",
                 "windows": windows,
             }))
         })
@@ -798,11 +874,92 @@ fn thermal_report_from_dbus(
         "telemetry_timestamp_ms": integer(telemetry, "timestamp_ms"),
         "primary": primary,
         "sensors": sensors,
+        "sensor_inventory_availability": if telemetry.contains_key(dbus_keys::TELEMETRY_THERMAL_SENSORS_KEY) { "available" } else { "unavailable_or_unsupported" },
         "fans": fans,
         "history": histories,
+        "history_availability": if telemetry.contains_key(dbus_keys::TELEMETRY_THERMAL_HISTORY_KEY) { "available" } else { "unavailable_or_unsupported" },
         "events": events,
         "safety_note": "Advisory read-only telemetry. No thermal hardware controls are invoked.",
     })
+}
+
+fn thermal_report_add_fan_state(
+    report: &mut serde_json::Value,
+    fan_state: &HashMap<String, zbus::zvariant::OwnedValue>,
+) {
+    use zbus::zvariant::OwnedValue;
+
+    fn text(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+        map.get(key)
+            .and_then(|value| <&str>::try_from(value).ok())
+            .map(terminal_safe)
+    }
+    fn boolean(map: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {
+        map.get(key).and_then(|value| bool::try_from(value).ok())
+    }
+    fn integer(map: &HashMap<String, OwnedValue>, key: &str) -> Option<u64> {
+        map.get(key).and_then(|value| {
+            u64::try_from(value)
+                .ok()
+                .or_else(|| u32::try_from(value).ok().map(u64::from))
+        })
+    }
+
+    let mut fans_by_role =
+        std::collections::BTreeMap::<&'static str, Vec<serde_json::Value>>::new();
+    for fan in fan_state
+        .get(dbus_keys::FAN_INFOS_KEY)
+        .and_then(|value| <&zbus::zvariant::Array>::try_from(value).ok())
+        .into_iter()
+        .flat_map(|rows| rows.iter())
+        .filter_map(|value| {
+            let row = HashMap::<String, OwnedValue>::try_from(value.clone()).ok()?;
+            let id = text(&row, dbus_keys::FAN_INFO_ID_KEY)?;
+            let (role, label) = match id.as_str() {
+                "asus-wmi:cpu" => ("cpu", "CPU fan"),
+                "asus-wmi:gpu" => ("gpu", "GPU fan"),
+                "asus-wmi:mid" => ("mid", "Mid fan"),
+                _ => return None,
+            };
+            if text(&row, dbus_keys::FAN_INFO_MAPPING_CONFIDENCE_KEY).as_deref()
+                != Some("hardware_label")
+            {
+                return None;
+            }
+            let freshness = text(&row, dbus_keys::FAN_INFO_FRESHNESS_KEY)
+                .unwrap_or_else(|| "unknown".into());
+            let rpm = integer(&row, dbus_keys::FAN_INFO_CURRENT_RPM_KEY);
+            Some((role, serde_json::json!({
+                "label": label,
+                "rpm": if freshness == "fresh" { rpm } else { None },
+                "availability": if freshness == "fresh" && rpm.is_some() { "available" } else { "unavailable" },
+                "freshness": freshness,
+                "collection_timestamp_ms": integer(&row, dbus_keys::FAN_INFO_SAMPLED_AT_MS_KEY),
+                "source_sample_age": "unknown",
+                "control_eligible": boolean(&row, dbus_keys::FAN_INFO_CONTROLLABLE_KEY).unwrap_or(false),
+                "physical_motion_verified": false,
+            })))
+        })
+    {
+        let (role, fan) = fan;
+        fans_by_role.entry(role).or_default().push(fan);
+    }
+    let fans = fans_by_role
+        .into_values()
+        .filter_map(|mut matches| (matches.len() == 1).then(|| matches.remove(0)))
+        .collect::<Vec<_>>();
+    let guardian = serde_json::json!({
+        "available": boolean(fan_state, dbus_keys::fan_guardian::AVAILABLE),
+        "state": text(fan_state, dbus_keys::fan_guardian::STATE),
+        "recovery_armed": boolean(fan_state, dbus_keys::fan_guardian::RECOVERY_ARMED),
+        "recovery_attempts": integer(fan_state, dbus_keys::fan_guardian::RECOVERY_ATTEMPTS),
+    });
+    report["cooling"] = serde_json::json!({
+        "driver_reported_mode": text(fan_state, "mode"),
+        "firmware_state_confirmed": false,
+        "guardian": guardian,
+        "recognized_fans": fans,
+    });
 }
 
 async fn cmd_profile_cycle() -> anyhow::Result<()> {
@@ -2738,6 +2895,55 @@ mod tests {
         let report = thermal_report_from_dbus(&telemetry);
         assert_eq!(report["fans"][0]["availability"], "stale");
         assert_eq!(report["fans"][0]["rpm"], 2200);
+    }
+
+    #[test]
+    fn thermal_report_includes_only_verified_fan_roles_and_driver_mode() {
+        use zbus::zvariant::{OwnedValue, Value};
+        fn owned<T: Into<Value<'static>>>(value: T) -> OwnedValue {
+            OwnedValue::try_from(value.into()).unwrap()
+        }
+        let fan = HashMap::<String, OwnedValue>::from([
+            (dbus_keys::FAN_INFO_ID_KEY.into(), owned("asus-wmi:cpu")),
+            (
+                dbus_keys::FAN_INFO_MAPPING_CONFIDENCE_KEY.into(),
+                owned("hardware_label"),
+            ),
+            (
+                dbus_keys::FAN_INFO_CURRENT_RPM_KEY.into(),
+                OwnedValue::from(0_u64),
+            ),
+            (dbus_keys::FAN_INFO_FRESHNESS_KEY.into(), owned("fresh")),
+            (
+                dbus_keys::FAN_INFO_CONTROLLABLE_KEY.into(),
+                OwnedValue::from(false),
+            ),
+        ]);
+        let mut state = HashMap::new();
+        state.insert(dbus_keys::FAN_INFOS_KEY.into(), owned(vec![fan]));
+        state.insert("mode".into(), owned("auto"));
+        state.insert(
+            dbus_keys::fan_guardian::AVAILABLE.into(),
+            OwnedValue::from(true),
+        );
+        state.insert(
+            dbus_keys::fan_guardian::STATE.into(),
+            owned("ready_unarmed"),
+        );
+        state.insert(
+            dbus_keys::fan_guardian::RECOVERY_ARMED.into(),
+            OwnedValue::from(false),
+        );
+        let mut report = serde_json::json!({});
+        thermal_report_add_fan_state(&mut report, &state);
+        assert_eq!(report["cooling"]["driver_reported_mode"], "auto");
+        assert_eq!(report["cooling"]["firmware_state_confirmed"], false);
+        assert_eq!(report["cooling"]["guardian"]["recovery_armed"], false);
+        assert_eq!(report["cooling"]["recognized_fans"][0]["rpm"], 0);
+        assert_eq!(
+            report["cooling"]["recognized_fans"][0]["control_eligible"],
+            false
+        );
     }
 
     #[test]
