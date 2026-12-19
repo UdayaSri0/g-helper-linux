@@ -215,6 +215,7 @@ pub struct AppConfig {
     pub controls: ControlPreferences,
     pub automation: AutomationPreferences,
     pub thermal_notifications: ThermalNotificationPreferences,
+    pub thermal_history: ThermalHistoryPreferences,
     pub profiles: Vec<NamedProfile>,
     #[serde(flatten)]
     pub future_fields: BTreeMap<String, toml::Value>,
@@ -229,10 +230,19 @@ impl Default for AppConfig {
             controls: ControlPreferences::default(),
             automation: AutomationPreferences::default(),
             thermal_notifications: ThermalNotificationPreferences::default(),
+            thermal_history: ThermalHistoryPreferences::default(),
             profiles: Vec::new(),
             future_fields: BTreeMap::new(),
         }
     }
+}
+
+pub const MAX_SELECTED_THERMAL_HISTORY_SENSORS: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ThermalHistoryPreferences {
+    pub selected_sensor_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -526,6 +536,20 @@ pub fn parse_config(contents: &str) -> ConfigLoad {
         }
     }
 
+    if let Some(history) = root.get("thermal_history") {
+        match history.clone().try_into::<ThermalHistoryPreferences>() {
+            Ok(preferences) => match validate_thermal_history_preferences(&preferences) {
+                Ok(()) => config.thermal_history = preferences,
+                Err(error) => warnings.push(format!(
+                    "Invalid thermal history preferences; no additional sensors are selected: {error}"
+                )),
+            },
+            Err(error) => warnings.push(format!(
+                "Invalid thermal history preferences; no additional sensors are selected: {error}"
+            )),
+        }
+    }
+
     if let Some(raw_profiles) = root.get("profiles") {
         if let Some(profiles) = raw_profiles.as_array() {
             for (index, raw_profile) in profiles.iter().enumerate() {
@@ -555,6 +579,7 @@ pub fn parse_config(contents: &str) -> ConfigLoad {
             "controls",
             "automation",
             "thermal_notifications",
+            "thermal_history",
             "profiles",
         ],
         &mut config.future_fields,
@@ -697,6 +722,33 @@ pub fn validate_config(config: &AppConfig) -> Result<(), String> {
     }
     validate_automation_preferences(&config.automation)?;
     validate_thermal_notification_preferences(&config.thermal_notifications)?;
+    validate_thermal_history_preferences(&config.thermal_history)?;
+    Ok(())
+}
+
+fn validate_thermal_history_preferences(
+    preferences: &ThermalHistoryPreferences,
+) -> Result<(), String> {
+    if preferences.selected_sensor_ids.len() > MAX_SELECTED_THERMAL_HISTORY_SENSORS {
+        return Err(format!(
+            "At most {MAX_SELECTED_THERMAL_HISTORY_SENSORS} additional temperature sensors can be selected for history."
+        ));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for id in &preferences.selected_sensor_ids {
+        if id.is_empty()
+            || id.len() > 128
+            || matches!(id.as_str(), "cpu.package" | "gpu.core")
+            || id.starts_with("fan.rpm.")
+            || !(id.starts_with("hwmon:") || id.starts_with("thermal:"))
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+            || !ids.insert(id)
+        {
+            return Err("Thermal history sensor IDs must be unique, stable IDs up to 128 ASCII letters, digits, dots, underscores, colons, or hyphens.".into());
+        }
+    }
     Ok(())
 }
 
@@ -1064,6 +1116,51 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("thermal notification")));
+    }
+
+    #[test]
+    fn thermal_history_selection_is_bounded_validated_and_backward_compatible() {
+        let config = AppConfig {
+            thermal_history: ThermalHistoryPreferences {
+                selected_sensor_ids: vec![
+                    "hwmon:device-a:temp1".into(),
+                    "thermal:device-b:temp".into(),
+                    "hwmon:device-c:temp2".into(),
+                ],
+            },
+            ..AppConfig::default()
+        };
+        validate_config(&config).unwrap();
+        let encoded = config_to_toml(&config).unwrap();
+        assert_eq!(
+            parse_config(&encoded).config.thermal_history,
+            config.thermal_history
+        );
+        assert!(validate_config(&AppConfig {
+            thermal_history: ThermalHistoryPreferences {
+                selected_sensor_ids: vec!["a".into(); MAX_SELECTED_THERMAL_HISTORY_SENSORS + 1],
+            },
+            ..AppConfig::default()
+        })
+        .is_err());
+        for selected_sensor_ids in [
+            vec!["hwmon:a".into(), "hwmon:a".into()],
+            vec!["/sys/class/hwmon/hwmon0/temp1_input".into()],
+            vec!["cpu.package".into()],
+        ] {
+            assert!(validate_config(&AppConfig {
+                thermal_history: ThermalHistoryPreferences {
+                    selected_sensor_ids
+                },
+                ..AppConfig::default()
+            })
+            .is_err());
+        }
+        assert!(parse_config("version = 3\n")
+            .config
+            .thermal_history
+            .selected_sensor_ids
+            .is_empty());
     }
 
     #[test]

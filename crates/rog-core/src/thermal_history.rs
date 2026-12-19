@@ -5,6 +5,15 @@ use std::collections::{BTreeMap, VecDeque};
 
 pub const MAX_SENSORS: usize = 16;
 pub const MAX_SAMPLES_PER_SENSOR: usize = 3_600;
+pub const MAX_TRANSMITTED_SENSORS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalHistoryMetric {
+    #[default]
+    TemperatureCelsius,
+    FanRpm,
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct HistoryPoint {
@@ -34,11 +43,14 @@ struct SensorHistory {
     stats: HistoryStats,
     total: f64,
     last_seen_ms: u64,
+    metric: ThermalHistoryMetric,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ThermalHistorySnapshot {
     pub sensor_id: String,
+    #[serde(default)]
+    pub metric: ThermalHistoryMetric,
     pub points: Vec<HistoryPoint>,
     pub stats: HistoryStats,
     pub windows: Vec<ThermalHistoryWindow>,
@@ -47,11 +59,37 @@ pub struct ThermalHistorySnapshot {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ThermalHistoryWindow {
     pub range_seconds: u64,
+    #[serde(default)]
+    pub stats: HistoryStats,
     pub points: Vec<HistoryPoint>,
 }
 
 impl ThermalHistory {
     pub fn push(&mut self, sensor_id: &str, timestamp_ms: u64, value: Option<f32>) -> bool {
+        self.push_metric(
+            sensor_id,
+            timestamp_ms,
+            value,
+            ThermalHistoryMetric::TemperatureCelsius,
+        )
+    }
+
+    pub fn push_fan_rpm(&mut self, sensor_id: &str, timestamp_ms: u64, value: Option<u32>) -> bool {
+        self.push_metric(
+            sensor_id,
+            timestamp_ms,
+            value.map(|rpm| rpm as f32),
+            ThermalHistoryMetric::FanRpm,
+        )
+    }
+
+    fn push_metric(
+        &mut self,
+        sensor_id: &str,
+        timestamp_ms: u64,
+        value: Option<f32>,
+        metric: ThermalHistoryMetric,
+    ) -> bool {
         if !valid_id(sensor_id) || value.is_some_and(|v| !v.is_finite()) {
             return false;
         }
@@ -72,6 +110,10 @@ impl ThermalHistory {
             }
         }
         let sensor = self.sensors.entry(sensor_id.to_owned()).or_default();
+        if !sensor.points.is_empty() && sensor.metric != metric {
+            return false;
+        }
+        sensor.metric = metric;
         sensor.last_seen_ms = timestamp_ms;
         if sensor
             .points
@@ -114,13 +156,18 @@ impl ThermalHistory {
     }
 
     pub fn push_gap_if_needed(&mut self, sensor_id: &str, timestamp_ms: u64) {
+        let metric = self.sensors.get(sensor_id).map(|sensor| sensor.metric);
         if self
             .samples(sensor_id)
             .and_then(|points| points.back())
             .is_some_and(|point| point.value.is_some())
         {
-            self.push(sensor_id, timestamp_ms, None);
+            self.push_metric(sensor_id, timestamp_ms, None, metric.unwrap_or_default());
         }
+    }
+
+    pub fn remove(&mut self, sensor_id: &str) {
+        self.sensors.remove(sensor_id);
     }
 
     pub fn sensor_ids(&self) -> impl Iterator<Item = &str> {
@@ -131,6 +178,7 @@ impl ThermalHistory {
         self.samples(sensor_id)?;
         Some(ThermalHistorySnapshot {
             sensor_id: sensor_id.to_owned(),
+            metric: self.sensors.get(sensor_id)?.metric,
             points: self.downsample(sensor_id, limit),
             stats: self.stats(sensor_id),
             windows: Vec::new(),
@@ -155,9 +203,11 @@ impl ThermalHistory {
                     .copied()
                     .filter(|point| point.timestamp_ms >= start && point.timestamp_ms <= now_ms)
                     .collect::<Vec<_>>();
+                let stats = stats_for_points(&points);
                 let points = downsample_points(&points, limit);
                 ThermalHistoryWindow {
                     range_seconds,
+                    stats,
                     points,
                 }
             })
@@ -179,6 +229,23 @@ impl ThermalHistory {
         };
         downsample_points(&samples.iter().copied().collect::<Vec<_>>(), limit)
     }
+}
+
+fn stats_for_points(points: &[HistoryPoint]) -> HistoryStats {
+    let mut stats = HistoryStats::default();
+    let mut total = 0.0_f64;
+    for value in points
+        .iter()
+        .filter_map(|point| point.value.filter(|value| value.is_finite()))
+    {
+        stats.minimum = Some(stats.minimum.map_or(value, |minimum| minimum.min(value)));
+        stats.maximum = Some(stats.maximum.map_or(value, |maximum| maximum.max(value)));
+        total += f64::from(value);
+        stats.sample_count += 1;
+    }
+    stats.unavailable_count = points.len().saturating_sub(stats.sample_count);
+    stats.average = (stats.sample_count > 0).then_some((total / stats.sample_count as f64) as f32);
+    stats
 }
 
 fn downsample_points(samples: &[HistoryPoint], limit: usize) -> Vec<HistoryPoint> {
@@ -283,6 +350,22 @@ mod tests {
         );
         assert!(!history.push("", 0, Some(1.0)));
         assert!(!history.push("nan", 0, Some(f32::NAN)));
+    }
+
+    #[test]
+    fn rpm_history_keeps_zero_as_data_and_marks_missing_intervals() {
+        let mut history = ThermalHistory::default();
+        let id = "fan.rpm.asus-wmi:cpu";
+        assert!(history.push_fan_rpm(id, 10, Some(0)));
+        history.push_gap_if_needed(id, 20);
+        assert!(history.push_fan_rpm(id, 30, Some(1200)));
+        let snapshot = history.snapshot(id, 20).unwrap();
+        assert_eq!(snapshot.metric, ThermalHistoryMetric::FanRpm);
+        assert_eq!(snapshot.stats.minimum, Some(0.0));
+        assert_eq!(snapshot.stats.maximum, Some(1200.0));
+        assert_eq!(snapshot.stats.sample_count, 2);
+        assert_eq!(snapshot.stats.unavailable_count, 1);
+        assert!(snapshot.points[1].value.is_none());
     }
 
     #[test]
@@ -417,6 +500,10 @@ mod tests {
         assert_eq!(snapshot.stats.sample_count, 360);
         assert_eq!(windows[0].points.len(), 7);
         assert_eq!(windows[0].points.last().unwrap().value, Some(360.0));
+        assert_eq!(windows[0].stats.minimum, Some(354.0));
+        assert_eq!(windows[0].stats.maximum, Some(360.0));
+        assert_eq!(windows[0].stats.sample_count, 6);
+        assert_eq!(windows[0].stats.unavailable_count, 1);
         assert!(windows[1].points.len() <= 12);
         assert!(windows[2].points.len() <= 12);
         assert!(windows[1].points.iter().any(|point| point.break_before));

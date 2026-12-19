@@ -15,14 +15,14 @@ use rog_core::{
     AppState, BatteryFreshnessBarrier, BatteryLimitPercent, BatteryState, ClockObservation,
     ComponentRetryState, CpuAccessState, CpuAuthorization, CpuCaps, CpuControlAccess,
     CpuControlRequest, CpuPathAccess, CpuPowerMode, CpuTelemetry, DependencyStatus, DeviceCaps,
-    FanCaps, FanControlMode, FanCurve, FanDomain, FanInfo, FanPoint, FanState, FanTelemetry,
-    FeatureAccessState, FeatureAvailability, FreshnessDecision, FreshnessEvent, FreshnessSample,
-    GpuMode, GpuSwitchState, LightingApplyOutcome, LightingApplyRequest, LightingBackendKind,
-    LightingCaps, LightingDiagnostics, LightingDirection, LightingMode, LightingSpeed,
-    LightingState, NamedProfile, PerformanceProfile, PermissionStatus, PolicyAction, PolicyConfig,
-    PolicyState, PowerSource, ProfileSettings, RgbColor, SetupIssue, SetupStatus,
-    SuspendGapDetector, TelemetrySnapshot, ThermalDiagnosticEngine, ThermalHistory,
-    PRIVILEGED_API_VERSION,
+    FanCaps, FanControlMode, FanCurve, FanDomain, FanInfo, FanMappingConfidence, FanPoint,
+    FanState, FanTelemetry, FeatureAccessState, FeatureAvailability, FreshnessDecision,
+    FreshnessEvent, FreshnessSample, GpuMode, GpuSwitchState, LightingApplyOutcome,
+    LightingApplyRequest, LightingBackendKind, LightingCaps, LightingDiagnostics,
+    LightingDirection, LightingMode, LightingSpeed, LightingState, NamedProfile,
+    PerformanceProfile, PermissionStatus, PolicyAction, PolicyConfig, PolicyState, PowerSource,
+    ProfileSettings, RgbColor, SetupIssue, SetupStatus, SuspendGapDetector, TelemetrySnapshot,
+    ThermalDiagnosticEngine, ThermalHistory, ThermalHistoryMetric, PRIVILEGED_API_VERSION,
 };
 use rog_providers::asusd::AsusdPlatformProvider;
 use rog_providers::aura::{
@@ -85,7 +85,7 @@ const DBUS_NAME: &str = "io.github.roghelper.Daemon";
 const DBUS_PATH: &str = "/io/github/roghelper/Daemon";
 const DBUS_IFACE: &str = "io.github.roghelper.Daemon1";
 static PROFILE_ID_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-const THERMAL_HISTORY_WIRE_SENSORS: usize = 8;
+const THERMAL_HISTORY_WIRE_SENSORS: usize = rog_core::MAX_TRANSMITTED_SENSORS;
 const THERMAL_HISTORY_WIRE_POINTS: usize = 60;
 const THERMAL_HISTORY_RANGES_SECONDS: &[u64] = &[60, 300, 900, 3_600];
 
@@ -4911,11 +4911,15 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
 
-                if let Some(history_timestamp_ms) = record_thermal_history_at_boottime(
+                let selected_history_ids = daemon.read_config().thermal_history.selected_sensor_ids;
+                let recognized_fans = daemon.read_state().fan_state.fans;
+                if let Some(history_timestamp_ms) = record_thermal_history_at_boottime_selected(
                     &mut thermal_history,
                     &mut telemetry,
                     history_timestamp_ms,
                     thermal_resume_gap || thermal_history_clock_discontinuity,
+                    &selected_history_ids,
+                    &recognized_fans,
                 ) {
                     last_thermal_history.clone_from(&telemetry.thermal_history);
                     telemetry.thermal_diagnostics = thermal_diagnostics
@@ -6765,30 +6769,71 @@ fn cpu_to_dbus(c: &CpuTelemetry) -> HashMap<String, OwnedValue> {
     m
 }
 
-fn update_thermal_history(
+fn update_thermal_history_selected(
     history: &mut ThermalHistory,
     telemetry: &mut TelemetrySnapshot,
     timestamp_ms: u64,
     resume_gap: bool,
+    selected_sensor_ids: &[String],
+    fans: &[FanInfo],
 ) {
     let mut current = BTreeMap::from([
         ("cpu.package".to_string(), telemetry.cpu_temp_c),
         ("gpu.core".to_string(), telemetry.gpu_temp_c),
     ]);
     for sensor in &telemetry.thermal_sensors {
-        current
-            .entry(sensor.id.clone())
-            .or_insert(sensor.value.filter(|value| value.is_finite()));
+        if selected_sensor_ids.iter().any(|id| id == &sensor.id)
+            && sensor.availability == "available"
+            && sensor.unit == "°C"
+        {
+            current.insert(
+                sensor.id.clone(),
+                sensor.value.filter(|value| value.is_finite()),
+            );
+        }
+    }
+    let recognized_fans = recognized_fan_rpm(fans);
+    let fan_series = ["cpu", "gpu", "mid"]
+        .into_iter()
+        .filter_map(|role| {
+            let id = format!("fan.rpm.asus-wmi:{role}");
+            if let Some(value) = recognized_fans.get(role) {
+                Some((id, *value))
+            } else {
+                history.samples(&id).is_some().then_some((id, None))
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut keep = ["cpu.package".to_string(), "gpu.core".to_string()]
+        .into_iter()
+        .chain(fan_series.iter().map(|(id, _)| id.clone()))
+        .chain(selected_sensor_ids.iter().cloned())
+        .collect::<std::collections::BTreeSet<_>>();
+    keep.insert("cpu.package".into());
+    keep.insert("gpu.core".into());
+    let old_ids = history.sensor_ids().map(str::to_owned).collect::<Vec<_>>();
+    for id in old_ids.iter().filter(|id| !keep.contains(*id)) {
+        history.remove(id);
     }
     let existing = history.sensor_ids().map(str::to_owned).collect::<Vec<_>>();
     if resume_gap {
         let gap_timestamp = timestamp_ms.saturating_sub(1);
         for sensor_id in &existing {
-            history.push(sensor_id, gap_timestamp, None);
+            if sensor_id.starts_with("fan.rpm.asus-wmi:") {
+                history.push_fan_rpm(sensor_id, gap_timestamp, None);
+            } else {
+                history.push(sensor_id, gap_timestamp, None);
+            }
         }
     }
     for sensor_id in &existing {
-        if let Some(value) = current.get(sensor_id) {
+        if sensor_id.starts_with("fan.rpm.asus-wmi:") {
+            let value = fan_series
+                .iter()
+                .find(|(id, _)| id == sensor_id)
+                .and_then(|(_, value)| *value);
+            history.push_fan_rpm(sensor_id, timestamp_ms, value);
+        } else if let Some(value) = current.get(sensor_id) {
             history.push(sensor_id, timestamp_ms, *value);
         } else if matches!(sensor_id.as_str(), "cpu.package" | "gpu.core") {
             history.push(sensor_id, timestamp_ms, None);
@@ -6801,18 +6846,30 @@ fn update_thermal_history(
             history.push(&sensor_id, timestamp_ms, value);
         }
     }
+    for (sensor_id, value) in &fan_series {
+        if !existing.contains(sensor_id) {
+            history.push_fan_rpm(sensor_id, timestamp_ms, *value);
+        }
+    }
     let mut series_ids = ["cpu.package", "gpu.core"]
         .into_iter()
         .filter(|id| history.samples(id).is_some())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    series_ids.extend(
-        history
-            .sensor_ids()
-            .filter(|id| !matches!(*id, "cpu.package" | "gpu.core"))
-            .take(THERMAL_HISTORY_WIRE_SENSORS.saturating_sub(series_ids.len()))
-            .map(str::to_owned),
-    );
+    for role in ["cpu", "gpu", "mid"] {
+        let id = format!("fan.rpm.asus-wmi:{role}");
+        if history.samples(&id).is_some() && series_ids.len() < THERMAL_HISTORY_WIRE_SENSORS {
+            series_ids.push(id);
+        }
+    }
+    for id in selected_sensor_ids {
+        if history.samples(id).is_some()
+            && !series_ids.contains(id)
+            && series_ids.len() < THERMAL_HISTORY_WIRE_SENSORS
+        {
+            series_ids.push(id.clone());
+        }
+    }
     telemetry.thermal_history = series_ids
         .into_iter()
         .filter_map(|sensor_id| {
@@ -6828,14 +6885,49 @@ fn update_thermal_history(
         .collect();
 }
 
-fn record_thermal_history_at_boottime(
+fn recognized_fan_rpm(fans: &[FanInfo]) -> HashMap<&'static str, Option<u32>> {
+    let mut result = HashMap::new();
+    for (id, role) in [
+        ("asus-wmi:cpu", "cpu"),
+        ("asus-wmi:gpu", "gpu"),
+        ("asus-wmi:mid", "mid"),
+    ] {
+        let mut matches = fans.iter().filter(|fan| {
+            fan.id == id && fan.mapping_confidence == FanMappingConfidence::HardwareLabel
+        });
+        let first = matches.next();
+        if matches.next().is_none() {
+            let Some(fan) = first else { continue };
+            result.insert(
+                role,
+                if fan.freshness == "fresh" && fan.rpm_readable {
+                    fan.current_rpm
+                } else {
+                    None
+                },
+            );
+        }
+    }
+    result
+}
+
+fn record_thermal_history_at_boottime_selected(
     history: &mut ThermalHistory,
     telemetry: &mut TelemetrySnapshot,
     boottime_ms: Option<u64>,
     discontinuity: bool,
+    selected_sensor_ids: &[String],
+    fans: &[FanInfo],
 ) -> Option<u64> {
     let timestamp_ms = boottime_ms?;
-    update_thermal_history(history, telemetry, timestamp_ms, discontinuity);
+    update_thermal_history_selected(
+        history,
+        telemetry,
+        timestamp_ms,
+        discontinuity,
+        selected_sensor_ids,
+        fans,
+    );
     Some(timestamp_ms)
 }
 
@@ -7137,6 +7229,13 @@ fn thermal_history_to_dbus(
         "sensor_id".into(),
         ov(history.sensor_id.chars().take(128).collect::<String>()),
     );
+    row.insert(
+        "metric".into(),
+        ov(match history.metric {
+            ThermalHistoryMetric::TemperatureCelsius => "temperature_celsius",
+            ThermalHistoryMetric::FanRpm => "fan_rpm",
+        }),
+    );
     for (key, value) in [
         ("minimum", history.stats.minimum),
         ("maximum", history.stats.maximum),
@@ -7165,6 +7264,23 @@ fn thermal_history_to_dbus(
                 window_row.insert(
                     "range_seconds".into(),
                     OwnedValue::from(window.range_seconds),
+                );
+                for (key, value) in [
+                    ("minimum", window.stats.minimum),
+                    ("maximum", window.stats.maximum),
+                    ("average", window.stats.average),
+                ] {
+                    if let Some(value) = value.filter(|value| value.is_finite()) {
+                        window_row.insert(key.into(), OwnedValue::from(value as f64));
+                    }
+                }
+                window_row.insert(
+                    "sample_count".into(),
+                    OwnedValue::from(window.stats.sample_count as u64),
+                );
+                window_row.insert(
+                    "unavailable_count".into(),
+                    OwnedValue::from(window.stats.unavailable_count as u64),
                 );
                 window_row.insert(
                     "points".into(),
@@ -10308,13 +10424,13 @@ mod tests {
         let mut history = ThermalHistory::default();
         let mut telemetry = TelemetrySnapshot::empty_now(0);
         telemetry.cpu_temp_c = Some(50.0);
-        update_thermal_history(&mut history, &mut telemetry, 100, false);
+        update_thermal_history_selected(&mut history, &mut telemetry, 100, false, &[], &[]);
 
         telemetry.cpu_temp_c = None;
-        update_thermal_history(&mut history, &mut telemetry, 200, false);
+        update_thermal_history_selected(&mut history, &mut telemetry, 200, false, &[], &[]);
 
         telemetry.cpu_temp_c = Some(60.0);
-        update_thermal_history(&mut history, &mut telemetry, 300, true);
+        update_thermal_history_selected(&mut history, &mut telemetry, 300, true, &[], &[]);
         let cpu = telemetry
             .thermal_history
             .iter()
@@ -10331,16 +10447,37 @@ mod tests {
         let mut history = ThermalHistory::default();
         let mut telemetry = TelemetrySnapshot::empty_now(0);
         telemetry.cpu_temp_c = Some(50.0);
-        record_thermal_history_at_boottime(&mut history, &mut telemetry, Some(100), false);
+        record_thermal_history_at_boottime_selected(
+            &mut history,
+            &mut telemetry,
+            Some(100),
+            false,
+            &[],
+            &[],
+        );
         telemetry.cpu_temp_c = Some(60.0);
         assert_eq!(
-            record_thermal_history_at_boottime(&mut history, &mut telemetry, None, false),
+            record_thermal_history_at_boottime_selected(
+                &mut history,
+                &mut telemetry,
+                None,
+                false,
+                &[],
+                &[],
+            ),
             None,
         );
         assert_eq!(history.samples("cpu.package").unwrap().len(), 1);
 
         assert_eq!(
-            record_thermal_history_at_boottime(&mut history, &mut telemetry, Some(300), true),
+            record_thermal_history_at_boottime_selected(
+                &mut history,
+                &mut telemetry,
+                Some(300),
+                true,
+                &[],
+                &[],
+            ),
             Some(300)
         );
         let cpu = history.samples("cpu.package").unwrap();
@@ -10360,7 +10497,7 @@ mod tests {
         telemetry.gpu_temp_c = Some(63.0);
         for index in 0..64 {
             telemetry.thermal_sensors.push(rog_core::ThermalSensor {
-                id: format!("optional-{index:02}"),
+                id: format!("hwmon:fixture:temp{index:02}"),
                 original_label: format!("temp{index}"),
                 name: format!("temp{index}"),
                 component: "unknown".into(),
@@ -10375,7 +10512,10 @@ mod tests {
                 diagnostic_reason: None,
             });
         }
-        update_thermal_history(&mut history, &mut telemetry, 100, false);
+        let selected = (0..3)
+            .map(|index| format!("hwmon:fixture:temp{index:02}"))
+            .collect::<Vec<_>>();
+        update_thermal_history_selected(&mut history, &mut telemetry, 100, false, &selected, &[]);
         let ids = telemetry
             .thermal_history
             .iter()
@@ -10383,9 +10523,146 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(ids.contains(&"cpu.package"));
         assert!(ids.contains(&"gpu.core"));
-        assert_eq!(ids.len(), THERMAL_HISTORY_WIRE_SENSORS);
+        assert_eq!(ids.len(), 5);
+        assert!(selected.iter().all(|id| ids.contains(&id.as_str())));
+        assert!(history.samples("hwmon:fixture:temp63").is_none());
         assert!(history.samples("cpu.package").is_some());
         assert!(history.samples("gpu.core").is_some());
+    }
+
+    fn history_fan(
+        id: &str,
+        rpm: Option<u32>,
+        confidence: FanMappingConfidence,
+        freshness: &str,
+    ) -> FanInfo {
+        let telemetry = FanTelemetry {
+            stable_id: "hwmon:fixture:fan1".into(),
+            hwmon_device: "fixture".into(),
+            hwmon_path: "/sys/class/hwmon/hwmon0".into(),
+            input_path: "/sys/class/hwmon/hwmon0/fan1_input".into(),
+            raw_label: Some("CPU".into()),
+            display_label: "CPU fan".into(),
+            rpm,
+            source: "fixture".into(),
+            sampled_at_ms: 100,
+            freshness: freshness.into(),
+            telemetry_available: rpm.is_some() && freshness == "fresh",
+            telemetry_reason: "fixture".into(),
+        };
+        let mut fan = FanInfo::read_only_from_telemetry(1, &telemetry);
+        fan.id = id.into();
+        fan.mapping_confidence = confidence;
+        fan
+    }
+
+    fn selected_temperature(id: &str, value: f32) -> rog_core::ThermalSensor {
+        rog_core::ThermalSensor {
+            id: id.into(),
+            original_label: "fixture temperature".into(),
+            name: "fixture temperature".into(),
+            component: "unknown".into(),
+            value: Some(value),
+            unit: "°C".into(),
+            provider: "fixture".into(),
+            collected_at_ms: 100,
+            last_successful_at_ms: Some(100),
+            hardware_sample_age_ms: None,
+            availability: "available".into(),
+            identity_confidence: "high".into(),
+            diagnostic_reason: None,
+        }
+    }
+
+    #[test]
+    fn fan_history_uses_only_unique_verified_roles_and_preserves_rpm_gaps() {
+        let mut history = ThermalHistory::default();
+        let mut telemetry = TelemetrySnapshot::empty_now(0);
+        telemetry.cpu_temp_c = Some(50.0);
+        telemetry.gpu_temp_c = Some(60.0);
+        let selected = (0..3)
+            .map(|index| format!("hwmon:fixture:temp{index}"))
+            .collect::<Vec<_>>();
+        telemetry.thermal_sensors = selected
+            .iter()
+            .enumerate()
+            .map(|(index, id)| selected_temperature(id, 45.0 + index as f32))
+            .collect();
+        let fans = vec![
+            history_fan(
+                "asus-wmi:cpu",
+                Some(0),
+                FanMappingConfidence::HardwareLabel,
+                "fresh",
+            ),
+            history_fan(
+                "asus-wmi:gpu",
+                Some(1500),
+                FanMappingConfidence::HardwareLabel,
+                "fresh",
+            ),
+            history_fan(
+                "asus-wmi:mid",
+                Some(1800),
+                FanMappingConfidence::HardwareLabel,
+                "stale",
+            ),
+            history_fan(
+                "hwmon:fixture:fan1",
+                Some(900),
+                FanMappingConfidence::HardwareLabel,
+                "fresh",
+            ),
+        ];
+        update_thermal_history_selected(&mut history, &mut telemetry, 100, false, &selected, &fans);
+        assert_eq!(
+            telemetry.thermal_history.len(),
+            THERMAL_HISTORY_WIRE_SENSORS
+        );
+        let cpu_fan = telemetry
+            .thermal_history
+            .iter()
+            .find(|series| series.sensor_id == "fan.rpm.asus-wmi:cpu")
+            .unwrap();
+        assert_eq!(cpu_fan.metric, ThermalHistoryMetric::FanRpm);
+        assert_eq!(cpu_fan.stats.minimum, Some(0.0));
+        assert_eq!(cpu_fan.stats.sample_count, 1);
+        let mid_fan = telemetry
+            .thermal_history
+            .iter()
+            .find(|series| series.sensor_id == "fan.rpm.asus-wmi:mid")
+            .unwrap();
+        assert_eq!(mid_fan.stats.sample_count, 0);
+        assert_eq!(mid_fan.stats.unavailable_count, 1);
+        assert!(!telemetry
+            .thermal_history
+            .iter()
+            .any(|series| series.sensor_id == "hwmon:fixture:fan1"));
+        assert!(!recognized_fan_rpm(&[
+            fans[0].clone(),
+            history_fan(
+                "asus-wmi:cpu",
+                Some(1000),
+                FanMappingConfidence::HardwareLabel,
+                "fresh"
+            ),
+        ])
+        .contains_key("cpu"));
+
+        update_thermal_history_selected(
+            &mut history,
+            &mut telemetry,
+            200,
+            false,
+            &selected,
+            &fans[1..2],
+        );
+        let cpu_fan = telemetry
+            .thermal_history
+            .iter()
+            .find(|series| series.sensor_id == "fan.rpm.asus-wmi:cpu")
+            .unwrap();
+        assert_eq!(cpu_fan.stats.unavailable_count, 1);
     }
 
     #[test]
@@ -10396,6 +10673,11 @@ mod tests {
                 .thermal_history
                 .push(rog_core::ThermalHistorySnapshot {
                     sensor_id: format!("sensor-{index}"),
+                    metric: if index == 0 {
+                        ThermalHistoryMetric::FanRpm
+                    } else {
+                        ThermalHistoryMetric::TemperatureCelsius
+                    },
                     points: (0..THERMAL_HISTORY_WIRE_POINTS + 1)
                         .map(|point| rog_core::HistoryPoint {
                             timestamp_ms: point as u64,
@@ -10412,6 +10694,13 @@ mod tests {
                     },
                     windows: vec![rog_core::ThermalHistoryWindow {
                         range_seconds: 60,
+                        stats: rog_core::HistoryStats {
+                            minimum: Some(0.0),
+                            maximum: Some(1500.0),
+                            average: Some(750.0),
+                            sample_count: 2,
+                            unavailable_count: 1,
+                        },
                         points: (0..THERMAL_HISTORY_WIRE_POINTS + 1)
                             .map(|point| rog_core::HistoryPoint {
                                 timestamp_ms: point as u64,
@@ -10425,8 +10714,11 @@ mod tests {
         let map = telemetry_to_dbus(&telemetry);
         let series = rows_from_value(&map[dbus_keys::TELEMETRY_THERMAL_HISTORY_KEY]);
         assert_eq!(series.len(), THERMAL_HISTORY_WIRE_SENSORS);
+        assert_eq!(value_as_str(&series[0], "metric"), "fan_rpm");
         let windows = rows_from_value(&series[0]["windows"]);
         assert_eq!(u64_from_map(&windows[0], "range_seconds"), Some(60));
+        assert_eq!(f64::try_from(&windows[0]["minimum"]).ok(), Some(0.0));
+        assert_eq!(u64_from_map(&windows[0], "unavailable_count"), Some(1));
         let points = rows_from_value(&windows[0]["points"]);
         assert_eq!(points.len(), THERMAL_HISTORY_WIRE_POINTS);
         assert!(!points[3].contains_key("value"));
@@ -10487,11 +10779,25 @@ mod tests {
                 .thermal_history
                 .push(rog_core::ThermalHistorySnapshot {
                     sensor_id: format!("fixture:{index}"),
+                    metric: ThermalHistoryMetric::TemperatureCelsius,
                     points: Vec::new(),
-                    stats: rog_core::HistoryStats::default(),
+                    stats: rog_core::HistoryStats {
+                        minimum: Some(30.0),
+                        maximum: Some(100.0),
+                        average: Some(55.0),
+                        sample_count: 3_600,
+                        unavailable_count: 12,
+                    },
                     windows: (0..4)
                         .map(|window| rog_core::ThermalHistoryWindow {
                             range_seconds: [60, 300, 900, 3600][window],
+                            stats: rog_core::HistoryStats {
+                                minimum: Some(30.0),
+                                maximum: Some(100.0),
+                                average: Some(55.0),
+                                sample_count: 60,
+                                unavailable_count: 2,
+                            },
                             points: (0..60)
                                 .map(|point| rog_core::HistoryPoint {
                                     timestamp_ms: point,

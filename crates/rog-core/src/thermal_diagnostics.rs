@@ -341,10 +341,12 @@ mod tests {
         let mut telemetry = TelemetrySnapshot::empty_now(1);
         telemetry.thermal_history.push(ThermalHistorySnapshot {
             sensor_id: "cpu.package".into(),
+            metric: Default::default(),
             points: vec![],
             stats: HistoryStats::default(),
             windows: vec![ThermalHistoryWindow {
                 range_seconds: 60,
+                stats: Default::default(),
                 points: vec![
                     HistoryPoint {
                         timestamp_ms: 0,
@@ -376,10 +378,12 @@ mod tests {
         let mut telemetry = TelemetrySnapshot::empty_now(1);
         telemetry.thermal_history.push(ThermalHistorySnapshot {
             sensor_id: "cpu.package".into(),
+            metric: Default::default(),
             points: vec![],
             stats: HistoryStats::default(),
             windows: vec![ThermalHistoryWindow {
                 range_seconds: 60,
+                stats: Default::default(),
                 points: vec![
                     HistoryPoint {
                         timestamp_ms: 0,
@@ -489,10 +493,12 @@ mod tests {
         let mut telemetry = TelemetrySnapshot::empty_now(1);
         telemetry.thermal_history.push(ThermalHistorySnapshot {
             sensor_id: "cpu.package".into(),
+            metric: Default::default(),
             points: vec![],
             stats: HistoryStats::default(),
             windows: vec![ThermalHistoryWindow {
                 range_seconds: 60,
+                stats: Default::default(),
                 points: vec![
                     HistoryPoint {
                         timestamp_ms: 0,
