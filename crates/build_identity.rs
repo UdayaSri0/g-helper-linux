@@ -1,6 +1,6 @@
 use std::process::Command;
 
-fn main() {
+fn emit_build_identity() {
     println!("cargo:rerun-if-env-changed=ROG_HELPER_BUILD_ID");
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("Cargo sets manifest dir");
     let root = std::path::Path::new(&manifest_dir).join("../..");
