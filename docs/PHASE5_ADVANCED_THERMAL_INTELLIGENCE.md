@@ -2,17 +2,29 @@
 
 ## Status
 
-Phase 5 remains partial pending final software acceptance, package review, and
-owner acceptance. Read-only sensor discovery, bounded daemon history, advisory
-diagnostics, CPU/GPU and recognized fan RPM Cooling history, selectable
-additional temperature history, a daemon-backed thermal report, and default-off
-desktop notifications are implemented.
+The implemented Phase 5 software scope has passed local locked Rust validation,
+package payload/security validation, isolated lifecycle modeling, and the
+Ubuntu native GTK acceptance workflow. The prepared Debian development
+candidate awaits supervised owner acceptance; it has not been installed.
+Read-only sensor discovery, bounded daemon history, advisory diagnostics,
+CPU/GPU and recognized fan RPM Cooling history, selectable additional
+temperature history, a daemon-backed thermal report, and default-off desktop
+notifications are implemented for currently exposed telemetry.
+
+| Milestone | Status |
+| --- | --- |
+| 5A sensor discovery | Complete for reviewed hwmon/ACPI sources; broader vendor-specific readings deferred to Phase 6. |
+| 5B history | Complete for CPU/GPU temperatures, verified ASUS fan roles, and up to three selected additional temperatures. |
+| 5C diagnostics | Complete for exposed evidence; hardware throttle counters and vendor-specific limits remain unavailable/deferred. |
+| 5D GUI | Complete for the available telemetry and history; unsupported readings remain unavailable rather than inferred. |
+| 5E alerts and reports | Complete for optional notification-only alerts and the existing thermal report command. |
+| 5F regression acceptance | Partial: local Rust/package checks and CI pass; privileged actual dpkg lifecycle and full hardware validation were not run. |
+
 Foundation hardening preserves last-success times through transient failures
 and brief disappearance, disambiguates duplicate identities, and keeps history
-in a single boottime domain. Broad per-core/GPU thermal intelligence,
-comprehensive native GUI acceptance, final package acceptance, and wider
-hardware validation remain partial or deferred. Gate C remains deferred;
-issues #64 and #65 remain open.
+in a single boottime domain. Broad per-core/GPU vendor thermal intelligence and
+physical hardware validation remain deferred. Gate C remains deferred; issues
+#64 and #65 remain open.
 
 ## Architecture and safety
 
@@ -193,10 +205,10 @@ and maximum graph input is wired into Ubuntu native acceptance; it was not run
 locally because `xvfb-run` is unavailable.
 
 Final command results and package checks are recorded in the acceptance
-manifest. Local native GTK acceptance depends on `xvfb-run`; CI's isolated
-Ubuntu GTK job is the supported display-backed check. Package lifecycle checks
-must run in the repository's isolated package root and do not authorize
-installation on the owner's host.
+manifest. Local display-backed GTK tests require `xvfb-run`, which is not
+installed here; the isolated Ubuntu native GTK CI job passed. The unprivileged
+package lifecycle model covers install, reinstall, upgrade, remove and purge;
+the separate root-only actual dpkg lifecycle test was not run locally.
 
 ## Known limitations and next steps
 
