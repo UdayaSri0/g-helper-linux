@@ -334,8 +334,14 @@ impl HistoryGraph {
             color,
         }));
         let draw_state = state.clone();
-        area.set_draw_func(move |_, ctx, width, height| {
-            draw_history_graph(ctx, width as f64, height as f64, &draw_state.borrow());
+        area.set_draw_func(move |area, ctx, width, height| {
+            draw_history_graph(
+                ctx,
+                width as f64,
+                height as f64,
+                &draw_state.borrow(),
+                area.style_context().color(),
+            );
         });
 
         Self { area, state }
@@ -416,8 +422,14 @@ fn history_samples_equal(left: &[f32], right: &[f32]) -> bool {
             .all(|(a, b)| a == b || (a.is_nan() && b.is_nan()))
 }
 
-fn draw_history_graph(ctx: &Context, width: f64, height: f64, state: &HistoryGraphState) {
-    let left = 48.0;
+fn draw_history_graph(
+    ctx: &Context,
+    width: f64,
+    height: f64,
+    state: &HistoryGraphState,
+    foreground: gtk::gdk::RGBA,
+) {
+    let left = 62.0;
     let right = 18.0;
     let top = 48.0;
     let bottom = 28.0;
@@ -430,7 +442,12 @@ fn draw_history_graph(ctx: &Context, width: f64, height: f64, state: &HistoryGra
         gtk::cairo::FontWeight::Bold,
     );
     ctx.set_font_size(12.5);
-    ctx.set_source_rgba(1.0, 1.0, 1.0, 0.76);
+    ctx.set_source_rgba(
+        foreground.red() as f64,
+        foreground.green() as f64,
+        foreground.blue() as f64,
+        0.95,
+    );
     ctx.move_to(left, 21.0);
     ctx.show_text(&state.title).ok();
 
@@ -464,24 +481,50 @@ fn draw_history_graph(ctx: &Context, width: f64, height: f64, state: &HistoryGra
         gtk::cairo::FontWeight::Normal,
     );
     ctx.set_font_size(10.5);
-    ctx.set_source_rgba(1.0, 1.0, 1.0, 0.56);
+    ctx.set_source_rgba(
+        foreground.red() as f64,
+        foreground.green() as f64,
+        foreground.blue() as f64,
+        0.82,
+    );
     ctx.move_to(left, 38.0);
     ctx.show_text(&summary).ok();
 
     ctx.set_line_width(1.0);
-    ctx.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+    ctx.set_source_rgba(
+        foreground.red() as f64,
+        foreground.green() as f64,
+        foreground.blue() as f64,
+        0.16,
+    );
     for line in 0..=4 {
         let y = top + plot_height * line as f64 / 4.0;
         ctx.move_to(left, y);
         ctx.line_to(left + plot_width, y);
+    }
+    ctx.stroke().ok();
+
+    ctx.set_source_rgba(
+        foreground.red() as f64,
+        foreground.green() as f64,
+        foreground.blue() as f64,
+        0.76,
+    );
+    for line in 0..=4 {
+        let y = top + plot_height * line as f64 / 4.0;
         let observed_max = maximum_sample.unwrap_or(state.maximum);
         let maximum = state.maximum.max(observed_max * 1.1);
         let range = (maximum - state.minimum).max(1.0);
         let value = maximum - range * line as f32 / 4.0;
-        ctx.move_to(2.0, y + 4.0);
-        ctx.show_text(&format!("{value:.0} {}", state.unit)).ok();
+        let label = format!("{value:.0} {}", state.unit);
+        let extents = ctx.text_extents(&label).ok();
+        let x = extents
+            .as_ref()
+            .map(|extents| left - 7.0 - extents.width())
+            .unwrap_or(2.0);
+        ctx.move_to(x.max(1.0), y + 4.0);
+        ctx.show_text(&label).ok();
     }
-    ctx.stroke().ok();
 
     if state.samples.len() > 1 {
         let observed_max = maximum_sample.unwrap_or(state.maximum);
@@ -697,7 +740,13 @@ mod history_graph_tests {
                 context.set_operator(gtk::cairo::Operator::Clear);
                 context.paint().unwrap();
                 context.restore().unwrap();
-                draw_history_graph(&context, 900.0, 190.0, &state);
+                draw_history_graph(
+                    &context,
+                    900.0,
+                    190.0,
+                    &state,
+                    gtk::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0),
+                );
             }
             surface.flush();
             timings.push(start.elapsed() / 1_000);

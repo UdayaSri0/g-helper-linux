@@ -546,6 +546,10 @@ async fn cmd_thermal_report(json: bool) -> anyhow::Result<()> {
                 .map(|value| format!("{value:.1} °C"))
                 .unwrap_or_else(|| "Unavailable".into());
             println!("{} temperature: {reading}", component.to_ascii_uppercase());
+            println!(
+                "{} thermal-throttling status: unavailable (no supported driver-reported flag or counter)",
+                component.to_ascii_uppercase()
+            );
         }
         if let Some(sensors) = report["sensors"].as_array() {
             for sensor in sensors {
@@ -608,11 +612,24 @@ async fn cmd_thermal_report(json: bool) -> anyhow::Result<()> {
                 );
             }
         }
-        if let Some(mode) = report["cooling"]["driver_reported_mode"].as_str() {
+        if let Some(mode) = report["cooling"]["control_access_mode"].as_str() {
             println!(
-                "Driver-reported cooling mode: {} (firmware state unconfirmed)",
+                "Cooling control access: {} (firmware state unconfirmed)",
                 terminal_safe(mode)
             );
+        }
+        if let Some(fans) = report["cooling"]["recognized_fans"].as_array() {
+            for fan in fans {
+                println!(
+                    "{} driver-reported mode: {} (firmware state unconfirmed)",
+                    terminal_safe(fan["label"].as_str().unwrap_or("Fan")),
+                    terminal_safe(
+                        fan["driver_reported_mode"]
+                            .as_str()
+                            .unwrap_or("unavailable")
+                    )
+                );
+            }
         }
         if let Some(guardian) = report["cooling"]["guardian"].as_object() {
             println!(
@@ -768,6 +785,8 @@ fn thermal_report_from_dbus(
             serde_json::json!({
                 "temperature_c": temperature,
                 "availability": if temperature.is_some() { "available" } else { "unavailable_or_unsupported" },
+                "thermal_throttling_status": "unavailable",
+                "thermal_throttling_reason": "No supported driver-reported throttle flag or counter is available.",
                 "collection_timestamp_ms": integer(telemetry, timestamp_key),
                 "hardware_sample_age": "unknown",
             }),
@@ -935,6 +954,7 @@ fn thermal_report_add_fan_state(
                 "availability": if freshness == "fresh" && rpm.is_some() { "available" } else { "unavailable" },
                 "freshness": freshness,
                 "collection_timestamp_ms": integer(&row, dbus_keys::FAN_INFO_SAMPLED_AT_MS_KEY),
+                "driver_reported_mode": thermal_report_fan_mode(&row),
                 "source_sample_age": "unknown",
                 "control_eligible": boolean(&row, dbus_keys::FAN_INFO_CONTROLLABLE_KEY).unwrap_or(false),
                 "physical_motion_verified": false,
@@ -955,11 +975,33 @@ fn thermal_report_add_fan_state(
         "recovery_attempts": integer(fan_state, dbus_keys::fan_guardian::RECOVERY_ATTEMPTS),
     });
     report["cooling"] = serde_json::json!({
+        "control_access_mode": text(fan_state, "mode"),
         "driver_reported_mode": text(fan_state, "mode"),
+        "driver_reported_mode_deprecated": true,
+        "driver_reported_mode_note": "Deprecated compatibility field. This value is aggregate control access, not driver readback. Use control_access_mode and recognized_fans[].driver_reported_mode.",
         "firmware_state_confirmed": false,
         "guardian": guardian,
         "recognized_fans": fans,
     });
+}
+
+fn thermal_report_fan_mode(
+    fan: &HashMap<String, zbus::zvariant::OwnedValue>,
+) -> Option<&'static str> {
+    use zbus::zvariant::OwnedValue;
+
+    let readback = fan
+        .get(dbus_keys::FAN_INFO_CURVE_READBACK_KEY)
+        .and_then(|value| HashMap::<String, OwnedValue>::try_from(value.clone()).ok())?;
+    let mode = readback.get(dbus_keys::fan_curves::ENABLE_MODE)?;
+    let mode = u64::try_from(mode)
+        .ok()
+        .or_else(|| u32::try_from(mode).ok().map(u64::from))?;
+    match mode {
+        1 => Some("custom_curve"),
+        2 => Some("auto"),
+        _ => None,
+    }
 }
 
 async fn cmd_profile_cycle() -> anyhow::Result<()> {
@@ -2867,6 +2909,11 @@ mod tests {
                 ["availability"],
             "available"
         );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&report).unwrap()["primary"]["cpu"]
+                ["thermal_throttling_status"],
+            "unavailable"
+        );
         assert!(report.contains("redacted hardware path"));
         assert!(!report.contains("private-serial-123"));
         assert!(!report.contains("/sys/devices"));
@@ -2918,10 +2965,17 @@ mod tests {
                 dbus_keys::FAN_INFO_CONTROLLABLE_KEY.into(),
                 OwnedValue::from(false),
             ),
+            (
+                dbus_keys::FAN_INFO_CURVE_READBACK_KEY.into(),
+                owned(HashMap::from([(
+                    dbus_keys::fan_curves::ENABLE_MODE.to_string(),
+                    OwnedValue::from(2_u64),
+                )])),
+            ),
         ]);
         let mut state = HashMap::new();
         state.insert(dbus_keys::FAN_INFOS_KEY.into(), owned(vec![fan]));
-        state.insert("mode".into(), owned("auto"));
+        state.insert("mode".into(), owned("read_only"));
         state.insert(
             dbus_keys::fan_guardian::AVAILABLE.into(),
             OwnedValue::from(true),
@@ -2936,10 +2990,16 @@ mod tests {
         );
         let mut report = serde_json::json!({});
         thermal_report_add_fan_state(&mut report, &state);
-        assert_eq!(report["cooling"]["driver_reported_mode"], "auto");
+        assert_eq!(report["cooling"]["control_access_mode"], "read_only");
+        assert_eq!(report["cooling"]["driver_reported_mode"], "read_only");
+        assert_eq!(report["cooling"]["driver_reported_mode_deprecated"], true);
         assert_eq!(report["cooling"]["firmware_state_confirmed"], false);
         assert_eq!(report["cooling"]["guardian"]["recovery_armed"], false);
         assert_eq!(report["cooling"]["recognized_fans"][0]["rpm"], 0);
+        assert_eq!(
+            report["cooling"]["recognized_fans"][0]["driver_reported_mode"],
+            "auto"
+        );
         assert_eq!(
             report["cooling"]["recognized_fans"][0]["control_eligible"],
             false

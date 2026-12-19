@@ -740,6 +740,7 @@ impl<T: Clone + PartialEq> EditableDraft<T> {
 struct DaemonIdentity {
     api_version: Option<u32>,
     package_version: Option<String>,
+    build_id: Option<String>,
     connected: bool,
     compatible: bool,
     detail: String,
@@ -750,6 +751,7 @@ impl DaemonIdentity {
         Self {
             api_version: None,
             package_version: None,
+            build_id: None,
             connected: false,
             compatible: false,
             detail: "Checking the session service identity…".to_string(),
@@ -760,6 +762,7 @@ impl DaemonIdentity {
         Self {
             api_version: None,
             package_version: None,
+            build_id: None,
             connected: true,
             compatible: false,
             detail: format!(
@@ -772,6 +775,7 @@ impl DaemonIdentity {
         Self {
             api_version: None,
             package_version: None,
+            build_id: None,
             connected: false,
             compatible: false,
             detail: format!("The session service could not be reached ({error})."),
@@ -3434,6 +3438,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let gpu_page_current_mode = pref_value_row(&gpu_state_group, "supergfxd · GPU Modes", false);
     let gpu_page_switch_hint = pref_value_row(&gpu_state_group, "Switch Hint", false);
     let gpu_page_telemetry_provider = pref_value_row(&gpu_state_group, "NVIDIA Telemetry", false);
+    let gpu_thermal_throttling = pref_value_row(&gpu_state_group, "Thermal throttling", false);
+    gpu_thermal_throttling.set_text("Unavailable · no supported driver source");
     gpu_page_current_profile.set_text("Checking support...");
     gpu_page_current_mode.set_text("Checking support...");
     gpu_page_switch_hint.set_text("Checking support...");
@@ -3698,7 +3704,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let (setup_kbd_support_row, setup_kbd_support_value) =
         setup_pref_row(&setup_hardware_group, "Keyboard lighting");
     let (setup_rgb_support_row, setup_rgb_support_value) =
-        setup_pref_row(&setup_hardware_group, "Keyboard RGB");
+        setup_pref_row(&setup_hardware_group, "Keyboard RGB writes");
     let (setup_aura_hid_row, setup_aura_hid_value) =
         setup_pref_row(&setup_hardware_group, "Aura HID");
     let (setup_lighting_service_row, setup_lighting_service_value) =
@@ -4010,6 +4016,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         .build();
     let about_binary = pref_value_row(&about_app_group, "Binary", false);
     let about_license = pref_value_row(&about_app_group, "License", false);
+    let about_build_identity = pref_value_row(&about_app_group, "UI build identity", false);
+    about_build_identity.set_text(env!("ROG_HELPER_BUILD_ID"));
     let about_dbus = pref_value_row(&about_app_group, "Session DBus API", true);
     about_page.append(&about_app_group);
 
@@ -6159,7 +6167,7 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let fan_boost_5 = gtk::Button::with_label("5 min");
     let fan_boost_10 = gtk::Button::with_label("10 min");
     let fan_boost_15 = gtk::Button::with_label("15 min");
-    let fan_stop_boost = gtk::Button::with_label("Stop");
+    let fan_stop_boost = gtk::Button::with_label("Recover boost");
     for button in [&fan_boost_5, &fan_boost_10, &fan_boost_15, &fan_stop_boost] {
         style_apply_button(button);
         button.set_sensitive(false);
@@ -6188,10 +6196,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         let shared = shared.clone();
         fan_stop_boost.connect_clicked(move |_| {
             if let Ok(mut st) = shared.lock() {
-                st.pending_fan_action = Some(PendingFanAction::Auto {
-                    fan_id: String::new(),
-                });
-                st.action_error = None;
+                if fan_boost_recovery_available(&st.fan_state) {
+                    st.pending_fan_action = Some(PendingFanAction::Auto {
+                        fan_id: String::new(),
+                    });
+                    st.action_error = None;
+                }
             }
         });
     }
@@ -6199,12 +6209,18 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let fan_auto_button = gtk::Button::with_label("Return to Auto");
     style_apply_button(&fan_auto_button);
     fan_auto_button.set_tooltip_text(Some(
-        "Routine Auto requests send no reset command only when CPU, GPU, and Mid all report Auto. Otherwise this kernel operation is restricted because it can reapply a global thermal profile. Marker-scoped emergency recovery remains available.",
+        "Emergency recovery is available only while the Guardian reports an armed recovery marker.",
     ));
+    let fan_auto_status_label = gtk::Label::new(Some(
+        "Routine Auto requests are disabled. Guardian recovery is marker-scoped.",
+    ));
+    fan_auto_status_label.set_xalign(0.0);
+    fan_auto_status_label.set_wrap(true);
     let fan_copy_diag_button = gtk::Button::with_label("Copy fan diagnostics");
     style_apply_button(&fan_copy_diag_button);
     let fans_action_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     style_inline_control_box(&fans_action_box);
+    fans_action_box.append(&fan_auto_status_label);
     fans_action_box.append(&fan_auto_button);
     fans_action_box.append(&fan_copy_diag_button);
     let fan_rows = build_fan_action_rows(
@@ -6220,10 +6236,16 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         let shared = shared.clone();
         fan_auto_button.connect_clicked(move |_| {
             if let Ok(mut st) = shared.lock() {
-                st.pending_fan_action = Some(PendingFanAction::Auto {
-                    fan_id: String::new(),
-                });
-                st.action_error = None;
+                if fan_auto_action_available(
+                    &st.fan_state.fans,
+                    None,
+                    st.fan_state.guardian_status.as_ref(),
+                ) {
+                    st.pending_fan_action = Some(PendingFanAction::Auto {
+                        fan_id: String::new(),
+                    });
+                    st.action_error = None;
+                }
             }
         });
     }
@@ -7218,7 +7240,13 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
     let fan_animation_last = std::rc::Rc::new(std::cell::RefCell::new(SystemTime::now()));
     {
         let fan_animation_last = fan_animation_last.clone();
-        glib::timeout_add_local(Duration::from_millis(50), move || {
+        let window = win.clone();
+        let stack = stack.clone();
+        glib::timeout_add_local(Duration::from_millis(100), move || {
+            if !window.is_mapped() || stack.visible_child_name().as_deref() != Some("fans") {
+                *fan_animation_last.borrow_mut() = SystemTime::now();
+                return glib::ControlFlow::Continue;
+            }
             let now = SystemTime::now();
             let delta = now
                 .duration_since(*fan_animation_last.borrow())
@@ -7265,6 +7293,25 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         });
     }
     glib::timeout_add_local(Duration::from_millis(250), move || {
+        let layout_changed = (dash.width() > 0
+            && last_dashboard_layout.get() != Some(dashboard_layout(dash.width())))
+            || (fans_root.width() > 0
+                && last_fan_layout.get() != Some(fan_layout(fans_root.width())));
+        let pending_ui_work = shared_clone
+            .lock()
+            .map(|state| {
+                state.quit
+                    || state.show_window
+                    || state.hide_window
+                    || state.pending_tray_navigation.is_some()
+                    || state.pending_toast.is_some()
+                    || state.pending_open_link.is_some()
+                    || last_rendered_revision.get() != Some(state.render_revision)
+            })
+            .unwrap_or(true);
+        if !pending_ui_work && !layout_changed {
+            return glib::ControlFlow::Continue;
+        }
         let (
             telemetry,
             storage,
@@ -7967,7 +8014,10 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         let lighting_access =
             lighting_privileged_access_state(privileged_status.as_ref(), lighting.as_ref(), &caps);
         setup_lighting_value.set_text(match lighting_access {
-            AccessUiState::Available | AccessUiState::NotRequired => "Writable",
+            AccessUiState::Available => "Writable",
+            AccessUiState::AvailableWithAdministrator => "Authentication on Apply",
+            AccessUiState::Authorized => "Authorized",
+            AccessUiState::NotRequired => "Not required",
             _ => lighting_access.label(),
         });
         set_setup_value_status(&setup_lighting_value, lighting_access.css_class());
@@ -8008,13 +8058,15 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         if daemon_identity.compatible {
             setup_daemon_value.set_text("Connected");
             setup_daemon_row.set_subtitle(&format!(
-                "Session API v{} · service {} · UI {}",
+                "Session API v{} · service {} build {} · UI {} build {}",
                 daemon_identity.api_version.unwrap_or_default(),
                 daemon_identity
                     .package_version
                     .as_deref()
                     .unwrap_or("unknown"),
-                env!("CARGO_PKG_VERSION")
+                daemon_identity.build_id.as_deref().unwrap_or("unknown"),
+                env!("CARGO_PKG_VERSION"),
+                env!("ROG_HELPER_BUILD_ID")
             ));
         } else if daemon_identity.is_stale() {
             setup_daemon_value.set_text("Restart needed");
@@ -8079,7 +8131,11 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         if let Some(lighting) = lighting.as_ref() {
             let rgb_hardware_supported = lighting_rgb_hardware_supported(lighting);
             setup_rgb_support_value.set_text(if rgb_hardware_supported {
-                "Available"
+                if native_rgb_validation_required(lighting) {
+                    "Detected · writes blocked pending physical validation"
+                } else {
+                    "Available"
+                }
             } else {
                 "Unsupported"
             });
@@ -8228,11 +8284,8 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             );
         }
 
-        let asusd_available =
-            caps.profile_access.is_available() || caps.charge_limit_access.is_available();
-        let asusd_missing = [caps.profile_access.status, caps.charge_limit_access.status]
-            .into_iter()
-            .any(|status| status == FeatureAccessState::MissingBackend);
+        let asusd_available = caps.profile_access.is_available();
+        let asusd_missing = caps.profile_access.status == FeatureAccessState::MissingBackend;
         if asusd_available {
             set_dashboard_status(
                 &health_asusd_indicator,
@@ -8283,6 +8336,12 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             .iter()
             .filter(|control| control.status.is_writable())
             .count();
+        let cpu_auth_required = cpu_caps.control_access.iter().any(|control| {
+            matches!(
+                control.status,
+                CpuAccessState::AuthorizationRequired | CpuAccessState::AuthorizationDenied
+            )
+        });
         if writable_cpu_controls > 0 {
             set_dashboard_status(
                 &health_cpu_indicator,
@@ -8294,36 +8353,24 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             set_dashboard_status(
                 &health_cpu_indicator,
                 &health_cpu,
-                "Read-only",
-                "status-info",
+                if cpu_auth_required {
+                    "Authentication on Apply"
+                } else {
+                    "Read-only"
+                },
+                if cpu_auth_required {
+                    "status-warning"
+                } else {
+                    "status-info"
+                },
             );
         }
-        match caps.kbd_backlight_access.status {
-            FeatureAccessState::Available => set_dashboard_status(
-                &health_lighting_indicator,
-                &health_lighting,
-                "Available",
-                "status-ok",
-            ),
-            FeatureAccessState::PermissionDenied => set_dashboard_status(
-                &health_lighting_indicator,
-                &health_lighting,
-                "Read-only",
-                "status-info",
-            ),
-            FeatureAccessState::MissingBackend => set_dashboard_status(
-                &health_lighting_indicator,
-                &health_lighting,
-                "Missing backend",
-                "status-warning",
-            ),
-            _ => set_dashboard_status(
-                &health_lighting_indicator,
-                &health_lighting,
-                "Unavailable",
-                "status-info",
-            ),
-        }
+        set_dashboard_status(
+            &health_lighting_indicator,
+            &health_lighting,
+            lighting_access.label(),
+            lighting_access.css_class(),
+        );
         if fan_state.caps.has_individual_fan_control {
             set_dashboard_status(
                 &health_fans_indicator,
@@ -8372,8 +8419,15 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         diag_capability_gpu.set_text(&feature_value_label(&caps.gpu_mode_access));
         diag_capability_charge.set_text(&feature_value_label(&caps.charge_limit_access));
         diag_capability_lighting.set_text(&feature_value_label(&caps.kbd_backlight_access));
-        diag_permission_cpu.set_text(&format!("{writable_cpu_controls} writable controls"));
-        diag_permission_lighting.set_text(&feature_value_label(&caps.kbd_backlight_access));
+        let cpu_permission_text = if writable_cpu_controls > 0 {
+            format!("{writable_cpu_controls} directly writable controls")
+        } else if cpu_auth_required {
+            "Authentication on Apply".to_string()
+        } else {
+            "Read-only".to_string()
+        };
+        diag_permission_cpu.set_text(&cpu_permission_text);
+        diag_permission_lighting.set_text(lighting_access.label());
         diag_permission_fans.set_text(if fan_state.caps.has_individual_fan_control {
             "Available"
         } else {
@@ -8475,12 +8529,15 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
         fan_boost_5.set_sensitive(fan_state.caps.has_fan_boost);
         fan_boost_10.set_sensitive(fan_state.caps.has_fan_boost);
         fan_boost_15.set_sensitive(fan_state.caps.has_fan_boost);
-        fan_stop_boost.set_sensitive(matches!(fan_state.mode, FanControlMode::FullSpeedBoost));
-        fan_auto_button.set_sensitive(fan_auto_action_available(
-            &fan_state.fans,
-            None,
-            fan_state.guardian_status.as_ref(),
-        ));
+        let boost_recovery_available = fan_boost_recovery_available(&fan_state);
+        fan_stop_boost.set_sensitive(boost_recovery_available);
+        fan_stop_boost.set_visible(boost_recovery_available);
+        let emergency_recovery_available =
+            fan_auto_action_available(&fan_state.fans, None, fan_state.guardian_status.as_ref());
+        fan_auto_button.set_sensitive(emergency_recovery_available);
+        fan_auto_button.set_visible(emergency_recovery_available);
+        fan_auto_status_label.set_visible(!emergency_recovery_available);
+        fan_auto_status_label.set_text(fan_auto_status_text(&fan_state));
         fan_mode_combo.set_sensitive(
             fan_state.caps.has_fan_manual_percent
                 || fan_state.caps.fan_curve_writable
@@ -8495,15 +8552,19 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
             button.set_sensitive(selected_editable && !curve_apply_in_progress);
         }
         curve_import.set_sensitive(selected_fan.is_some_and(fan_curve_import_available));
-        curve_auto.set_sensitive(
-            !curve_apply_in_progress
-                && selected_fan.is_some_and(fan_auto_recovery_available)
-                && fan_auto_action_available(
-                    &fan_state.fans,
-                    selected_id.as_deref(),
-                    fan_state.guardian_status.as_ref(),
-                ),
-        );
+        let curve_recovery_available = !curve_apply_in_progress
+            && selected_fan.is_some_and(fan_auto_recovery_available)
+            && fan_auto_action_available(
+                &fan_state.fans,
+                selected_id.as_deref(),
+                fan_state.guardian_status.as_ref(),
+            );
+        curve_auto.set_sensitive(curve_recovery_available);
+        curve_auto.set_visible(curve_recovery_available);
+        curve_auto.set_label("Emergency recovery");
+        curve_auto.set_tooltip_text(Some(
+            "Available only while the Guardian reports an armed recovery marker.",
+        ));
         curve_apply.set_sensitive(fan_curve_apply_enabled(
             selected_writable && !curve_apply_in_progress,
             curve_dirty.get(),
@@ -8820,15 +8881,32 @@ fn build_ui(app: &adw::Application, start_minimized_from_cli: bool) {
                     row.set_activatable(false);
                     thermal_diagnostics_list.append(&row);
                 } else {
-                    for event in t.thermal_diagnostics.iter().rev().take(20) {
-                        let row = adw::ActionRow::new();
-                        row.set_title(&event.explanation);
-                        row.set_subtitle(&format!(
-                            "{} · {} · {} · {}",
-                            event.severity, event.source, event.evidence, event.limitations
-                        ));
-                        row.set_activatable(false);
-                        thermal_diagnostics_list.append(&row);
+                    for group in group_recent_thermal_diagnostics(&t.thermal_diagnostics, 20) {
+                        let latest = &group[0];
+                        let expander = gtk::Expander::new(Some(&format!(
+                            "{} · {} observation{}",
+                            latest.explanation,
+                            group.len(),
+                            if group.len() == 1 { "" } else { "s" }
+                        )));
+                        let details = gtk::ListBox::new();
+                        details.set_selection_mode(gtk::SelectionMode::None);
+                        details.add_css_class("boxed-list");
+                        for event in &group {
+                            let row = adw::ActionRow::new();
+                            row.set_title(&format!(
+                                "Observed at monotonic {} ms · {}",
+                                event.timestamp_ms, event.severity
+                            ));
+                            row.set_subtitle(&format!(
+                                "{} · {} · {}",
+                                event.source, event.evidence, event.limitations
+                            ));
+                            row.set_activatable(false);
+                            details.append(&row);
+                        }
+                        expander.set_child(Some(&details));
+                        thermal_diagnostics_list.append(&expander);
                     }
                 }
                 *rendered_thermal_diagnostics.borrow_mut() = t.thermal_diagnostics.clone();
@@ -11359,7 +11437,11 @@ async fn fetch_daemon_identity() -> Result<DaemonIdentity, String> {
         .get_daemon_info()
         .await
         .map_err(|error| format!("daemon GetDaemonInfo failed: {error}"))?;
-    Ok(daemon_identity_from_dbus(&map, env!("CARGO_PKG_VERSION")))
+    Ok(daemon_identity_from_dbus(
+        &map,
+        env!("CARGO_PKG_VERSION"),
+        env!("ROG_HELPER_BUILD_ID"),
+    ))
 }
 
 async fn fetch_setup_assistant_report() -> Result<String, String> {
@@ -13031,9 +13113,28 @@ fn thermal_sensor_rows(
             "No kernel temperature sensors discovered.".into(),
         )];
     }
-    sensors
-        .iter()
-        .take(128)
+    let mut ordered = sensors.iter().take(128).collect::<Vec<_>>();
+    ordered.sort_by(|left, right| {
+        let left_core = left
+            .original_label
+            .strip_prefix("Core ")
+            .and_then(|label| label.parse::<u32>().ok());
+        let right_core = right
+            .original_label
+            .strip_prefix("Core ")
+            .and_then(|label| label.parse::<u32>().ok());
+        left.provider
+            .cmp(&right.provider)
+            .then_with(|| left.component.cmp(&right.component))
+            .then_with(|| match (left_core, right_core) {
+                (Some(left), Some(right)) => left.cmp(&right),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => left.original_label.cmp(&right.original_label),
+            })
+    });
+    ordered
+        .into_iter()
         .map(|sensor| {
             let reading = sensor
                 .value
@@ -13136,7 +13237,7 @@ fn thermal_history_stats_text(histories: &[ThermalHistorySnapshot], range_second
                 .filter(|stats| stats.sample_count > 0 || stats.unavailable_count > 0)
             {
                 format!(
-                    "selected {range_seconds}s min {} · max {} · avg {} · {} samples · {} unavailable",
+                    "min {} · max {} · avg {} · {} samples · {} missing",
                     stats.minimum.map(|value| format!("{value:.1} {unit}")).unwrap_or_else(|| "—".into()),
                     stats.maximum.map(|value| format!("{value:.1} {unit}")).unwrap_or_else(|| "—".into()),
                     stats.average.map(|value| format!("{value:.1} {unit}")).unwrap_or_else(|| "—".into()),
@@ -13147,7 +13248,7 @@ fn thermal_history_stats_text(histories: &[ThermalHistorySnapshot], range_second
                 "selected-window stats unavailable".into()
             } else {
                 format!(
-                    "selected {range_seconds}s chart points min {:.1} {unit} · max {:.1} {unit} · avg {:.1} {unit}",
+                    "chart points min {:.1} {unit} · max {:.1} {unit} · avg {:.1} {unit}",
                     values.iter().copied().reduce(f32::min).unwrap_or_default(),
                     values.iter().copied().reduce(f32::max).unwrap_or_default(),
                     values.iter().map(|value| f64::from(*value)).sum::<f64>()
@@ -13155,7 +13256,7 @@ fn thermal_history_stats_text(histories: &[ThermalHistorySnapshot], range_second
                 )
             };
             format!(
-                "{}: session min {} · max {} · avg {} · {} samples · {} unavailable; {window_stats}",
+                "{}\nSession · min {} · max {} · avg {} · {} samples · {} missing\nSelected {range_seconds}s · {window_stats}",
                 thermal_history_label(&history.sensor_id),
                 history.stats.minimum.map(|value| format!("{value:.1} {unit}")).unwrap_or_else(|| "—".into()),
                 history.stats.maximum.map(|value| format!("{value:.1} {unit}")).unwrap_or_else(|| "—".into()),
@@ -13177,6 +13278,23 @@ fn thermal_history_label(sensor_id: &str) -> &str {
         "fan.rpm.asus-wmi:mid" => "Mid fan",
         _ => sensor_id,
     }
+}
+
+fn group_recent_thermal_diagnostics(
+    events: &[ThermalDiagnosticEvent],
+    limit: usize,
+) -> Vec<Vec<ThermalDiagnosticEvent>> {
+    let mut groups: Vec<Vec<ThermalDiagnosticEvent>> = Vec::new();
+    for event in events.iter().rev().take(limit) {
+        if let Some(group) = groups.iter_mut().find(|group| {
+            group[0].source == event.source && group[0].explanation == event.explanation
+        }) {
+            group.push(event.clone());
+        } else {
+            groups.push(vec![event.clone()]);
+        }
+    }
+    groups
 }
 
 fn gpu_history_has_finite_samples(temperatures: &[f32], utilization: &[f32]) -> bool {
@@ -17099,41 +17217,53 @@ fn privileged_status_from_dbus(map: &HashMap<String, OwnedValue>) -> PrivilegedS
 fn daemon_identity_from_dbus(
     map: &HashMap<String, OwnedValue>,
     expected_package_version: &str,
+    expected_build_id: &str,
 ) -> DaemonIdentity {
     let api_version = map
         .get(dbus_keys::daemon_info::API_VERSION)
         .and_then(u64_from_value)
         .and_then(|value| u32::try_from(value).ok());
     let package_version = dbus_decode::string(map, dbus_keys::daemon_info::PACKAGE_VERSION);
+    let build_id = dbus_decode::string(map, dbus_keys::daemon_info::BUILD_ID);
     let contract = rog_core::DaemonApiInfo::from_wire_fields(
         map.get(dbus_keys::daemon_info::API_VERSION)
             .and_then(u64_from_value),
         package_version.clone(),
+        build_id.clone(),
     );
-    let compatible = contract.is_some_and(|info| {
-        info.is_compatible_with(dbus_keys::DAEMON_API_VERSION, expected_package_version)
-    });
+    let compatible = expected_build_id != "unknown"
+        && contract.is_some_and(|info| {
+            info.is_compatible_with(
+                dbus_keys::DAEMON_API_VERSION,
+                expected_package_version,
+                expected_build_id,
+            ) && info.build_id != "unknown"
+        });
     let detail = if compatible {
         format!(
-            "Session API v{} and service version {} match this application.",
+            "Session API v{} · service {} · build {} match this application.",
             dbus_keys::DAEMON_API_VERSION,
-            expected_package_version
+            expected_package_version,
+            expected_build_id
         )
     } else {
         format!(
-            "ROG Helper was updated, but the running session service reports API {} and version {} (expected API {} and version {}).",
+            "The running session service does not match this UI. It reports API {}, version {}, build {} (expected API {}, version {}, build {}). Restart the user session service after checking the recovery state.",
             api_version
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| "unknown".to_string()),
             package_version.as_deref().unwrap_or("unknown"),
+            build_id.as_deref().unwrap_or("unknown"),
             dbus_keys::DAEMON_API_VERSION,
-            expected_package_version
+            expected_package_version,
+            expected_build_id
         )
     };
 
     DaemonIdentity {
         api_version,
         package_version,
+        build_id,
         connected: true,
         compatible,
         detail,
@@ -17555,6 +17685,23 @@ fn fan_auto_recovery_available(fan: &FanInfo) -> bool {
     fan.supports_auto && fan.fan_write_policy.recovery_available
 }
 
+fn fan_auto_status_text(state: &FanState) -> &'static str {
+    let Some(guardian) = state
+        .guardian_status
+        .as_ref()
+        .filter(|status| status.available)
+    else {
+        return "Recovery status is unavailable. Auto actions are disabled.";
+    };
+    if guardian.recovery_armed {
+        return "Guardian recovery is armed, but no verified Auto recovery channel is available.";
+    }
+    if rog_core::asus_auto_request_is_reported_noop(&state.fans, None) {
+        return "Driver reports Auto for all recognized channels. Firmware state is unverified, and no routine Auto action is needed.";
+    }
+    "Routine Auto actions are disabled. Emergency recovery is marker-scoped."
+}
+
 fn fan_auto_action_available(
     fans: &[FanInfo],
     target: Option<&str>,
@@ -17563,16 +17710,21 @@ fn fan_auto_action_available(
     let Some(guardian) = guardian.filter(|status| status.available) else {
         return false;
     };
-    if guardian.recovery_armed {
-        return target.map_or_else(
-            || fans.iter().any(fan_auto_recovery_available),
-            |id| {
-                fans.iter()
-                    .any(|fan| fan.id == id && fan_auto_recovery_available(fan))
-            },
-        );
+    if !guardian.recovery_armed || guardian.state != "recovery_required" {
+        return false;
     }
-    rog_core::asus_auto_request_is_reported_noop(fans, target)
+    target.map_or_else(
+        || fans.iter().any(fan_auto_recovery_available),
+        |id| {
+            fans.iter()
+                .any(|fan| fan.id == id && fan_auto_recovery_available(fan))
+        },
+    )
+}
+
+fn fan_boost_recovery_available(state: &FanState) -> bool {
+    matches!(state.mode, FanControlMode::FullSpeedBoost)
+        && fan_auto_action_available(&state.fans, None, state.guardian_status.as_ref())
 }
 
 fn fan_curve_tab_available(fans: &[FanInfo], fan_id: &str) -> bool {
@@ -19414,8 +19566,8 @@ mod tests {
     }
 
     #[test]
-    fn routine_auto_gui_gate_requires_complete_reported_auto_or_armed_recovery() {
-        let mut fans = ["asus-wmi:cpu", "asus-wmi:gpu", "asus-wmi:mid"]
+    fn auto_gui_action_is_limited_to_armed_marker_recovery() {
+        let fans = ["asus-wmi:cpu", "asus-wmi:gpu", "asus-wmi:mid"]
             .into_iter()
             .enumerate()
             .map(|(index, id)| {
@@ -19459,20 +19611,15 @@ mod tests {
             recovery_attempts: 0,
             last_recovery_result: "not_run".to_string(),
         };
-        assert!(fan_auto_action_available(
-            &fans,
-            Some("asus-wmi:cpu"),
-            Some(&guardian)
-        ));
-        fans[2].curve_readback.as_mut().unwrap().enable_mode = 1;
         assert!(!fan_auto_action_available(
             &fans,
             Some("asus-wmi:cpu"),
             Some(&guardian)
         ));
         let armed = rog_core::FanGuardianStatus {
+            state: "recovery_required".to_string(),
             recovery_armed: true,
-            ..guardian
+            ..guardian.clone()
         };
         assert!(fan_auto_action_available(
             &fans,
@@ -19481,9 +19628,46 @@ mod tests {
         ));
         assert!(!fan_auto_action_available(
             &fans,
+            Some("unknown"),
+            Some(&armed)
+        ));
+        let conflicting = rog_core::FanGuardianStatus {
+            state: "unarmed".to_string(),
+            ..armed.clone()
+        };
+        assert!(!fan_auto_action_available(
+            &fans,
+            Some("asus-wmi:cpu"),
+            Some(&conflicting)
+        ));
+        assert!(!fan_auto_action_available(
+            &fans,
             Some("asus-wmi:cpu"),
             None
         ));
+        let state = FanState {
+            fans: fans.clone(),
+            guardian_status: Some(guardian),
+            ..FanState::from_fans(Vec::new())
+        };
+        assert!(fan_auto_status_text(&state).contains("Firmware state is unverified"));
+        let mut boost = FanState {
+            fans,
+            guardian_status: Some(armed),
+            mode: FanControlMode::FullSpeedBoost,
+            ..FanState::from_fans(Vec::new())
+        };
+        assert!(fan_boost_recovery_available(&boost));
+        boost.guardian_status = None;
+        assert!(!fan_boost_recovery_available(&boost));
+        boost.guardian_status = Some(rog_core::FanGuardianStatus {
+            available: true,
+            state: "unarmed".to_string(),
+            recovery_armed: false,
+            recovery_attempts: 0,
+            last_recovery_result: "not_run".to_string(),
+        });
+        assert!(!fan_boost_recovery_available(&boost));
     }
 
     #[test]
@@ -19954,17 +20138,30 @@ mod tests {
             dbus_keys::daemon_info::PACKAGE_VERSION.to_string(),
             ov("0.3.0".to_string()),
         );
+        map.insert(
+            dbus_keys::daemon_info::BUILD_ID.to_string(),
+            ov("build-a".to_string()),
+        );
 
-        let matching = daemon_identity_from_dbus(&map, "0.3.0");
+        let matching = daemon_identity_from_dbus(&map, "0.3.0", "build-a");
         assert!(matching.connected);
         assert!(matching.compatible);
         assert!(!matching.is_stale());
 
-        let stale = daemon_identity_from_dbus(&map, "0.4.0");
+        let stale = daemon_identity_from_dbus(&map, "0.4.0", "build-a");
         assert!(stale.connected);
         assert!(!stale.compatible);
         assert!(stale.is_stale());
         assert!(stale.detail.contains("Restart") || stale.detail.contains("running session"));
+
+        let stale_same_public_version = daemon_identity_from_dbus(&map, "0.3.0", "build-b");
+        assert!(!stale_same_public_version.compatible);
+        assert!(stale_same_public_version.is_stale());
+
+        map.remove(dbus_keys::daemon_info::BUILD_ID);
+        let legacy_identity = daemon_identity_from_dbus(&map, "0.3.0", "build-a");
+        assert!(!legacy_identity.compatible);
+        assert!(legacy_identity.is_stale());
     }
 
     #[test]
@@ -19973,36 +20170,44 @@ mod tests {
             dbus_keys::daemon_info::PACKAGE_VERSION.to_string(),
             ov("0.4.0".to_string()),
         )]);
-        assert!(!daemon_identity_from_dbus(&map, "0.4.0").compatible);
+        assert!(!daemon_identity_from_dbus(&map, "0.4.0", "build-a").compatible);
 
         map.insert(
             dbus_keys::daemon_info::API_VERSION.to_string(),
             ov("1".to_string()),
         );
-        assert!(!daemon_identity_from_dbus(&map, "0.4.0").compatible);
+        assert!(!daemon_identity_from_dbus(&map, "0.4.0", "build-a").compatible);
 
         map.remove(dbus_keys::daemon_info::PACKAGE_VERSION);
         map.insert(
             dbus_keys::daemon_info::API_VERSION.to_string(),
             OwnedValue::from(u64::from(dbus_keys::DAEMON_API_VERSION)),
         );
-        assert!(!daemon_identity_from_dbus(&map, "0.4.0").compatible);
+        assert!(!daemon_identity_from_dbus(&map, "0.4.0", "build-a").compatible);
 
         map.insert(
             dbus_keys::daemon_info::PACKAGE_VERSION.to_string(),
             ov("0.4.0".to_string()),
         );
         map.insert(
+            dbus_keys::daemon_info::BUILD_ID.to_string(),
+            ov("build-a".to_string()),
+        );
+        map.insert(
             dbus_keys::daemon_info::API_VERSION.to_string(),
             OwnedValue::from(u64::from(dbus_keys::DAEMON_API_VERSION + 1)),
         );
-        assert!(!daemon_identity_from_dbus(&map, "0.4.0").compatible);
+        assert!(!daemon_identity_from_dbus(&map, "0.4.0", "build-a").compatible);
         map.insert(
             dbus_keys::daemon_info::API_VERSION.to_string(),
             OwnedValue::from(u64::from(dbus_keys::DAEMON_API_VERSION)),
         );
+        map.insert(
+            dbus_keys::daemon_info::BUILD_ID.to_string(),
+            ov("build-a".to_string()),
+        );
         map.insert("future_optional_field".to_string(), ov(true));
-        assert!(daemon_identity_from_dbus(&map, "0.4.0").compatible);
+        assert!(daemon_identity_from_dbus(&map, "0.4.0", "build-a").compatible);
     }
 
     #[test]
@@ -20010,6 +20215,7 @@ mod tests {
         let daemon = DaemonIdentity {
             api_version: Some(dbus_keys::DAEMON_API_VERSION),
             package_version: Some("0.3.0".to_string()),
+            build_id: Some("build-a".to_string()),
             connected: true,
             compatible: true,
             detail: "ready".to_string(),
@@ -21033,6 +21239,35 @@ mod tests {
     }
 
     #[test]
+    fn advanced_sensor_rows_group_providers_and_sort_core_labels_numerically() {
+        let sensor = |label: &str, provider: &str| ThermalSensor {
+            id: format!("{provider}:{label}"),
+            original_label: label.into(),
+            name: label.into(),
+            component: "cpu".into(),
+            value: Some(50.0),
+            unit: "°C".into(),
+            provider: provider.into(),
+            collected_at_ms: 1,
+            last_successful_at_ms: Some(1),
+            hardware_sample_age_ms: None,
+            availability: "available".into(),
+            identity_confidence: "medium".into(),
+            diagnostic_reason: None,
+        };
+        let sensors = [
+            sensor("Core 10", "hwmon:coretemp"),
+            sensor("Core 2", "hwmon:coretemp"),
+            sensor("temp1", "thermal:acpi"),
+        ];
+        let rows = thermal_sensor_rows(&sensors, &[]);
+        assert_eq!(
+            rows.iter().map(|row| row.1.as_str()).collect::<Vec<_>>(),
+            ["Core 2", "Core 10", "temp1"]
+        );
+    }
+
+    #[test]
     fn thermal_history_range_selection_preserves_gaps() {
         let series = ThermalHistorySnapshot {
             sensor_id: "cpu.package".into(),
@@ -21069,8 +21304,31 @@ mod tests {
         let points = thermal_history_points(&histories, "cpu.package", 300);
         assert_eq!(points, histories[0].windows[0].points);
         let stats = thermal_history_stats_text(&histories, 300);
-        assert!(stats.contains("CPU: session min — · max — · avg —"));
-        assert!(stats.contains("selected 300s chart points"));
+        assert!(stats.contains("CPU\nSession · min — · max — · avg —"));
+        assert!(stats.contains("Selected 300s · chart points min 40.0 °C"));
+    }
+
+    #[test]
+    fn recent_thermal_diagnostics_group_recurrences_and_keep_each_observation() {
+        let event = |timestamp_ms, evidence: &str| ThermalDiagnosticEvent {
+            timestamp_ms,
+            source: "cpu.package".into(),
+            severity: "information".into(),
+            evidence: evidence.into(),
+            explanation: "A rising temperature trend was observed.".into(),
+            limitations: "Trend only.".into(),
+        };
+        let events = [
+            event(1, "rose 5 °C"),
+            event(2, "rose 7 °C"),
+            event(3, "rose 8 °C"),
+        ];
+        let groups = group_recent_thermal_diagnostics(&events, 20);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 3);
+        assert_eq!(groups[0][0].timestamp_ms, 3);
+        assert_eq!(groups[0][2].evidence, "rose 5 °C");
+        assert_eq!(group_recent_thermal_diagnostics(&events, 2)[0].len(), 2);
     }
 
     #[test]

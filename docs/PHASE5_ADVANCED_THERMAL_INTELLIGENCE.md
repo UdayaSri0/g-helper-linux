@@ -285,10 +285,22 @@ This acceptance found blockers that prevent integration into `Dev`:
 - The measured GUI CPU use is high and needs an isolated redraw/animation
   investigation.
 
-Focused fixes and regression tests are required before another candidate is
-accepted. Physical fan mapping and firmware behavior remain unverified. Gate C
-remains deferred. The detailed, redacted runtime evidence is kept outside the
-repository at the owner's Phase 5 acceptance directory.
+Corrective development is in progress on the existing feature branch. The
+current source changes remove temperature-only throttle labels, limit visible
+Auto actions to Guardian-armed recovery, separate CLI control access from
+per-channel driver readback, clarify CPU authorization and blocked RGB writes,
+and skip idle UI refresh work. The history graph now uses theme foreground
+colors and presents session and selected-window statistics on separate lines.
+These changes have not yet completed full workspace validation and are not a
+new accepted candidate. Physical fan mapping and firmware behavior remain
+unverified. Gate C remains deferred. The detailed, redacted runtime evidence
+is kept outside the repository at the owner's Phase 5 acceptance directory.
+
+The UI and session daemon now expose a source build identity in the additive
+`GetDaemonInfo` response. The UI treats missing or mismatched identity as a
+stale session service and asks the owner to check recovery state before using
+the existing service restart action. The privileged helper's running-process
+build identity and Debian package version are not yet reported independently.
 
 ## Known limitations and next steps
 
@@ -298,9 +310,21 @@ generic hwmon/ACPI readings unless established by an explicit source mapping.
 GPU hotspot, VRAM, vendor throttling, and ASUS platform sensor coverage are not
 added by these milestones. Role-specific RPM history uses only the exact
 verified ASUS semantic channels; other endpoints stay unidentified. Collection
-timestamps do not establish hardware sample age. Remaining work includes the
-CPU status correction, safe gating of Return to Auto, accurate CLI cooling-mode
-semantics, focused GUI resource investigation, accessible screenshots across
-themes/window sizes/ranges, privileged-helper process hash verification, and
-owner review of a corrected candidate. No physical thermal validation is
-implied.
+timestamps do not establish hardware sample age. Remaining corrective work
+includes measured before/after GUI profiling, privileged-helper build
+identity and process detection, full theme and narrow-window acceptance,
+privileged-helper process hash
+verification, and owner review of a corrected candidate. No physical thermal
+validation is implied.
+
+## Corrective fixture measurements
+
+On the owner's x86_64 Intel Core i7-14650HX system with kernel 7.3.0-15-generic,
+optimized test-profile fixture runs used five repeated batches. At checkpoint
+`480f3f8`, median Cairo history-graph draw time was 64.096 µs per draw, compared
+with 62.620 µs for the corrective source. Maximum-shape thermal D-Bus map decode
+was 6.893 ms per 100-row batch at the checkpoint and 6.353 ms for the corrective
+source. The decoder is unchanged, so these numbers show run-to-run fixture
+variation rather than an optimization claim. These fixtures do not measure
+whole-process CPU/RSS, GTK event-loop cost, hidden-window rendering, real D-Bus
+transport, GUI refresh work, live GPU power, or physical sensor effects.
