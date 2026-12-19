@@ -95,7 +95,7 @@ the existing D-Bus signatures remain the public source of truth. The privileged 
 its own version and is not part of the session API epoch.
 
 `DAEMON_API_VERSION` is a compatibility epoch, independent of the configuration-file version and
-privileged API version. `GetDaemonInfo` reports that epoch and the package version. Session API epoch 2 marks the fan safety-routing contract; clients must reject a v1 daemon rather than assume its Auto method has the guarded semantics. The bundled UI
+privileged API version. `GetDaemonInfo` reports that epoch, package version and build identity. Session API epoch 2 marks the fan safety-routing contract; clients must reject a v1 daemon rather than assume its Auto method has the guarded semantics. The bundled UI
 treats a missing, malformed, mismatched, or unsupported identity as stale and does not present the
 service as ready. Session API epoch 2 marks the fan safety-routing contract; clients must reject a v1
 daemon rather than assume its Auto method has the guarded semantics. Other clients can continue using unchanged method signatures during an additive
@@ -103,8 +103,8 @@ change and ignore unfamiliar map keys. Optional additive `a{sv}` fields do not c
 absent or wrongly typed values decode as unavailable, and absent capability fields never mean
 supported. Unknown fields must not be used to infer support or authorize a write.
 
-There is no general mixed-package negotiation for the bundled UI: its exact package-version check
-is a stale-process safety check. External clients that do not use `GetDaemonInfo` may continue to
+There is no general mixed-build negotiation for the bundled UI: its exact package-version and
+build-ID check is a stale-process safety check. External clients that do not use `GetDaemonInfo` may continue to
 use unchanged signatures, but that does not promise compatibility for an older bundled UI with a
 newer daemon.
 
@@ -215,9 +215,10 @@ A numeric zero is a valid fresh sample; consumers must not reuse it after the fr
 
 ### `GetDaemonInfo` Response
 
-The identity map contains `api_version` (`t`) and `package_version` (`s`). The UI compares both
-with its compiled contract before presenting the installation as ready. If an older but responsive
-daemon does not implement this method, or either value differs, Setup & Access offers a
+The identity map contains `api_version` (`t`), `package_version` (`s`) and `build_id` (`s`). The UI
+compares all three with its compiled contract before presenting the installation as ready. A
+missing build identity or a same-version build mismatch is stale. If an older but responsive
+daemon does not implement this method, or any value differs, Setup & Access offers a
 current-user `Restart Service` action. That action uses the user systemd manager; it does not run as
 root, request PolicyKit authorization, or replace session D-Bus activation.
 

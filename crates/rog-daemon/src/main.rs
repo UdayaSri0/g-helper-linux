@@ -5310,8 +5310,9 @@ fn component_results_to_dbus(outcomes: &[ComponentOutcome]) -> HashMap<String, O
 }
 
 fn daemon_info_to_dbus() -> HashMap<String, OwnedValue> {
-    let info = rog_core::DaemonApiInfo::current(env!("CARGO_PKG_VERSION"));
-    let (api_version, package_version) = info.to_wire_fields();
+    let info =
+        rog_core::DaemonApiInfo::current(env!("CARGO_PKG_VERSION"), env!("ROG_HELPER_BUILD_ID"));
+    let (api_version, package_version, build_id) = info.to_wire_fields();
     HashMap::from([
         (
             dbus_keys::daemon_info::API_VERSION.to_string(),
@@ -5321,6 +5322,7 @@ fn daemon_info_to_dbus() -> HashMap<String, OwnedValue> {
             dbus_keys::daemon_info::PACKAGE_VERSION.to_string(),
             ov(package_version),
         ),
+        (dbus_keys::daemon_info::BUILD_ID.to_string(), ov(build_id)),
     ])
 }
 
@@ -10296,10 +10298,10 @@ mod tests {
     }
 
     #[test]
-    fn daemon_identity_reports_workspace_api_and_package_version() {
+    fn daemon_identity_reports_workspace_api_package_and_build_identity() {
         let map = daemon_info_to_dbus();
 
-        assert_eq!(map.len(), 2);
+        assert_eq!(map.len(), 3);
         assert_eq!(
             map.get(dbus_keys::daemon_info::API_VERSION)
                 .and_then(|value| u64::try_from(value).ok()),
@@ -10309,17 +10311,26 @@ mod tests {
             value_as_str(&map, dbus_keys::daemon_info::PACKAGE_VERSION),
             env!("CARGO_PKG_VERSION")
         );
+        assert_eq!(
+            value_as_str(&map, dbus_keys::daemon_info::BUILD_ID),
+            env!("ROG_HELPER_BUILD_ID")
+        );
         let decoded = rog_core::DaemonApiInfo::from_wire_fields(
             map.get(dbus_keys::daemon_info::API_VERSION)
                 .and_then(|value| u64::try_from(value).ok()),
             map.get(dbus_keys::daemon_info::PACKAGE_VERSION)
                 .and_then(|value| <&str>::try_from(value).ok())
                 .map(str::to_owned),
+            map.get(dbus_keys::daemon_info::BUILD_ID)
+                .and_then(|value| <&str>::try_from(value).ok())
+                .map(str::to_owned),
         )
         .expect("daemon serializer must emit decodable identity fields");
-        assert!(
-            decoded.is_compatible_with(dbus_keys::DAEMON_API_VERSION, env!("CARGO_PKG_VERSION"))
-        );
+        assert!(decoded.is_compatible_with(
+            dbus_keys::DAEMON_API_VERSION,
+            env!("CARGO_PKG_VERSION"),
+            env!("ROG_HELPER_BUILD_ID")
+        ));
     }
 
     #[test]

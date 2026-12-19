@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 description = "Session DBus daemon for rog-helper"
+build = "build.rs"
 homepage.workspace = true
 license.workspace = true
 repository.workspace = true

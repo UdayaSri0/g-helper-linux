@@ -915,18 +915,33 @@ fn effective_frequency_range(
     Ok((target_min, target_max))
 }
 
-fn cpu_status(temp_c: Option<f32>, package_power_w: Option<f32>) -> Option<String> {
-    if let Some(temp) = temp_c {
-        if temp >= 95.0 {
-            return Some("Throttling".to_string());
+fn cpu_status(temp_c: Option<f32>, _package_power_w: Option<f32>) -> Option<String> {
+    Some(if temp_c.is_some() {
+        "Throttle status unavailable".to_string()
+    } else {
+        "Temperature unavailable".to_string()
+    })
+}
+
+#[cfg(test)]
+mod thermal_status_tests {
+    use super::cpu_status;
+
+    #[test]
+    fn temperature_and_power_do_not_claim_thermal_or_power_throttling() {
+        for temp in [Some(94.9), Some(95.0), Some(100.0)] {
+            for power in [None, Some(45.0), Some(120.0)] {
+                let status = cpu_status(temp, power).unwrap();
+                assert_eq!(status, "Throttle status unavailable");
+                assert!(!status.contains("Throttling"));
+                assert!(!status.contains("Power-limited"));
+            }
         }
+        assert_eq!(
+            cpu_status(None, None).as_deref(),
+            Some("Temperature unavailable")
+        );
     }
-    if let Some(p) = package_power_w {
-        if p >= 45.0 {
-            return Some("Power-limited".to_string());
-        }
-    }
-    Some("Normal".to_string())
 }
 
 fn detect_boost_path() -> Option<BoostPath> {
