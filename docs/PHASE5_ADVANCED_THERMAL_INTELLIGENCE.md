@@ -26,6 +26,31 @@ in a single boottime domain. Broad per-core/GPU vendor thermal intelligence and
 physical hardware validation remain deferred. Gate C remains deferred; issues
 #64 and #65 remain open.
 
+## Owner acceptance preflight
+
+The 2026-12-19 pre-install read-only preflight matched the recorded target
+identity and confirmed the installed Phase 4 package and its four executables
+match the retained rollback artifact. The Phase 5 candidate has a successful
+APT simulation with one package upgrade, no additional installs, removals, or
+other upgrades; its runtime dependency metadata and maintainer scripts match
+Phase 4. The existing provider reported temperatures and RPM telemetry, with
+driver-reported Auto on the three recognized ASUS fan channels. Public
+acceptance notes omit the specific readings and hardware identifiers.
+
+The session daemon and privileged helper were inactive. No UI or daemon process
+was running. A read-only probe found the system thermal manager active, while
+the checked fan-specific controller services were inactive; inspected PWM
+control files were root-owned and not writable by the desktop user. The user
+configuration file was present with owner-only permissions; its contents were
+not included in the report.
+
+The root-owned recovery marker could not be checked because non-interactive
+administrator authentication was unavailable. Since the privileged-status
+probe can activate an inactive helper, it was not called. Guardian runtime
+state and helper readiness are therefore unverified, and the installation
+approval gate remains blocked pending a fresh authenticated `MARKER_ABSENT`
+result. No installation, service activation, or hardware operation occurred.
+
 ## Architecture and safety
 
 The session daemon collects the inventory through `ThermalSensorProvider` in
