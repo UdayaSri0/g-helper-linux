@@ -2,15 +2,17 @@
 
 ## Status
 
-Phase 5 remains partial. Read-only sensor discovery, bounded daemon history,
-advisory diagnostics, a CPU/GPU Cooling history view, a daemon-backed thermal
-report, and default-off desktop thermal notifications are implemented.
+Phase 5 remains partial pending final software acceptance, package review, and
+owner acceptance. Read-only sensor discovery, bounded daemon history, advisory
+diagnostics, CPU/GPU and recognized fan RPM Cooling history, selectable
+additional temperature history, a daemon-backed thermal report, and default-off
+desktop notifications are implemented.
 Foundation hardening preserves last-success times through transient failures
 and brief disappearance, disambiguates duplicate identities, and keeps history
-in a single boottime domain. Full per-core/GPU thermal intelligence,
-user-selected additional history, fan RPM history, comprehensive native GUI
-acceptance, final package acceptance, and wider hardware validation remain
-partial or deferred. Gate C remains deferred; issues #64 and #65 remain open.
+in a single boottime domain. Broad per-core/GPU thermal intelligence,
+comprehensive native GUI acceptance, final package acceptance, and wider
+hardware validation remain partial or deferred. Gate C remains deferred;
+issues #64 and #65 remain open.
 
 ## Architecture and safety
 
@@ -39,7 +41,13 @@ belongs to the CPU, GPU, motherboard, memory, or another component.
 
 The session daemon owns one 1-second history update alongside the existing
 collection loop. It retains at most 16 sensor IDs and 3,600 points per ID in
-memory. CPU and GPU series are admitted and transmitted before optional series.
+memory. It records CPU/GPU temperatures, up to three verified ASUS CPU/GPU/Mid
+fan RPM channels, and up to three user-selected additional temperatures. Fan
+roles require a unique semantic `FanInfo` channel with `hardware_label`
+confidence; generic endpoint labels and enumeration order never assign roles.
+Zero RPM is an observation; unavailable RPM is a missing sample. CPU and GPU
+series are admitted and transmitted first, followed by verified fan roles and
+selected temperature IDs.
 Missing points are explicit, session statistics survive ring eviction, and a
 detected resume inserts a gap. Disappeared optional sensors receive one gap
 marker and may be evicted after an hour of inactivity to make room. A timestamp
@@ -49,9 +57,14 @@ wall-clock/NTP changes; no samples are synthesized for missed cycles. Session
 statistics are cumulative for the retained identity segment and differ from
 statistics computed over a selected chart window. Daemon restart clears all
 history.
-Telemetry exposes at most eight series, with 60 points for each of the 1-, 5-,
-15-, and 60-minute windows. Sensor IDs are limited to 128 bytes in the history
-engine. No history is written to disk.
+The existing limits remain 16 retained series, 3,600 samples per series, eight
+transmitted series, four windows, and 60 points per window. Each history row has
+an explicit `temperature_celsius` or `fan_rpm` metric. Window statistics are
+computed before downsampling; session statistics cover the bounded retained
+identity segment. Selection preferences use the existing configuration and
+are limited to three stable `hwmon:` or `thermal:` IDs. Deselecting a sensor
+retires its history; a selected sensor that disappears keeps bounded history
+and resumes only if the same ID returns. No history is written to disk.
 
 ## Sensor data contract
 
@@ -92,13 +105,16 @@ physically validated for this milestone.
 
 ## History, diagnostics, GUI, alerts, and CLI
 
-The Cooling page now has a time-range selector and CPU/GPU temperature graphs,
-session min/max/average/sample statistics, and a collapsed “Advanced thermal
-sensors” section. The graphs use the daemon's bounded history, preserve visible
-gaps, plot elapsed-time coordinates, and use the existing theme-aware
-`HistoryGraph` widget. Sensor rows show provider, identity confidence,
-collection time, available values or unavailable states, unknown component
-mappings, and the source-age limitation. The section adds no hardware controls.
+The Cooling page has a time-range selector and separate CPU/GPU temperature,
+verified fan RPM, and selected additional temperature graphs. CPU precedes GPU
+when the window has room. Session and selected-window min/max/average/sample
+statistics are labelled with their measurement unit. Advanced sensor rows show
+provider, identity confidence, collection time, availability, unknown
+component mappings, and source-age limitations. Stable-ID selection supports
+three additional available temperature sensors and remains bounded to the
+existing eight-series wire limit. Graphs preserve gaps and elapsed-time spacing
+with the theme-aware `HistoryGraph` widget. The section adds no hardware
+controls.
 
 The daemon now records bounded advisory events for sensor availability
 transitions, unavailable fan telemetry, observed resume gaps, and sustained
@@ -113,31 +129,48 @@ events. Desktop notifications use the GTK application notification API and are
 disabled by default. Thresholds are user preferences, not safety limits;
 temperature notices require fresh collection timestamps and apply debounce,
 hysteresis, rate limiting, and a startup/resume quiet period. Hardware sample
-age remains unknown unless the provider supplies it. Notification delivery
-does not use the privileged helper or modify hardware. The existing short UI
-histories for CPU utilisation and GPU utilisation remain in place.
+age remains unknown unless the provider supplies it. Queued notices are
+discarded on preference changes, stale or missing telemetry, resume gaps, and
+duplicate or regressed collection timestamps. GPU debounce counts distinct
+GPU collection timestamps, not copies of a cached observation. Notices
+continue while the UI is hidden and its process remains active; they stop when
+the application exits. They are informational, not an emergency or
+hardware-protection system. The CLI report includes typed session/window
+history, verified role fan data, driver-reported cooling mode, and guardian
+readiness where the existing session API exposes it; Auto is not firmware
+confirmation. Notification delivery does not use the privileged helper or
+modify hardware. The existing short UI histories for CPU utilisation and GPU
+utilisation remain in place.
 
 ## Performance and test evidence
 
-The reproducible release fixture benchmark is
-`cargo run -p rog-cli --example thermal_fixture_bench --release --locked`. At
-the `6152d0b` baseline, one run measured a 128-reading scan at 2.14 ms mean, a
-full 16-series history update at 0.75 µs per daemon tick, and four-range
-snapshot/downsampling at 92.2 µs per series (about 0.74 ms for eight series).
-The fixture process RSS increased by 1,660 KiB while filling all 16 × 3,600
-history slots. After foundation changes, the same harness measured 2.218 ms,
-725 ns, 89.286 µs per series (0.714 ms for eight series), and 1,628 KiB,
-respectively. These are single-run measurements; the small differences are
-within expected runner noise and are not presented as a performance gain.
-Fixture scans use temporary files and canonical device symlinks; no physical
-sensor was opened. The existing one-second collection loop remains in place.
+Release fixture measurements use five repetitions on the same host and
+`--release --locked`. The `a8326a9` baseline and current working tree used
+`cargo run -p rog-cli --example thermal_fixture_bench --release --locked`.
+The table reports medians and observed ranges. Inventory scans use temporary
+files and device symlinks, not physical sensors.
 
-A separate maximum-shape response fixture encoded 128 sensor rows, 8 × 4 × 60
-chart points, 64 diagnostic events, and the optional GPU temperature timestamp
-into 369,744 D-Bus bytes, below the 512 KiB response budget. The previous
-release-profile measurement was 4.71 ms mean over 100 encodes; the current
-post-change debug test measured 25.7 ms and is not directly comparable. A new
-post-change release encode benchmark remains outstanding.
+| Measurement | a8326a9 median (range) | Current median (range) |
+| --- | ---: | ---: |
+| 128-row inventory scan | 2.143 ms (2.140–2.197) | 2.151 ms (2.146–2.160) |
+| 16-series history update | 767 ns (715–780) | 727 ns (712–762) |
+| Four-range downsample per series | 92.703 µs (91.680–97.897) | 109.415 µs (108.270–134.773) |
+| Fixture RSS increase filling 16 × 3,600 history points | 1,564 KiB (1,508–1,580) | 1,528 KiB (1,452–1,568) |
+
+The downsampling increase reflects exact selected-window statistics calculated
+before chart point reduction; at eight transmitted series it is about 0.88 ms
+total. Other differences are within fixture variability and are not claimed as
+gains. The daemon retains its existing one-second polling loop.
+
+The maximum-shape D-Bus fixture (128 sensor rows, 8 × 4 × 60 history points,
+64 diagnostics) is 375,248 bytes, below the 512 KiB budget. Release encoding
+over 100 iterations measured a 4.788 ms median (4.773–4.819) versus 4.795 ms
+(4.709–4.835) at baseline. Current maximum-shape UI map decoding over 100
+iterations measured 13.304 ms median (13.131–13.700); there is no baseline
+decode measurement. Cairo graph fixture drawing over 1,000 iterations was
+111.319 µs median (109.786–132.285); this does not measure compositor or full
+GTK update cost. RSS is the isolated fixture process delta, not long-running
+daemon memory growth.
 
 Discovery inspects at most 256 candidates per source and retains 128 rows;
 history is bounded to 16 × 3,600 points, and
@@ -145,9 +178,9 @@ each D-Bus history response contains at most 8 × 4 × 60 points. Thermal UI and
 CLI decoders limit row conversion to the corresponding wire caps. Downsampled
 observations carry a `break_before` flag when omitted samples include a gap, so
 the GUI preserves a line break even when a missing point cannot fit in the
-budget. D-Bus decoding, full daemon CPU, UI redraw cost, GPU power-state impact,
-and missing/slow-device scheduling remain unmeasured. No thermal stress test or
-live hardware access was performed.
+budget. Full daemon CPU, long-run memory growth, GTK compositor redraw cost,
+poll-loop responsiveness under slow hardware, and GPU power-state impact remain
+unmeasured. No thermal stress test or live hardware access was performed.
 
 Fixture tests cover hwmon and ACPI discovery, unit conversion, unknown component
 mapping, malformed readings, missing inputs, and the discovery cap. History
@@ -159,12 +192,11 @@ coordinates, and unknown mappings. A GTK fixture for empty, partial, missing,
 and maximum graph input is wired into Ubuntu native acceptance; it was not run
 locally because `xvfb-run` is unavailable.
 
-At the previous checkpoint, the initial sensor-inventory milestone passed locked workspace build and tests,
-formatting, Clippy, the Cargo audit policy suite (17 tests), `cargo audit` (four
-configured allowed warnings), and focused package integration/release workflow
-tests. Native GTK acceptance could not run locally because `xvfb-run` is
-unavailable. Detailed before/after performance comparisons, native GTK
-acceptance, final package build, and upgrade/rollback review remain outstanding.
+Final command results and package checks are recorded in the acceptance
+manifest. Local native GTK acceptance depends on `xvfb-run`; CI's isolated
+Ubuntu GTK job is the supported display-backed check. Package lifecycle checks
+must run in the repository's isolated package root and do not authorize
+installation on the owner's host.
 
 ## Known limitations and next steps
 
@@ -172,10 +204,9 @@ Availability currently describes the read result, not persistent unsupported
 hardware states or device suspended state. Component identity is unknown for
 generic hwmon/ACPI readings unless established by an explicit source mapping.
 GPU hotspot, VRAM, vendor throttling, and ASUS platform sensor coverage are not
-added by these milestones. Role-specific fan RPM history and user-selected
-additional temperature history remain deferred because generic endpoints do
-not establish physical fan role and no persistent selection contract exists.
-Collection timestamps do not establish hardware sample age. Remaining work
-includes broadening fixtures, running GTK acceptance in CI, measuring
-post-change performance, completing package lifecycle validation, and final
-independent review.
+added by these milestones. Role-specific RPM history uses only the exact
+verified ASUS semantic channels; other endpoints stay unidentified. Collection
+timestamps do not establish hardware sample age. Remaining work includes
+native GTK CI acceptance, package lifecycle and mixed-version review, final
+performance acceptance, and owner review. No physical thermal validation is
+implied.

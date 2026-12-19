@@ -432,6 +432,9 @@ Cooling is the user-facing name of the existing internal `fans` page and backend
 
 - uses the standard page header followed by compact backend, detected fan count, current mode, and mapping warning pills
 - includes large side-by-side CPU/GPU temperature gauges when space allows, with operating MHz lines where telemetry is available
+- includes separate CPU/GPU temperature and verified CPU/GPU/Mid fan RPM histories with explicit units, selected time range, retained-session and selected-window statistics, and visible telemetry gaps
+- Advanced thermal sensors expose stable-ID checkboxes for at most three additional available temperature series; CPU/GPU and verified fan channels retain priority in the existing eight-series history payload
+- notification preferences remain opt-in; notices continue while the app is hidden/backgrounded but stop when the process exits and are not an emergency response channel
 - reflows status pills, gauges, rotor cards, and detected-fan cards through narrow, medium, and wide column layouts
 - includes animated fan rotors whose visual speed is scaled from live RPM, capped for readability, refreshed at 20 FPS only while mapped, and reduced when GTK animations are disabled
 - keeps per-fan telemetry visible for every detected fan, including read-only fans

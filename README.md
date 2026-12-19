@@ -537,7 +537,7 @@ Current release behavior to expect:
 - readable-but-not-writable keyboard backlight sysfs -> current brightness remains visible;
   the canonical approved ASUS LED may use the typed helper, otherwise writes remain unavailable
 - dynamic fan telemetry -> the UI adapts to the detected fan set instead of assuming a fixed one-fan or two-fan layout
-- read-only thermal inventory/history -> the Cooling page shows available kernel temperatures and daemon-collected CPU/GPU history; unknown component mappings remain explicit
+- read-only thermal inventory/history -> Cooling shows available kernel temperatures, CPU/GPU histories, verified ASUS CPU/GPU/Mid RPM histories, and up to three selected additional temperature series; unverified component identities remain explicit
 - update checks are manual and UI-side; executable replacement is disabled until signed release metadata can be verified with a pinned public key, while manual downloads remain available from the latest release page
 
 ## Documentation Index

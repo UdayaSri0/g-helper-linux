@@ -18,10 +18,14 @@ Important rule:
 
 The current code is capability-aware and degrades cleanly when services, permissions, or sysfs endpoints are missing, but that is not the same thing as broad hardware validation.
 
-Phase 5 adds read-only inventory for kernel hwmon temperature inputs and ACPI thermal zones, plus
-bounded in-memory history and advisory diagnostics. Generic labels are not mapped to CPU, GPU, VRM,
-memory, or other components without explicit evidence. These software fixtures are not additional
-machine validation; no new sensor has been physically verified by this work.
+Phase 5 adds read-only inventory for kernel hwmon temperature inputs and ACPI thermal zones,
+bounded in-memory temperature/RPM history, and advisory diagnostics. Fan RPM history uses only the
+existing exact ASUS semantic CPU/GPU/Mid channels when `hardware_label` identity confidence is
+present. Generic fan labels never establish a physical role. Up to three additional currently
+available temperature sensor IDs can be selected for history. Generic temperature labels are not
+mapped to CPU, GPU, VRM, memory, or other components without explicit evidence. Software fixtures
+are not additional machine validation; no new sensor or cooling behavior has been physically
+verified by this work.
 
 ## Current Evidence Status
 

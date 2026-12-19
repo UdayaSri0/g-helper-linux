@@ -669,6 +669,17 @@ The current telemetry implementation is best-effort:
 
 If a metric is not exposed by your system, the UI will show it as unavailable rather than inventing a value.
 
+Thermal history is kept in daemon memory and clears when the session daemon restarts. CPU/GPU
+temperatures and verified ASUS CPU/GPU/Mid fan RPM have priority. You can select up to three
+additional currently available temperature sensors by their stable IDs in Cooling. A disappeared
+selection remains listed as unavailable so it can be removed; it resumes only if the same ID
+returns. Zero RPM is the reported value and is not, by itself, evidence of fan failure. Physical
+sensor sample age is unknown when the source does not provide it.
+
+Desktop thermal notices are opt-in and informational. They continue while the application is hidden
+or running in the background, and stop when the application process exits. They are not an emergency
+response channel.
+
 Fan telemetry specifics:
 
 - fan detection is dynamic over the available `fan*_input` files and may report 0, 1, 2, 3, or more fan rows depending on the machine
