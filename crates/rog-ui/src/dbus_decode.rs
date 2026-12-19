@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use zbus::zvariant::OwnedValue;
+use zbus::zvariant::{Array, OwnedValue};
 
 pub(crate) type WireMap = HashMap<String, OwnedValue>;
 
@@ -56,6 +56,21 @@ pub(crate) fn rows(map: &WireMap, key: &str) -> Option<Vec<WireMap>> {
         .and_then(|value| Vec::<WireMap>::try_from(value).ok())
 }
 
+pub(crate) fn bounded_rows(map: &WireMap, key: &str, limit: usize) -> Option<Vec<WireMap>> {
+    let array = <&Array>::try_from(map.get(key)?).ok()?;
+    Some(
+        array
+            .iter()
+            .take(limit)
+            .filter_map(|value| {
+                OwnedValue::try_from(value.clone())
+                    .ok()
+                    .and_then(|value| WireMap::try_from(value).ok())
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use zbus::zvariant::{OwnedValue, Value};
@@ -90,5 +105,22 @@ mod tests {
         assert_eq!(unsigned(&map, "u8"), Some(8));
         assert_eq!(unsigned(&map, "u32"), Some(32));
         assert_eq!(unsigned(&map, "u64"), Some(64));
+    }
+
+    #[test]
+    fn bounded_rows_does_not_decode_rows_past_the_requested_limit() {
+        let mut map = WireMap::new();
+        let rows = (0..4_u32)
+            .map(|value| {
+                HashMap::<String, OwnedValue>::from([("value".into(), OwnedValue::from(value))])
+            })
+            .collect::<Vec<_>>();
+        map.insert(
+            "rows".into(),
+            OwnedValue::try_from(Value::from(rows)).unwrap(),
+        );
+        let decoded = bounded_rows(&map, "rows", 2).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(unsigned(&decoded[1], "value"), Some(1));
     }
 }

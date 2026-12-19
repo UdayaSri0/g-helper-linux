@@ -207,6 +207,7 @@ The current architecture is polling-based.
 - refreshes optional NVIDIA telemetry every three seconds with one multi-field `nvidia-smi` query, caching it between daemon ticks; hwmon remains the preferred GPU temperature source
 - reads `UPower` battery and power-source state
 - refreshes CPU telemetry
+- discovers the bounded read-only hwmon/ACPI thermal inventory and updates in-memory history/diagnostics from that collection; this does not invoke the privileged helper or add a second hardware poller
 - refreshes current profile, GPU mode, and battery limit when their backends are available
 
 ### UI polling

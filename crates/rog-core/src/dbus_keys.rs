@@ -44,6 +44,9 @@ pub const FEATURE_ACCESS_STATUS_SUFFIX: &str = "_status";
 pub const FEATURE_ACCESS_REASON_SUFFIX: &str = "_reason";
 
 pub const TELEMETRY_FAN_ROWS_KEY: &str = "fan_rows";
+pub const TELEMETRY_THERMAL_SENSORS_KEY: &str = "thermal_sensors";
+pub const TELEMETRY_THERMAL_HISTORY_KEY: &str = "thermal_history";
+pub const TELEMETRY_THERMAL_DIAGNOSTICS_KEY: &str = "thermal_diagnostics";
 pub const FAN_ROW_HWMON_DEVICE_KEY: &str = "hwmon_device";
 pub const FAN_ROW_HWMON_PATH_KEY: &str = "hwmon_path";
 pub const FAN_ROW_INPUT_PATH_KEY: &str = "input_path";
@@ -244,6 +247,7 @@ pub mod telemetry {
     pub const TIMESTAMP_MS: &str = "timestamp_ms";
     pub const CPU_TEMP_C: &str = "cpu_temp_c";
     pub const GPU_TEMP_C: &str = "gpu_temp_c";
+    pub const GPU_TEMP_COLLECTED_AT_MS: &str = "gpu_temp_collected_at_ms";
     pub const GPU_USAGE_PERCENT: &str = "gpu_usage_percent";
     pub const GPU_VRAM_USED_BYTES: &str = "gpu_vram_used_bytes";
     pub const GPU_VRAM_TOTAL_BYTES: &str = "gpu_vram_total_bytes";

@@ -46,6 +46,8 @@ jobs:
         run: xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked saved_profile_editor_retains_new_draft_across_refresh_and_navigation -- --ignored
       - name: Verify CPU package power GTK presentation
         run: xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked tests::cpu_package_power_gtk_cards_render_fresh_states_and_recover -- --ignored --exact
+      - name: Verify thermal history graph fixtures
+        run: xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked widgets::history_graph_tests::thermal_history_graph_accepts_empty_partial_missing_and_maximum_fixtures -- --ignored --exact
       - name: Verify application keyboard shortcuts
         run: dbus-run-session -- xvfb-run -a env GTK_A11Y=none GDK_BACKEND=x11 cargo test -p rog-ui --locked shortcuts::tests::installed_shortcuts_dispatch_and_preserve_editor_keys -- --ignored
       - name: Verify shell and sidebar navigation synchronization

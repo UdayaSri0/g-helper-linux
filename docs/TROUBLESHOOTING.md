@@ -51,7 +51,13 @@ rog-helper fans
 rog-helper fan-caps
 rog-helper caps
 rog-helper lighting-diagnostics
+rog-helper thermal-report
+rog-helper thermal-report --json
 ```
+
+The thermal report reads the existing session-daemon snapshot. Sensor identifiers, absolute hardware
+paths, GPU UUIDs, and bus IDs are omitted from its output by default. Boottime history timestamps are
+elapsed-time coordinates and are not wall-clock event dates.
 
 Interpret fan rows as RPM endpoints. `fresh_numeric` plus `0` means the kernel returned a fresh
 numeric zero; `malformed_numeric`, `permission_denied`, `source_removed`, `read_error`, or an expired
@@ -662,6 +668,17 @@ The current telemetry implementation is best-effort:
 - battery and power state are supplemented by `UPower` and power-supply sysfs
 
 If a metric is not exposed by your system, the UI will show it as unavailable rather than inventing a value.
+
+Thermal history is kept in daemon memory and clears when the session daemon restarts. CPU/GPU
+temperatures and verified ASUS CPU/GPU/Mid fan RPM have priority. You can select up to three
+additional currently available temperature sensors by their stable IDs in Cooling. A disappeared
+selection remains listed as unavailable so it can be removed; it resumes only if the same ID
+returns. Zero RPM is the reported value and is not, by itself, evidence of fan failure. Physical
+sensor sample age is unknown when the source does not provide it.
+
+Desktop thermal notices are opt-in and informational. They continue while the application is hidden
+or running in the background, and stop when the application process exits. They are not an emergency
+response channel.
 
 Fan telemetry specifics:
 

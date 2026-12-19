@@ -214,6 +214,8 @@ pub fn page_container() -> gtk::Box {
 struct HistoryGraphState {
     title: String,
     samples: Vec<f32>,
+    timestamps_ms: Vec<u64>,
+    break_before: Vec<bool>,
     minimum: f32,
     maximum: f32,
     unit: String,
@@ -324,6 +326,8 @@ impl HistoryGraph {
         let state = Rc::new(RefCell::new(HistoryGraphState {
             title: title.to_string(),
             samples: Vec::new(),
+            timestamps_ms: Vec::new(),
+            break_before: Vec::new(),
             minimum,
             maximum,
             unit: unit.to_string(),
@@ -341,6 +345,16 @@ impl HistoryGraph {
         &self.area
     }
 
+    pub fn set_title(&self, title: &str) {
+        let changed = self.state.borrow().title != title;
+        if changed {
+            self.state.borrow_mut().title = title.to_string();
+            if self.area.is_mapped() {
+                self.area.queue_draw();
+            }
+        }
+    }
+
     pub fn set_content_height(&self, height: i32) {
         self.area.set_content_height(height);
     }
@@ -349,9 +363,44 @@ impl HistoryGraph {
         let changed = {
             let current = self.state.borrow();
             !history_samples_equal(&current.samples, samples)
+                || !current.timestamps_ms.is_empty()
+                || !current.break_before.is_empty()
         };
         if changed {
-            self.state.borrow_mut().samples = samples.to_vec();
+            let mut state = self.state.borrow_mut();
+            state.samples = samples.to_vec();
+            state.timestamps_ms.clear();
+            state.break_before.clear();
+            if self.area.is_mapped() {
+                self.area.queue_draw();
+            }
+        }
+    }
+
+    pub fn set_history_points(&self, points: &[rog_core::HistoryPoint]) {
+        let samples = points
+            .iter()
+            .map(|point| point.value.unwrap_or(f32::NAN))
+            .collect::<Vec<_>>();
+        let timestamps_ms = points
+            .iter()
+            .map(|point| point.timestamp_ms)
+            .collect::<Vec<_>>();
+        let break_before = points
+            .iter()
+            .map(|point| point.break_before)
+            .collect::<Vec<_>>();
+        let changed = {
+            let state = self.state.borrow();
+            !history_samples_equal(&state.samples, &samples)
+                || state.timestamps_ms != timestamps_ms
+                || state.break_before != break_before
+        };
+        if changed {
+            let mut state = self.state.borrow_mut();
+            state.samples = samples;
+            state.timestamps_ms = timestamps_ms;
+            state.break_before = break_before;
             if self.area.is_mapped() {
                 self.area.queue_draw();
             }
@@ -368,7 +417,7 @@ fn history_samples_equal(left: &[f32], right: &[f32]) -> bool {
 }
 
 fn draw_history_graph(ctx: &Context, width: f64, height: f64, state: &HistoryGraphState) {
-    let left = 18.0;
+    let left = 48.0;
     let right = 18.0;
     let top = 48.0;
     let bottom = 28.0;
@@ -425,6 +474,12 @@ fn draw_history_graph(ctx: &Context, width: f64, height: f64, state: &HistoryGra
         let y = top + plot_height * line as f64 / 4.0;
         ctx.move_to(left, y);
         ctx.line_to(left + plot_width, y);
+        let observed_max = maximum_sample.unwrap_or(state.maximum);
+        let maximum = state.maximum.max(observed_max * 1.1);
+        let range = (maximum - state.minimum).max(1.0);
+        let value = maximum - range * line as f32 / 4.0;
+        ctx.move_to(2.0, y + 4.0);
+        ctx.show_text(&format!("{value:.0} {}", state.unit)).ok();
     }
     ctx.stroke().ok();
 
@@ -434,12 +489,17 @@ fn draw_history_graph(ctx: &Context, width: f64, height: f64, state: &HistoryGra
         let range = (maximum - state.minimum).max(1.0) as f64;
         let (red, green, blue) = state.color;
         let mut in_segment = false;
+        let x_positions =
+            history_x_positions(state.samples.len(), &state.timestamps_ms, plot_width);
         for (index, sample) in state.samples.iter().enumerate() {
             if !sample.is_finite() {
                 in_segment = false;
                 continue;
             }
-            let x = left + plot_width * index as f64 / (state.samples.len() - 1) as f64;
+            if state.break_before.get(index).copied().unwrap_or(false) {
+                in_segment = false;
+            }
+            let x = left + x_positions[index];
             let normalized = ((*sample - state.minimum) as f64 / range).clamp(0.0, 1.0);
             let y = top + plot_height * (1.0 - normalized);
             if in_segment {
@@ -462,17 +522,49 @@ fn draw_history_graph(ctx: &Context, width: f64, height: f64, state: &HistoryGra
     ctx.set_font_size(11.0);
     ctx.set_source_rgba(1.0, 1.0, 1.0, 0.62);
     ctx.move_to(left, height - 9.0);
-    ctx.show_text("60 seconds ago").ok();
-    let end_label = "Now";
+    let elapsed_seconds = state
+        .timestamps_ms
+        .last()
+        .zip(state.timestamps_ms.first())
+        .map(|(last, first)| last.saturating_sub(*first) / 1_000);
+    let start_label = elapsed_seconds
+        .map(|seconds| format!("{seconds}s ago"))
+        .unwrap_or_else(|| "60s ago".into());
+    ctx.show_text(&start_label).ok();
+    let end_label = if state.timestamps_ms.len() == state.samples.len() {
+        "Latest sample"
+    } else {
+        "Now"
+    };
     if let Ok(extents) = ctx.text_extents(end_label) {
         ctx.move_to(left + plot_width - extents.width(), height - 9.0);
         ctx.show_text(end_label).ok();
     }
 }
 
+fn history_x_positions(sample_count: usize, timestamps_ms: &[u64], width: f64) -> Vec<f64> {
+    if timestamps_ms.len() == sample_count
+        && timestamps_ms.len() > 1
+        && timestamps_ms.windows(2).all(|pair| pair[0] <= pair[1])
+    {
+        let start = timestamps_ms[0];
+        let duration = timestamps_ms[timestamps_ms.len() - 1].saturating_sub(start);
+        if duration > 0 {
+            return timestamps_ms
+                .iter()
+                .map(|timestamp| width * timestamp.saturating_sub(start) as f64 / duration as f64)
+                .collect();
+        }
+    }
+    (0..sample_count)
+        .map(|index| width * index as f64 / sample_count.saturating_sub(1).max(1) as f64)
+        .collect()
+}
+
 #[cfg(test)]
 mod history_graph_tests {
-    use super::{history_samples_equal, sparkline_segments};
+    use super::*;
+    use std::time::Instant;
 
     #[test]
     fn rolling_history_detects_interior_changes_and_equal_gaps() {
@@ -495,5 +587,121 @@ mod history_graph_tests {
     #[test]
     fn sparkline_segments_are_empty_for_all_missing_samples() {
         assert!(sparkline_segments(&[f32::NAN, f32::INFINITY], 100.0, 60.0).is_empty());
+    }
+
+    #[test]
+    fn thermal_graph_x_positions_use_elapsed_time_and_fall_back_on_bad_timestamps() {
+        assert_eq!(
+            history_x_positions(3, &[0, 10_000, 60_000], 100.0),
+            vec![0.0, 100.0 / 6.0, 100.0]
+        );
+        assert_eq!(
+            history_x_positions(3, &[2, 1, 3], 100.0),
+            vec![0.0, 50.0, 100.0]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run explicitly under Xvfb or an active desktop session"]
+    fn thermal_history_graph_accepts_empty_partial_missing_and_maximum_fixtures() {
+        gtk4::init().expect("GTK display available");
+        let graph = HistoryGraph::new("CPU temperature", 30.0, 100.0, "°C", (0.2, 0.7, 0.6));
+        graph.set_history_points(&[]);
+        assert!(graph.state.borrow().samples.is_empty());
+
+        graph.set_history_points(&[
+            rog_core::HistoryPoint {
+                timestamp_ms: 10,
+                value: Some(40.0),
+                break_before: false,
+            },
+            rog_core::HistoryPoint {
+                timestamp_ms: 20,
+                value: None,
+                break_before: false,
+            },
+            rog_core::HistoryPoint {
+                timestamp_ms: 30,
+                value: Some(55.0),
+                break_before: true,
+            },
+        ]);
+        assert_eq!(graph.state.borrow().samples.len(), 3);
+        assert!(graph.state.borrow().samples[1].is_nan());
+        assert!(graph.state.borrow().break_before[2]);
+
+        let maximum = (0..60)
+            .map(|index| rog_core::HistoryPoint {
+                timestamp_ms: index * 1_000,
+                value: (index != 20).then_some(if index == 19 { 98.0 } else { 45.0 }),
+                break_before: index == 40,
+            })
+            .collect::<Vec<_>>();
+        graph.set_history_points(&maximum);
+        assert_eq!(graph.state.borrow().samples.len(), 60);
+        assert!(graph.state.borrow().break_before[40]);
+        assert!(graph.area.hexpands());
+
+        let fan_graph = HistoryGraph::new("CPU fan RPM", 0.0, 6000.0, "RPM", (0.3, 0.7, 0.9));
+        fan_graph.set_history_points(&[
+            rog_core::HistoryPoint {
+                timestamp_ms: 1,
+                value: Some(0.0),
+                break_before: false,
+            },
+            rog_core::HistoryPoint {
+                timestamp_ms: 2,
+                value: None,
+                break_before: false,
+            },
+            rog_core::HistoryPoint {
+                timestamp_ms: 3,
+                value: Some(1800.0),
+                break_before: true,
+            },
+        ]);
+        assert_eq!(fan_graph.state.borrow().unit, "RPM");
+        assert_eq!(fan_graph.state.borrow().samples[0], 0.0);
+        assert!(fan_graph.state.borrow().samples[1].is_nan());
+        assert!(fan_graph.state.borrow().break_before[2]);
+    }
+
+    #[test]
+    fn thermal_graph_fixture_draw_cost() {
+        let state = HistoryGraphState {
+            title: "CPU temperature".into(),
+            samples: (0..60)
+                .map(|index| {
+                    if index == 20 {
+                        f32::NAN
+                    } else {
+                        40.0 + index as f32
+                    }
+                })
+                .collect(),
+            timestamps_ms: (0..60).map(|index| index * 1_000).collect(),
+            break_before: (0..60).map(|index| index == 40).collect(),
+            minimum: 0.0,
+            maximum: 120.0,
+            unit: "°C".into(),
+            color: (0.24, 0.76, 0.67),
+        };
+        let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 900, 190)
+            .expect("fixture surface");
+        let context = Context::new(&surface).expect("fixture cairo context");
+        let mut timings = Vec::new();
+        for _ in 0..5 {
+            let start = Instant::now();
+            for _ in 0..1_000 {
+                context.save().unwrap();
+                context.set_operator(gtk::cairo::Operator::Clear);
+                context.paint().unwrap();
+                context.restore().unwrap();
+                draw_history_graph(&context, 900.0, 190.0, &state);
+            }
+            surface.flush();
+            timings.push(start.elapsed() / 1_000);
+        }
+        eprintln!("thermal graph Cairo fixture draw, 5 × 1000: {timings:?}");
     }
 }

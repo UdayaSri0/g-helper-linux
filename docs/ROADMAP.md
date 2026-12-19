@@ -33,6 +33,18 @@ acceptance tests.
 
 This roadmap reflects the current repository state as implemented today. It is intentionally organized around what already exists, what is actively evolving, and what is still missing.
 
+## Advanced Thermal Intelligence (Phase 5)
+
+The read-only software foundation includes kernel sensor discovery, bounded
+boottime history, exact verified ASUS fan RPM history, three persisted
+additional-temperature selections, advisory diagnostics, notification-only
+alerts, Cooling graphs, and a redacted thermal report. Final software
+acceptance, package lifecycle and mixed-version review, native GUI CI, and owner
+acceptance remain pending. Per-core thermal sensors, vendor GPU throttle
+counters, hotspot/VRAM attribution, motherboard/VRM mapping, and physical
+thermal validation remain unsupported or deferred to later work. Gate C remains
+deferred; issues #64 and #65 remain open.
+
 Older milestone-era roadmap text described several features as future work even after they had been implemented. This file is meant to correct that drift.
 
 ## Already Implemented

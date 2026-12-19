@@ -85,6 +85,14 @@ Important current note:
 - it does not bypass kernel, sysfs, or system-DBus permission rules
 - it is the only application component that calls the optional root helper
 
+Thermal monitoring stays on the unprivileged read-only path. The session daemon
+reads the existing kernel temperature inventory and already collected fan
+state; it does not add privileged telemetry methods or write fan controls.
+History selections are ordinary bounded user configuration and are validated
+by the existing `SetConfiguration` method. Driver-reported Auto and guardian
+readiness are observations; they do not confirm firmware state or guarantee
+thermal protection.
+
 ## Privileged Helper Trust Boundary
 
 Packaged installs include `rog-helper-privileged`, an on-demand root service on the system bus.

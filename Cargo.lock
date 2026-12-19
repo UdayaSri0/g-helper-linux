@@ -1575,6 +1575,7 @@ dependencies = [
  "regex",
  "rog-core",
  "rog-providers",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
