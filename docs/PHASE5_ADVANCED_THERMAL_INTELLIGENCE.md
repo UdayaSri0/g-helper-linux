@@ -342,3 +342,28 @@ source. The decoder is unchanged, so these numbers show run-to-run fixture
 variation rather than an optimization claim. These fixtures do not measure
 whole-process CPU/RSS, GTK event-loop cost, hidden-window rendering, real D-Bus
 transport, GUI refresh work, live GPU power, or physical sensor effects.
+
+A subsequent release-profile Cairo fixture run measured five batches of 1,000
+draws each. Per-draw batch times were 93.161, 71.900, 70.381, 69.914, and
+69.900 microseconds, with a median of 70.381 microseconds. The first batch was
+an apparent warm-up outlier. This is a graph-draw fixture measurement and does
+not establish whole-process GUI or daemon CPU/RSS performance.
+
+## Corrected development package
+
+A Debian development candidate was built from source commit
+`cff7ae1819716d5031863b4c429838493c393e20` as
+`~/Documents/G-Helper-Validation/Phase-5/rog-helper_0.5.0+phase5.20261220.1_amd64.deb`.
+Its SHA-256 is
+`2a1c3f333455b824bf17e0eb447b5915ad1c306fab735bc76ce8691dfda6ced7`. The
+public application version remains `0.5.0`. Payload validation passed and
+dependencies and maintainer scripts match the previous Phase 5 and accepted
+Phase 4 packages. Isolated package ownership lifecycle tests passed. Actual
+`dpkg` transactions for this candidate were not run locally because the
+transaction harness requires root. The package was not installed.
+
+The artifact directory contains the source manifest, package comparison,
+checksums, fixture measurement, acceptance record, and supervised upgrade and
+rollback notes. Whole-process GUI measurements and privileged-helper process
+provenance remain pending. The package is a development review candidate and
+does not imply owner acceptance or physical validation.
