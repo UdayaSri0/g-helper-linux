@@ -401,6 +401,7 @@ pub mod setup {
 
 pub mod daemon_info {
     pub const API_VERSION: &str = "api_version";
+    pub const BUILD_ID: &str = "build_id";
     pub const PACKAGE_VERSION: &str = "package_version";
 }
 
@@ -449,6 +450,7 @@ mod tests {
         assert_eq!(cpu_caps::CONTROL_ACCESS, CPU_CONTROL_ACCESS_KEY);
         assert_eq!(lighting::RGB_HEX, "rgb_hex");
         assert_eq!(daemon_info::API_VERSION, "api_version");
+        assert_eq!(daemon_info::BUILD_ID, "build_id");
         assert_eq!(DAEMON_API_VERSION, 2);
         assert_eq!(fan_curves::DUTY_PERCENT_COMPAT, "duty_percent");
         assert_eq!(

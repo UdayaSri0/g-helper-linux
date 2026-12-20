@@ -79,23 +79,24 @@ impl FanRotor {
     }
 
     pub fn tick(&self, delta_seconds: f64, reduced_motion: bool) {
-        if !self.area.is_mapped() {
+        if !fan_rotation_enabled(
+            self.area.is_mapped(),
+            reduced_motion,
+            self.state.borrow().rpm,
+        ) {
             return;
         }
         let mut state = self.state.borrow_mut();
         let rpm = state.rpm.unwrap_or(0) as f64;
-        if rpm <= 0.0 {
-            return;
-        }
-        let visual_rps = if reduced_motion {
-            (rpm / 4500.0).clamp(0.0, 0.8)
-        } else {
-            (rpm / 1500.0).clamp(0.0, 4.0)
-        };
+        let visual_rps = (rpm / 1500.0).clamp(0.0, 4.0);
         state.angle = (state.angle + visual_rps * 2.0 * PI * delta_seconds) % (2.0 * PI);
         drop(state);
         self.area.queue_draw();
     }
+}
+
+fn fan_rotation_enabled(mapped: bool, reduced_motion: bool, rpm: Option<u32>) -> bool {
+    mapped && !reduced_motion && rpm.is_some_and(|rpm| rpm > 0)
 }
 
 #[derive(Debug)]
@@ -839,7 +840,7 @@ fn polar(cx: f64, cy: f64, radius: f64, angle: f64) -> (f64, f64) {
 
 #[cfg(test)]
 mod curve_editor_tests {
-    use super::{curve_plot_bounds, move_curve_point};
+    use super::{curve_plot_bounds, fan_rotation_enabled, move_curve_point};
 
     fn points() -> Vec<(u8, u8)> {
         vec![
@@ -879,5 +880,14 @@ mod curve_editor_tests {
             assert!(left + plot_w <= width - 16.0);
             assert!(top + plot_h <= height - 30.0);
         }
+    }
+
+    #[test]
+    fn rotor_animation_requires_visible_positive_rpm_and_motion_enabled() {
+        assert!(fan_rotation_enabled(true, false, Some(1000)));
+        assert!(!fan_rotation_enabled(false, false, Some(1000)));
+        assert!(!fan_rotation_enabled(true, true, Some(1000)));
+        assert!(!fan_rotation_enabled(true, false, Some(0)));
+        assert!(!fan_rotation_enabled(true, false, None));
     }
 }

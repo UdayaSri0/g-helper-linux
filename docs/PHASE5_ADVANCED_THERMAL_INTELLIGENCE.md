@@ -285,10 +285,37 @@ This acceptance found blockers that prevent integration into `Dev`:
 - The measured GUI CPU use is high and needs an isolated redraw/animation
   investigation.
 
-Focused fixes and regression tests are required before another candidate is
-accepted. Physical fan mapping and firmware behavior remain unverified. Gate C
-remains deferred. The detailed, redacted runtime evidence is kept outside the
-repository at the owner's Phase 5 acceptance directory.
+Corrective development is in progress on the existing feature branch. The
+current source changes remove temperature-only throttle labels, limit visible
+Auto actions to Guardian-armed recovery, separate CLI control access from
+per-channel driver readback, clarify CPU authorization and blocked RGB writes,
+and skip idle UI refresh work. The history graph now uses theme foreground
+colors and presents session and selected-window statistics on separate lines.
+The corrective source has passed workspace and CI validation, but it is not a
+new accepted candidate. Whole-process GUI performance acceptance and a
+corrected package remain outstanding. Physical fan mapping and firmware behavior remain
+unverified. Gate C remains deferred. The detailed, redacted runtime evidence
+is kept outside the repository at the owner's Phase 5 acceptance directory.
+
+The UI and session daemon now expose a source build identity in the additive
+`GetDaemonInfo` response. The UI treats missing or mismatched identity as a
+stale session service and asks the owner to check recovery state before using
+the existing service restart action. The privileged helper's running-process
+build identity and Debian package version are not yet reported independently.
+
+An owner can compare an already-running privileged helper without activating
+it. This requires ordinary interactive administrator authentication and only
+reads process metadata and executable bytes. It does not start or restart the
+service:
+
+```sh
+sudo sh -c 'set -eu; unit=rog-helper-privileged.service; pid=$(systemctl show -p MainPID --value "$unit"); if [ -z "$pid" ] || [ "$pid" = 0 ]; then echo "helper inactive; no running hash to compare"; exit 0; fi; exe=$(readlink "/proc/$pid/exe"); printf "pid=%s\nrunning_exe=%s\n" "$pid" "$exe"; sha256sum "/proc/$pid/exe" /usr/libexec/rog-helper-privileged'
+```
+
+Matching hashes show that the running process bytes match the installed path
+at comparison time. An inactive helper is deliberately left inactive. A
+separate helper build identity may be considered with a reviewed additive API
+change.
 
 ## Known limitations and next steps
 
@@ -298,9 +325,45 @@ generic hwmon/ACPI readings unless established by an explicit source mapping.
 GPU hotspot, VRAM, vendor throttling, and ASUS platform sensor coverage are not
 added by these milestones. Role-specific RPM history uses only the exact
 verified ASUS semantic channels; other endpoints stay unidentified. Collection
-timestamps do not establish hardware sample age. Remaining work includes the
-CPU status correction, safe gating of Return to Auto, accurate CLI cooling-mode
-semantics, focused GUI resource investigation, accessible screenshots across
-themes/window sizes/ranges, privileged-helper process hash verification, and
+timestamps do not establish hardware sample age. Remaining corrective work
+includes repeatable foreground/background process profiling, full theme and
+narrow-window acceptance, privileged-helper process hash verification, and
 owner review of a corrected candidate. No physical thermal validation is
 implied.
+
+## Corrective fixture measurements
+
+On the owner's x86_64 Intel Core i7-14650HX system with kernel 7.3.0-15-generic,
+optimized test-profile fixture runs used five repeated batches. At checkpoint
+`480f3f8`, median Cairo history-graph draw time was 64.096 µs per draw, compared
+with 62.620 µs for the corrective source. Maximum-shape thermal D-Bus map decode
+was 6.893 ms per 100-row batch at the checkpoint and 6.353 ms for the corrective
+source. The decoder is unchanged, so these numbers show run-to-run fixture
+variation rather than an optimization claim. These fixtures do not measure
+whole-process CPU/RSS, GTK event-loop cost, hidden-window rendering, real D-Bus
+transport, GUI refresh work, live GPU power, or physical sensor effects.
+
+A subsequent release-profile Cairo fixture run measured five batches of 1,000
+draws each. Per-draw batch times were 93.161, 71.900, 70.381, 69.914, and
+69.900 microseconds, with a median of 70.381 microseconds. The first batch was
+an apparent warm-up outlier. This is a graph-draw fixture measurement and does
+not establish whole-process GUI or daemon CPU/RSS performance.
+
+## Corrected development package
+
+A Debian development candidate was built from source commit
+`cff7ae1819716d5031863b4c429838493c393e20` as
+`~/Documents/G-Helper-Validation/Phase-5/rog-helper_0.5.0+phase5.20261220.1_amd64.deb`.
+Its SHA-256 is
+`2a1c3f333455b824bf17e0eb447b5915ad1c306fab735bc76ce8691dfda6ced7`. The
+public application version remains `0.5.0`. Payload validation passed and
+dependencies and maintainer scripts match the previous Phase 5 and accepted
+Phase 4 packages. Isolated package ownership lifecycle tests passed. Actual
+`dpkg` transactions for this candidate were not run locally because the
+transaction harness requires root. The package was not installed.
+
+The artifact directory contains the source manifest, package comparison,
+checksums, fixture measurement, acceptance record, and supervised upgrade and
+rollback notes. Whole-process GUI measurements and privileged-helper process
+provenance remain pending. The package is a development review candidate and
+does not imply owner acceptance or physical validation.
