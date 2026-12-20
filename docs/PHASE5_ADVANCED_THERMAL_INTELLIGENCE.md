@@ -291,8 +291,9 @@ Auto actions to Guardian-armed recovery, separate CLI control access from
 per-channel driver readback, clarify CPU authorization and blocked RGB writes,
 and skip idle UI refresh work. The history graph now uses theme foreground
 colors and presents session and selected-window statistics on separate lines.
-These changes have not yet completed full workspace validation and are not a
-new accepted candidate. Physical fan mapping and firmware behavior remain
+The corrective source has passed workspace and CI validation, but it is not a
+new accepted candidate. Whole-process GUI performance acceptance and a
+corrected package remain outstanding. Physical fan mapping and firmware behavior remain
 unverified. Gate C remains deferred. The detailed, redacted runtime evidence
 is kept outside the repository at the owner's Phase 5 acceptance directory.
 
@@ -301,6 +302,20 @@ The UI and session daemon now expose a source build identity in the additive
 stale session service and asks the owner to check recovery state before using
 the existing service restart action. The privileged helper's running-process
 build identity and Debian package version are not yet reported independently.
+
+An owner can compare an already-running privileged helper without activating
+it. This requires ordinary interactive administrator authentication and only
+reads process metadata and executable bytes. It does not start or restart the
+service:
+
+```sh
+sudo sh -c 'set -eu; unit=rog-helper-privileged.service; pid=$(systemctl show -p MainPID --value "$unit"); if [ -z "$pid" ] || [ "$pid" = 0 ]; then echo "helper inactive; no running hash to compare"; exit 0; fi; exe=$(readlink "/proc/$pid/exe"); printf "pid=%s\nrunning_exe=%s\n" "$pid" "$exe"; sha256sum "/proc/$pid/exe" /usr/libexec/rog-helper-privileged'
+```
+
+Matching hashes show that the running process bytes match the installed path
+at comparison time. An inactive helper is deliberately left inactive. A
+separate helper build identity may be considered with a reviewed additive API
+change.
 
 ## Known limitations and next steps
 
@@ -311,11 +326,10 @@ GPU hotspot, VRAM, vendor throttling, and ASUS platform sensor coverage are not
 added by these milestones. Role-specific RPM history uses only the exact
 verified ASUS semantic channels; other endpoints stay unidentified. Collection
 timestamps do not establish hardware sample age. Remaining corrective work
-includes measured before/after GUI profiling, privileged-helper build
-identity and process detection, full theme and narrow-window acceptance,
-privileged-helper process hash
-verification, and owner review of a corrected candidate. No physical thermal
-validation is implied.
+includes repeatable foreground/background process profiling, full theme and
+narrow-window acceptance, privileged-helper process hash verification, and
+owner review of a corrected candidate. No physical thermal validation is
+implied.
 
 ## Corrective fixture measurements
 
